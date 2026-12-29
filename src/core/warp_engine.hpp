@@ -3,6 +3,7 @@
 #include "warp.h"
 #include "warp/core/classify_facade.hpp"
 #include "warp/core/control_channel.hpp"
+#include "warp/core/embed_facade.hpp"
 #include "warp/core/eventfd_notifier.hpp"
 #include "warp/core/memory_governor.hpp"
 #include "warp/core/output_slab_pool.hpp"
@@ -11,9 +12,11 @@
 #include "warp/core/staging_lease_pool.hpp"
 #include "warp/scheduler/llg_slot_controller.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
+#include "warp/vmm_green_ctx.hpp"
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -40,6 +43,7 @@ class PinnedHostMemory;
 namespace warp::core {
 
 class PipelineARuntime;
+class PipelineBRuntime;
 
 void record_last_error(const char* msg) noexcept;
 [[nodiscard]] const char* last_error_message() noexcept;
@@ -62,18 +66,23 @@ template <typename Fn> [[nodiscard]] warp_status_t ffi_guard(Fn&& fn) noexcept {
 enum class ModelKind : uint8_t {
     Generate = 0U,
     Classify = 1U,
+    Embed = 2U,
 };
 
 struct ModelLoadOutcome {
-    std::unique_ptr<scheduler::PipeAEngineFacade> facade;
-    std::unique_ptr<ClassifyModelFacade> classify_facade;
+    std::unique_ptr<scheduler::PipeAEngineFacade> facade = nullptr;
+    std::unique_ptr<ClassifyModelFacade> classify_facade = nullptr;
+    std::unique_ptr<EmbedModelFacade> embed_facade = nullptr;
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t pinned_ram_bytes = 0ULL;
     warp_status_t status = WARP_OK;
     std::string error;
 
     [[nodiscard]] bool ok() const noexcept {
-        return status == WARP_OK && ((facade != nullptr) != (classify_facade != nullptr));
+        const int count = static_cast<int>(facade != nullptr) +
+                          static_cast<int>(classify_facade != nullptr) +
+                          static_cast<int>(embed_facade != nullptr);
+        return status == WARP_OK && count == 1;
     }
 
     [[nodiscard]] static ModelLoadOutcome failure(warp_status_t err_status, std::string msg) {
@@ -113,6 +122,7 @@ struct EngineTestHooks {
     CudaGraphsPoolBudget* graphs_budget = nullptr;
     ScratchArena* scratch_arena = nullptr;
     uint32_t max_queue_depth = 0U;
+    uint64_t pipe_b_cublaslt_workspace_bytes = 0ULL;
     OutputSlabPoolConfig slab_config{};
     bool override_slab_config = false;
 };
@@ -159,6 +169,7 @@ struct ModelAdmissionRecord {
     std::atomic<uint32_t> max_logits_rows{0U};
     std::atomic<int32_t> vocab_size{0};
     std::atomic<uint32_t> hidden_size{0U};
+    std::atomic<uint32_t> embedding_dim{0U};
     std::atomic<bool> supports_vision{false};
     std::atomic<bool> supports_audio{false};
 
@@ -191,9 +202,11 @@ struct ModelMemoryUsage {
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t vram_graphs_bytes = 0ULL;
     uint64_t vram_vision_bytes = 0ULL;
+    uint64_t vram_audio_bytes = 0ULL;
     uint64_t persistent_scratch_bytes = 0ULL;
     uint64_t pinned_ram_bytes = 0ULL;
     uint64_t pinned_vision_bytes = 0ULL;
+    uint64_t pinned_audio_bytes = 0ULL;
     uint64_t host_mlocked_bytes = 0ULL;
     uint64_t host_parked_bytes = 0ULL;
     bool is_mlocked = false;
@@ -209,6 +222,7 @@ struct ModelSnapshot {
     ResolvedModelConfig active_config{};
     scheduler::EngineModelInfo info{};
     uint32_t num_readout_classes = 0U;
+    uint32_t embedding_dim = 0U;
     uint32_t max_batch = 0U;
     uint32_t max_context_tokens = 0U;
     uint32_t max_chunk_tokens = 0U;
@@ -217,6 +231,9 @@ struct ModelSnapshot {
     ModelMemoryUsage mem{};
     std::shared_ptr<ModelAdmissionRecord> admission;
 };
+
+struct LoadedModelEntry;
+struct PipeBInstallPayload;
 
 struct ModelLoadPayload {
     std::string model_id;
@@ -233,7 +250,9 @@ struct ModelLoadPayload {
     uint32_t priority = WARP_MODEL_PRIORITY_AUTO;
     uint64_t moe_vram_budget_bytes = 0ULL;
     uint32_t vision_mode = WARP_VISION_MODE_AUTO;
+    uint32_t audio_mode = static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO);
     warp_model_load_result_t result{};
+    std::shared_ptr<PipeBInstallPayload> pipe_b_install;
 };
 
 struct LoadedModelEntry {
@@ -241,6 +260,7 @@ struct LoadedModelEntry {
     std::string model_id;
     std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade;
     std::unique_ptr<ClassifyModelFacade> classify_facade;
+    std::unique_ptr<EmbedModelFacade> embed_facade;
     std::shared_ptr<ModelAdmissionRecord> admission;
     ModelFootprintSpec spec{};
     ResolvedModelConfig active_config{};
@@ -250,11 +270,22 @@ struct LoadedModelEntry {
     uint64_t planned_swa_kv_pages = 0ULL;
     uint64_t planned_global_kv_pages = 0ULL;
     uint64_t planned_moe_pages = 0ULL;
+    uint32_t embedding_dim = 0U;
     uint32_t max_batch = 4U;
     uint32_t max_context_tokens = 32768U;
     uint32_t max_chunk_tokens = 512U;
     uint32_t eval_lm_head_micro_batch = 64U;
     uint32_t max_logits_rows = 64U;
+};
+
+struct PipeBInstallPayload {
+    LoadedModelEntry entry{};
+    ModelSnapshot snap{};
+    LoadPlanOutcome plan{};
+    std::vector<VirtualArena*> parkable_arenas;
+    std::vector<UnmapOnlyHook> unmap_only_hooks;
+    ResidencyCallbacks callbacks{};
+    uint64_t loaded_at_ns = 0ULL;
 };
 
 struct RequestTrackEntry {
@@ -298,7 +329,9 @@ class WarpEngine {
     WarpEngine(WarpEngine&&) = delete;
     WarpEngine& operator=(WarpEngine&&) = delete;
 
-    [[nodiscard]] int event_fd() const noexcept { return eventfd_.fd(); }
+    [[nodiscard]] int event_fd(warp_pipeline_t pipeline = WARP_PIPELINE_A) const noexcept {
+        return (pipeline == WARP_PIPELINE_B) ? pipe_b_.eventfd.fd() : pipe_a_.eventfd.fd();
+    }
 
     [[nodiscard]] warp_status_t model_load(const warp_model_config_t& cfg,
                                            warp_model_load_result_t* out_result);
@@ -312,8 +345,8 @@ class WarpEngine {
     [[nodiscard]] warp_status_t staging_release(uint64_t lease_handle);
 
     [[nodiscard]] warp_status_t submit(const warp_request_t& req);
-    [[nodiscard]] warp_status_t drain_events(warp_event_t* out_events, uint32_t capacity,
-                                             uint32_t& out_count);
+    [[nodiscard]] warp_status_t drain_events(warp_pipeline_t pipeline, warp_event_t* out_events,
+                                             uint32_t capacity, uint32_t& out_count);
     [[nodiscard]] warp_status_t output_release(uint64_t slab_handle);
 
     [[nodiscard]] warp_status_t cancel(uint64_t request_id);
@@ -326,9 +359,18 @@ class WarpEngine {
 
   private:
     friend struct EngineWorker;
+    friend struct EngineWorkerB;
     friend struct ModelLifecycleOps;
+    friend struct PipeBModelLifecycleOps;
+    friend struct PipelineSharedOps;
+    friend struct ScopedEncoderOwnerLockA;
 
     struct PrivateTag {};
+
+    struct SafePointTask {
+        std::function<void()> fn;
+        std::promise<void> done;
+    };
 
     struct SubmitItem {
         warp_task_kind_t task_kind = WARP_TASK_GENERATE;
@@ -340,9 +382,12 @@ class WarpEngine {
         bool is_multimodal = false;
         bool needs_top_logprobs = false;
         bool pending_answer_now = false;
+        bool counted_in_pipe_b_pending = false;
         scheduler::GenerationRequest gen{};
         scheduler::ForcedScoreRequest score{};
         ClassifyRunInput classify{};
+        EmbedRunInput embed{};
+        std::vector<EmbedMediaSpan> embed_media_spans;
     };
 
     struct ActiveRequestState {
@@ -352,6 +397,7 @@ class WarpEngine {
         uint32_t step_index = 0U;
         bool needs_top_logprobs = false;
         bool is_score_forced = false;
+        bool is_multimodal = false;
     };
 
     struct PendingEvent {
@@ -376,11 +422,13 @@ class WarpEngine {
         uint64_t spsc_capacity = SpscRing::kDefaultCapacity;
         std::unique_ptr<StagingLeasePool> staging_pool;
         OutputSlabPoolConfig slab_cfg{};
+        std::unique_ptr<GreenCtxPartition> green_ctx_partition;
         std::unique_ptr<PipelineARuntime> pipe_a_runtime;
         std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer;
         std::unique_ptr<ModelResidencyManager> residency_manager;
         ModelLoaderFn model_loader;
         FootprintInspectorFn footprint_inspector;
+        uint64_t pipe_b_cublaslt_workspace_bytes = 0ULL;
         bool using_cuda_pinned = false;
         bool allow_synthetic_test_loader_fallback = false;
     };
@@ -389,6 +437,7 @@ class WarpEngine {
         ModelLoaderFn model_loader;
         FootprintInspectorFn footprint_inspector;
         warp_prober_result_t prober_result{};
+        uint64_t pipe_b_cublaslt_workspace_bytes = 0ULL;
         bool using_cuda_pinned = false;
         bool allow_synthetic_test_loader_fallback = false;
     };
@@ -408,12 +457,23 @@ class WarpEngine {
         bool active_classify_cancelled = false;
     };
 
+    struct WorkerBState {
+        std::optional<uint64_t> active_embed_request_id;
+        std::deque<SubmitItem> pending_submits;
+        std::deque<PendingEvent> pending_events;
+        std::deque<ControlCommand> deferred_controls;
+        std::deque<PendingTransition> pending_transitions;
+        std::vector<float> embed_output_scratch;
+        bool active_embed_cancelled = false;
+    };
+
     struct SharedState {
         std::unordered_map<uint64_t, RequestTrackEntry> known_requests;
         scheduler::EngineMetrics cached_metrics{};
         VramAccountingSnapshot last_accounting{};
         uint64_t vram_scratch_bytes = 0ULL;
         uint64_t vram_moe_bytes = 0ULL;
+        uint64_t pipe_b_vram_weights_bytes = 0ULL;
         std::vector<ModelSnapshot> model_snapshots;
         bool shutting_down = false;
     };
@@ -439,32 +499,174 @@ class WarpEngine {
     commit_submitted_item_locked(const warp_request_t& req, SubmitItem& item,
                                  const std::shared_ptr<ModelAdmissionRecord>& rec,
                                  uint32_t swa_blocks, uint32_t global_blocks);
+    [[nodiscard]] std::pair<uint64_t, uint64_t> estimate_pipe_b_runtime_overhead() const noexcept;
+    [[nodiscard]] Result<PipelineBRuntime*> ensure_pipe_b_runtime();
+    void process_safe_point_requests_from_worker_a() noexcept;
+
+    void notify_pipe_b_yield_waiters() noexcept {
+        {
+            const std::scoped_lock lk(sync_.pipe_b_yield_mu);
+        }
+        sync_.pipe_b_yield_cv.notify_all();
+    }
+
+    template <typename Fn> auto run_on_worker_a_safepoint(Fn&& fn) -> decltype(fn()) {
+        using Ret = decltype(fn());
+        bool is_worker_a = false;
+        bool alive = false;
+        {
+            const std::scoped_lock lk(sync_.mu);
+            is_worker_a = (std::this_thread::get_id() == sync_.worker_a_thread_id);
+            alive = sync_.worker_a_alive.load();
+        }
+        if (is_worker_a) {
+            return fn();
+        }
+        if (!alive) {
+            if constexpr (std::is_void_v<Ret>) {
+                return;
+            } else {
+                return Ret{};
+            }
+        }
+
+        if constexpr (std::is_void_v<Ret>) {
+            auto task = std::make_shared<SafePointTask>();
+            task->fn = [&fn] { fn(); };
+            std::future<void> fut = task->done.get_future();
+            {
+                const std::scoped_lock lk(sync_.mu);
+                if (!sync_.worker_a_alive.load()) {
+                    return;
+                }
+                sync_.queue.push_back(task);
+                sync_.pending.store(true);
+            }
+            notify_pipe_b_yield_waiters();
+            pipe_a_.control_channel.notify_space_available();
+            sync_.cv.notify_all();
+            fut.get();
+        } else {
+            std::optional<Ret> result;
+            auto task = std::make_shared<SafePointTask>();
+            task->fn = [&fn, &result] { result.emplace(fn()); };
+            std::future<void> fut = task->done.get_future();
+            {
+                const std::scoped_lock lk(sync_.mu);
+                if (!sync_.worker_a_alive.load()) {
+                    return Ret{};
+                }
+                sync_.queue.push_back(task);
+                sync_.pending.store(true);
+            }
+            notify_pipe_b_yield_waiters();
+            pipe_a_.control_channel.notify_space_available();
+            sync_.cv.notify_all();
+            fut.get();
+            return result.has_value() ? std::move(*result) : Ret{};
+        }
+    }
+
+    struct PipelineChannels {
+        SpscRing spsc_ring;
+        EventFdNotifier eventfd;
+        OutputSlabPool output_slabs;
+        ControlChannel<SubmitItem> control_channel;
+
+        PipelineChannels(uint64_t spsc_capacity, const OutputSlabPoolConfig& slab_cfg)
+            : spsc_ring(spsc_capacity), output_slabs(slab_cfg) {}
+    };
+
+    struct EngineCounters {
+        std::atomic<uint64_t> spsc_backpressure_stalls{0ULL};
+        std::atomic<uint64_t> refused_capacity_total{0ULL};
+    };
+
+    struct PipeBCounters {
+        std::atomic<uint32_t> pending{0U};
+        std::atomic<uint32_t> active_models{0U};
+        std::atomic<uint64_t> pipe_a_preempt_yields{0ULL};
+        std::atomic<uint64_t> cublaslt_allocated_bytes{0ULL};
+        std::atomic<uint64_t> local_scratch_bytes{0ULL};
+        std::atomic<bool> budget_accounted{false};
+        std::atomic<uint64_t> embed_requests_total{0ULL};
+        std::atomic<uint64_t> embed_items_total{0ULL};
+        std::atomic<uint64_t> embed_graph_launches{0ULL};
+        std::atomic<uint64_t> embed_eager_launches{0ULL};
+        std::atomic<uint64_t> vision_images_total{0ULL};
+        std::atomic<uint64_t> vision_encode_time_us{0ULL};
+        std::atomic<uint64_t> audio_clips_total{0ULL};
+        std::atomic<uint64_t> audio_encode_time_us{0ULL};
+        std::atomic<uint64_t> encoder_borrow_count{0ULL};
+        std::atomic<uint64_t> encoder_borrow_time_us{0ULL};
+    };
+
+    struct RuntimeSubsystems {
+        // Reverse-destruction order: residency_manager -> cuda_residency_transfer
+        // -> pipe_b_runtime -> pipe_a_runtime -> green_ctx_partition -> governor.
+        MemoryGovernorCore governor;
+        GovernorRuntimeBindings bindings{};
+        std::unique_ptr<GreenCtxPartition> green_ctx_partition;
+        std::unique_ptr<PipelineARuntime> pipe_a_runtime;
+        std::unique_ptr<PipelineBRuntime> pipe_b_runtime;
+        std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer;
+        std::unique_ptr<ModelResidencyManager> residency_manager;
+
+        RuntimeSubsystems(const BudgetSnapshot& base_budget,
+                          const GovernorRuntimeBindings& runtime_bindings,
+                          std::unique_ptr<GreenCtxPartition> green_ctx,
+                          std::unique_ptr<PipelineARuntime> pipe_a,
+                          std::unique_ptr<CudaResidencyTransfer> transfer,
+                          std::unique_ptr<ModelResidencyManager> residency) noexcept;
+        ~RuntimeSubsystems() noexcept;
+        RuntimeSubsystems(const RuntimeSubsystems&) = delete;
+        RuntimeSubsystems& operator=(const RuntimeSubsystems&) = delete;
+        RuntimeSubsystems(RuntimeSubsystems&&) = delete;
+        RuntimeSubsystems& operator=(RuntimeSubsystems&&) = delete;
+    };
+
+    struct SafePointCoordinator {
+        std::mutex encoder_owner_mu;
+        std::mutex pipe_b_yield_mu;
+        std::condition_variable pipe_b_yield_cv;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::shared_ptr<SafePointTask>> queue;
+        std::atomic<bool> pending{false};
+        std::atomic<bool> worker_a_alive{false};
+        std::thread::id worker_a_thread_id;
+    };
+
+    struct WorkerThreads {
+        // Reverse-destruction order: b joins/destroys before a.
+        std::jthread a;
+        std::jthread b;
+    };
 
     // Cache-line aligned (64 B) lock-free/sync primitives first to minimize class padding.
-    SpscRing spsc_ring_;
-    EventFdNotifier eventfd_;
-    OutputSlabPool output_slabs_;
-    ControlChannel<SubmitItem> control_channel_;
-
+    PipelineChannels pipe_a_;
+    PipelineChannels pipe_b_;
     std::unique_ptr<StagingLeasePool> staging_pool_;
-    std::atomic<uint64_t> spsc_backpressure_stalls_{0ULL};
-    std::atomic<uint64_t> refused_capacity_total_{0ULL};
+    EngineCounters counters_;
+    PipeBCounters pipe_b_stats_;
 
-    // Destruction order (reverse): worker_ -> models_ -> residency_manager_
-    // -> cuda_residency_transfer_ -> pipe_a_runtime_ -> governor_.
-    MemoryGovernorCore governor_;
-    GovernorRuntimeBindings runtime_bindings_{};
-    std::unique_ptr<PipelineARuntime> pipe_a_runtime_;
-    std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer_;
-    std::unique_ptr<ModelResidencyManager> residency_manager_;
+    // Destruction order (reverse): workers_.b -> workers_.a -> models_b_ -> models_
+    // -> rt_.residency_manager -> rt_.cuda_residency_transfer -> rt_.pipe_b_runtime
+    // -> rt_.pipe_a_runtime -> rt_.green_ctx_partition -> rt_.governor.
+    RuntimeSubsystems rt_;
     EngineConfig config_;
+    SafePointCoordinator sync_;
+    mutable std::mutex accounting_mu_;
+
     detail::LoadedModelMap models_;
+    detail::LoadedModelMap models_b_;
     WorkerState worker_state_;
+    WorkerBState worker_b_state_;
     mutable std::shared_mutex admission_dir_mu_;
     std::vector<std::shared_ptr<ModelAdmissionRecord>> admission_dir_;
     mutable std::mutex state_mu_;
     SharedState shared_;
-    std::jthread worker_;
+    WorkerThreads workers_;
 };
 
 [[nodiscard]] warp_status_t create_test_engine(const warp_engine_options_t* opts,

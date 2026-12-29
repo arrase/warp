@@ -684,10 +684,10 @@ TEST(AttnCoreTest, ActiveFlopsAndDecodeActiveBytes) {
 }
 
 TEST(AttnCoreTest, NonPagedConfigAndCuSeqlensValidation) {
-    for (const int hd : {64, 80, 256}) {
+    for (const int hd : {64, 80, 256, 512}) {
         EXPECT_TRUE(is_supported_phase11_nonpaged_head_dim(hd)) << "hd=" << hd;
     }
-    for (const int hd : {-256, 0, 32, 72, 96, 128, 512}) {
+    for (const int hd : {-256, 0, 32, 72, 96, 128}) {
         EXPECT_FALSE(is_supported_phase11_nonpaged_head_dim(hd)) << "hd=" << hd;
     }
 
@@ -743,7 +743,7 @@ TEST(AttnCoreTest, NonPagedConfigAndCuSeqlensValidation) {
         cfg.head_dim = bad_hd;
         EXPECT_EQ(validate_attn_nonpaged_config(cfg), WARP_ERR_INVALID_ARG);
     }
-    for (const std::pair<int, int> bad_heads :
+    for (const auto& bad_heads :
          std::array<std::pair<int, int>, 5U>{{{0, 4}, {16, 0}, {16, 3}, {17, 1}, {32, 1}}}) {
         AttnNonPagedConfig cfg = base;
         cfg.n_head = bad_heads.first;

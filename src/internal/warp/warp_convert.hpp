@@ -32,6 +32,12 @@ enum class Fp8QuantMethod : uint8_t {
     Gptq,
 };
 
+enum class EmbeddingPrecision : uint8_t {
+    BF16 = 0U,
+    FP8 = 1U,
+    MXFP8 = 2U,
+};
+
 [[nodiscard]] constexpr std::string_view nvfp4_quant_method_name(Nvfp4QuantMethod method) noexcept {
     using enum Nvfp4QuantMethod;
     switch (method) {
@@ -70,6 +76,23 @@ parse_nvfp4_quant_method(std::string_view name) noexcept;
 }
 
 [[nodiscard]] std::optional<Fp8QuantMethod> parse_fp8_quant_method(std::string_view name) noexcept;
+
+[[nodiscard]] constexpr std::string_view
+embedding_precision_name(EmbeddingPrecision precision) noexcept {
+    using enum EmbeddingPrecision;
+    switch (precision) {
+    case BF16:
+        return "bf16";
+    case FP8:
+        return "fp8";
+    case MXFP8:
+        return "mxfp8";
+    }
+    return "";
+}
+
+[[nodiscard]] std::optional<EmbeddingPrecision>
+parse_embedding_precision(std::string_view name) noexcept;
 
 struct ConvertQuantRequest {
     std::string_view tensor_name;
@@ -112,6 +135,7 @@ struct ConvertOptions {
     std::filesystem::path expert_profile_path;
     Nvfp4QuantMethod nvfp4_method = Nvfp4QuantMethod::Auto;
     Fp8QuantMethod fp8_method = Fp8QuantMethod::Auto;
+    EmbeddingPrecision embedding_precision = EmbeddingPrecision::BF16;
     int32_t device_index = 0;
     bool fuse_gate_up = true;
     std::filesystem::path drafter_dir;

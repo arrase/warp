@@ -45,10 +45,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] scheduler::BackendRuntimeRefs runtime_refs() noexcept override;
     [[nodiscard]] scheduler::BackendOutputBuffers output_buffers() noexcept override;
     [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
-    [[nodiscard]] scheduler::VisionCapabilities vision_capabilities() const noexcept override;
-    [[nodiscard]] scheduler::AudioCapabilities audio_capabilities() const noexcept override;
-    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>>
-    suffix_drafter_ignored_token_ranges() const override;
+    [[nodiscard]] scheduler::BackendMediaInfo media_info() const noexcept override;
     [[nodiscard]] warp_status_t
     encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
                          scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;
@@ -69,6 +66,11 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
                                                      float* d_logits_f32_out,
                                                      cudaStream_t stream) override;
+
+    [[nodiscard]] warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
+                                                           int64_t rows, int slice_idx,
+                                                           float* d_logits_f32_out,
+                                                           cudaStream_t stream) override;
 
     [[nodiscard]] warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg,
                                             size_t new_swa_max_pages,
@@ -161,6 +163,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     uint8_t* d_lm_mxfp8_codes_ = nullptr;
     uint8_t* d_lm_mxfp8_scales_ = nullptr;
     float* d_decode_logits_ = nullptr;
+    const uint16_t* last_decode_norm_in_ = nullptr;
 
     // VA_Scratch partitioning for UnifiedEmbedder transient scratch & single-chunk media outputs.
     std::byte* d_unified_scratch_base_ = nullptr;

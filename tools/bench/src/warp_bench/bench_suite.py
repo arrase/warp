@@ -38,6 +38,7 @@ class ModelBenchSpec:
     l2_baseline: str | None = None
     l3_baseline: str | None = None
     l3_server_args: tuple[str, ...] = ()
+    include_gemm_ref: bool = True
 
 
 MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
@@ -68,7 +69,28 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         l2_baseline="l2_pplx_decider_4b.json",
         l3_baseline="l3_pplx_decider_4b.json",
     ),
+    "embeddinggemma-2:latest": ModelBenchSpec(
+        slug="embeddinggemma_2",
+        vision_suite="embgemma2_encoders",
+        vision_section="vision",
+        l2_baseline="l2_embeddinggemma_2.json",
+        l3_baseline="l3_embeddinggemma_2.json",
+        include_gemm_ref=False,
+    ),
 }
+_MODEL_ID_ALIASES: dict[str, str] = {
+    "embeddinggemma-2": "embeddinggemma-2:latest",
+}
+
+
+def _normalize_model_id(model_id: str) -> str:
+    return _MODEL_ID_ALIASES.get(model_id, model_id)
+
+
+def _lookup_model_spec(model_id: str) -> ModelBenchSpec | None:
+    return MODEL_BENCH_SPECS.get(_normalize_model_id(model_id))
+
+
 MODEL_GEMM_SUITES: frozenset[str] = frozenset(
     spec.gemm_suite for spec in MODEL_BENCH_SPECS.values() if spec.gemm_suite is not None
 )
@@ -175,7 +197,7 @@ def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tup
             _WarpModelInput(
                 warp_file=warp_file,
                 model_id=model_id,
-                spec=MODEL_BENCH_SPECS.get(model_id),
+                spec=_lookup_model_spec(model_id),
                 reference_path=reference_dir / gemm_ref_filename(model_id),
                 media_sections=media_sections,
             )
@@ -324,7 +346,7 @@ def reference_matches(reference_path: Path, env: ProbeEnvironment, model_id: str
 
 
 def gemm_ref_filename(model_id: str) -> str:
-    spec = MODEL_BENCH_SPECS.get(model_id)
+    spec = _lookup_model_spec(model_id)
     if spec is not None:
         return f"l1_gemm_ref_{spec.slug}.json"
     slug = _SLUG_NON_ALNUM_RE.sub("_", model_id.lower()).strip("_")
@@ -334,7 +356,7 @@ def gemm_ref_filename(model_id: str) -> str:
 
 
 def l2_baseline_filename(model_id: str) -> str:
-    spec = MODEL_BENCH_SPECS.get(model_id)
+    spec = _lookup_model_spec(model_id)
     if spec is not None and spec.l2_baseline is not None:
         return spec.l2_baseline
     supported = ", ".join(sorted(mid for mid, s in MODEL_BENCH_SPECS.items() if s.l2_baseline is not None))
@@ -342,7 +364,7 @@ def l2_baseline_filename(model_id: str) -> str:
 
 
 def l3_baseline_filename(model_id: str) -> str:
-    spec = MODEL_BENCH_SPECS.get(model_id)
+    spec = _lookup_model_spec(model_id)
     if spec is not None and spec.l3_baseline is not None:
         return spec.l3_baseline
     supported = ", ".join(sorted(mid for mid, s in MODEL_BENCH_SPECS.items() if s.l3_baseline is not None))
@@ -398,7 +420,8 @@ def _validate_selected_l1_suites(
 
 
 def _match_explicit_model_warp(warp_inputs: Sequence[_WarpModelInput], model_id: str) -> Path | None:
-    matched = next((inp.warp_file for inp in warp_inputs if inp.model_id == model_id), None)
+    target_id = _normalize_model_id(model_id)
+    matched = next((inp.warp_file for inp in warp_inputs if _normalize_model_id(inp.model_id) == target_id), None)
     if matched is not None:
         return matched
     if len(warp_inputs) == 1:
@@ -422,11 +445,12 @@ def _resolve_l2_targets(
             raise ValueError("--suites 'l2' requires an L2-capable --warp-file without --skip-l2")
         return []
     if model_id is not None:
-        l2_baseline_filename(model_id)
-        matched = _match_explicit_model_warp(warp_inputs, model_id)
+        canonical_id = _normalize_model_id(model_id)
+        l2_baseline_filename(canonical_id)
+        matched = _match_explicit_model_warp(warp_inputs, canonical_id)
         if matched is None:
             raise ValueError("--suites 'l2' requires an L2-capable --warp-file")
-        return [(matched, model_id)]
+        return [(matched, canonical_id)]
     targets = [
         (inp.warp_file, inp.model_id)
         for inp in warp_inputs
@@ -451,8 +475,9 @@ def _resolve_l3_targets(
             raise ValueError("--suites 'l3' requires --warp-bin or --l3-url without --skip-l3")
         return []
     if model_id is not None:
-        l3_baseline_filename(model_id)
-        return [(_match_explicit_model_warp(warp_inputs, model_id), model_id)]
+        canonical_id = _normalize_model_id(model_id)
+        l3_baseline_filename(canonical_id)
+        return [(_match_explicit_model_warp(warp_inputs, canonical_id), canonical_id)]
     if not warp_inputs:
         return [(None, DEFAULT_L2_MODEL_ID)]
     targets: list[tuple[Path | None, str]] = [
@@ -601,7 +626,7 @@ def run_bench_serve(  # noqa: PLR0913
                 str(l3_options.port),
             ]
         )
-        spec = MODEL_BENCH_SPECS.get(model_id)
+        spec = _lookup_model_spec(model_id)
         if spec is not None:
             cmd.extend(f"--server-arg={server_arg}" for server_arg in spec.l3_server_args)
     if l2_baseline_path is not None and l2_baseline_path.is_file():
@@ -721,13 +746,21 @@ def _select_model_suite(
     return candidate if candidate is not None and candidate in suites else None
 
 
+def _wants_gemm_ref(suites: set[str] | None, spec: ModelBenchSpec | None, inp: _WarpModelInput) -> bool:
+    if suites is not None:
+        return "gemm_ref" in suites
+    if spec is None:
+        return True
+    return spec.include_gemm_ref or spec.gemm_suite is not None or inp.reference_path.is_file()
+
+
 def _check_model_l1(
     run: _SuiteRunSetup,
     inp: _WarpModelInput,
     suites: set[str] | None,
 ) -> bool:
-    want_ref = suites is None or "gemm_ref" in suites
     spec = _require_model_spec(inp) if suites is None else inp.spec
+    want_ref = _wants_gemm_ref(suites, spec, inp)
     gemm_suite = _select_model_suite(suites, spec.gemm_suite if spec is not None else None)
     vision_suite = _select_model_suite(suites, spec.vision_suite if spec is not None else None)
 
@@ -776,7 +809,7 @@ def _check_l3_baseline(
         )
         return True
 
-    spec = MODEL_BENCH_SPECS.get(model_id)
+    spec = _lookup_model_spec(model_id)
     l2_path = ctx.baselines_dir / spec.l2_baseline if spec is not None and spec.l2_baseline is not None else None
     current_path = ctx.tmp_dir / filename
     print(f"[bench_suite] RUN {baseline_path.stem}")
@@ -1015,8 +1048,8 @@ def _stage_model_l1_update(
     inp: _WarpModelInput,
     suites: set[str] | None,
 ) -> list[tuple[Path, Path]] | None:
-    want_ref = suites is None or "gemm_ref" in suites
     spec = _require_model_spec(inp) if suites is None else inp.spec
+    want_ref = _wants_gemm_ref(suites, spec, inp)
     gemm_suite = _select_model_suite(suites, spec.gemm_suite if spec is not None else None)
     vision_suite = _select_model_suite(suites, spec.vision_suite if spec is not None else None)
 
@@ -1080,7 +1113,7 @@ def _stage_l3_updates(
 ) -> bool:
     for l3_warp, l3_model_id in l3_targets:
         l3_dst = run.ctx.baselines_dir / l3_baseline_filename(l3_model_id)
-        spec = MODEL_BENCH_SPECS.get(l3_model_id)
+        spec = _lookup_model_spec(l3_model_id)
         fallback_l2 = (
             run.ctx.baselines_dir / spec.l2_baseline if spec is not None and spec.l2_baseline is not None else None
         )

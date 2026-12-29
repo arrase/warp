@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -23,9 +24,11 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -85,6 +88,22 @@ inline constexpr uint32_t kL2MediaAudio30sSoftTokens = 750U;
 inline constexpr int kL2MediaPrefixTextTokens = 8;
 inline constexpr int kL2MediaMidTextTokens = 4;
 inline constexpr int kL2MediaSuffixTextTokens = 8;
+inline constexpr uint32_t kEmbg2MaxBatch = 64U;
+inline constexpr uint32_t kEmbg2MaxContext = 2048U;
+inline constexpr uint32_t kEmbg2EmbedDim = 768U;
+inline constexpr double kEmbg2P0UltraSlaMs = 2.0;
+inline constexpr int kEmbg2MinShortWarmup = 3;
+inline constexpr int kEmbg2MinShortIters = 20;
+inline constexpr int kEmbg2MinBatchIters = 10;
+inline constexpr int kEmbg2MinCoexistIters = 16;
+inline constexpr uint32_t kEmbg2AudioMelBins = 128U;
+inline constexpr uint32_t kEmbg2AudioMel1s = 99U;
+inline constexpr uint32_t kEmbg2AudioMel10s = 999U;
+inline constexpr uint32_t kEmbg2AudioMel30s = 2999U;
+inline constexpr int kEmbg2CoexistGenPromptLen = 128;
+inline constexpr uint32_t kEmbg2CoexistGenTokens = 24U;
+inline constexpr uint32_t kEmbg2CoexistChunkTokens = 256U;
+inline constexpr uint64_t kEmbg2CoexistPipeAReqBase = 0x10000000ULL;
 
 struct DecodeWorkload {
     std::string_view key;
@@ -900,11 +919,12 @@ struct BatchSlabGuard {
 };
 
 template <typename IsDone, typename Handler>
-void drain_events_until(warp_engine_t* engine, int event_fd, IsDone&& is_done, Handler&& on_event) {
+void drain_pipeline_events_until(warp_engine_t* engine, warp_pipeline_t pipeline, int event_fd,
+                                 IsDone&& is_done, Handler&& on_event) {
     std::array<warp_event_t, kDrainBatchCap> events{};
     while (!is_done()) {
         uint32_t count = 0U;
-        check_status(warp_drain_events(engine, WARP_PIPELINE_A, events.data(),
+        check_status(warp_drain_events(engine, pipeline, events.data(),
                                        static_cast<uint32_t>(events.size()), &count),
                      "warp_drain_events");
         if (count == 0U) {
@@ -953,6 +973,12 @@ void drain_events_until(warp_engine_t* engine, int event_fd, IsDone&& is_done, H
             }
         }
     }
+}
+
+template <typename IsDone, typename Handler>
+void drain_events_until(warp_engine_t* engine, int event_fd, IsDone&& is_done, Handler&& on_event) {
+    drain_pipeline_events_until(engine, WARP_PIPELINE_A, event_fd, std::forward<IsDone>(is_done),
+                                std::forward<Handler>(on_event));
 }
 
 struct L2BenchRuntime {
@@ -2959,6 +2985,791 @@ BenchResult run_pplx_l2_bench(const BenchCliOptions& options,
     return result;
 }
 
+// ---- Pipeline B EmbeddingGemma-2 L2 benchmark ----
+
+struct Embgemma2L2Runtime {
+    const GpuBenchContext& ctx;
+    warp_engine_t* engine = nullptr;
+    int event_fd_a = -1;
+    int event_fd_b = -1;
+    warp_model_info_t model_info{};
+    const L2MetaInfo& meta_info;
+    std::vector<int32_t> token_pool;
+    int warmup = kDefaultL2Warmup;
+    int iters = kDefaultL2Iters;
+    uint64_t next_request_id = 1ULL;
+};
+
+struct EmbedPayloadSpec {
+    std::vector<int32_t> tokens;
+    std::vector<uint32_t> seq_offsets;
+    std::vector<L2MediaItem> items;
+    std::vector<uint32_t> item_seq_indices;
+    uint32_t total_soft_tokens = 0U;
+    bool has_image = false;
+    bool has_audio = false;
+};
+
+[[nodiscard]] std::vector<std::byte> make_l2_media_mel128(uint32_t mel_frames) {
+    const size_t total_floats = static_cast<size_t>(mel_frames) * size_t{kEmbg2AudioMelBins};
+    std::vector<std::byte> out(total_floats * sizeof(float));
+    auto* const ptr = reinterpret_cast<float*>(out.data());
+    for (uint32_t f = 0U; f < mel_frames; ++f) {
+        for (uint32_t b = 0U; b < kEmbg2AudioMelBins; ++b) {
+            const float v = -4.0F + (2.5F * std::sin((0.031F * static_cast<float>(f)) +
+                                                     (0.11F * static_cast<float>(b))));
+            ptr[(static_cast<size_t>(f) * size_t{kEmbg2AudioMelBins}) + static_cast<size_t>(b)] = v;
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] EmbedPayloadSpec build_embed_text_payload(const Embgemma2L2Runtime& rt,
+                                                        uint32_t batch_size, int seq_len,
+                                                        uint64_t seed) {
+    EmbedPayloadSpec spec{};
+    spec.tokens.reserve(static_cast<size_t>(batch_size) * static_cast<size_t>(seq_len));
+    spec.seq_offsets.reserve(static_cast<size_t>(batch_size) + 1U);
+    spec.seq_offsets.push_back(0U);
+    for (uint32_t b = 0U; b < batch_size; ++b) {
+        const std::vector<int32_t> seq = make_prompt_tokens(
+            rt.token_pool, rt.meta_info.bos_token_id, seq_len, seed + static_cast<uint64_t>(b));
+        spec.tokens.insert(spec.tokens.end(), seq.begin(), seq.end());
+        spec.seq_offsets.push_back(static_cast<uint32_t>(spec.tokens.size()));
+    }
+    return spec;
+}
+
+[[nodiscard]] EmbedPayloadSpec
+build_embed_multimodal_payload(const Embgemma2L2Runtime& rt, bool with_image, uint32_t mel_frames,
+                               const std::vector<std::byte>& rgb8,
+                               const std::vector<std::byte>& mel128) {
+    EmbedPayloadSpec spec{};
+    spec.has_image = with_image;
+    spec.has_audio = (mel_frames > 0U);
+
+    const std::vector<int32_t> prefix = make_prompt_tokens(rt.token_pool, rt.meta_info.bos_token_id,
+                                                           kL2MediaPrefixTextTokens, 0xE24D0001ULL);
+    spec.tokens.insert(spec.tokens.end(), prefix.begin(), prefix.end());
+
+    if (with_image) {
+        if (rt.meta_info.boi_token_id < 0 || rt.meta_info.image_token_id < 0 ||
+            rt.meta_info.eoi_token_id < 0) {
+            throw BenchError("embeddinggemma-2 image case requires vision_config token IDs");
+        }
+        spec.tokens.push_back(rt.meta_info.boi_token_id);
+        const auto tok_off = static_cast<uint32_t>(spec.tokens.size());
+        spec.tokens.insert(spec.tokens.end(), kL2MediaImageSoftTokens, rt.meta_info.image_token_id);
+        spec.tokens.push_back(rt.meta_info.eoi_token_id);
+        spec.items.push_back(L2MediaItem{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = tok_off,
+            .token_count = kL2MediaImageSoftTokens,
+            .dim0 = kL2MediaImageHeight,
+            .dim1 = kL2MediaImageWidth,
+            .dim2 = 3U,
+            .bytes = rgb8,
+        });
+        spec.item_seq_indices.push_back(0U);
+        spec.total_soft_tokens += kL2MediaImageSoftTokens;
+    }
+
+    if (with_image && mel_frames > 0U) {
+        const std::vector<int32_t> mid =
+            make_suffix_tokens(rt.token_pool, kL2MediaMidTextTokens, 0xE24D0002ULL);
+        spec.tokens.insert(spec.tokens.end(), mid.begin(), mid.end());
+    }
+
+    if (mel_frames > 0U) {
+        if (rt.meta_info.boa_token_id < 0 || rt.meta_info.audio_token_id < 0 ||
+            rt.meta_info.eoa_token_id < 0) {
+            throw BenchError("embeddinggemma-2 audio case requires audio_config token IDs");
+        }
+        const uint32_t soft_tokens = (mel_frames + 3U) / 4U;
+        spec.tokens.push_back(rt.meta_info.boa_token_id);
+        const auto tok_off = static_cast<uint32_t>(spec.tokens.size());
+        spec.tokens.insert(spec.tokens.end(), soft_tokens, rt.meta_info.audio_token_id);
+        spec.tokens.push_back(rt.meta_info.eoa_token_id);
+        spec.items.push_back(L2MediaItem{
+            .kind = WARP_MEDIA_AUDIO_MEL128,
+            .token_offset = tok_off,
+            .token_count = soft_tokens,
+            .dim0 = mel_frames,
+            .dim1 = kEmbg2AudioMelBins,
+            .dim2 = static_cast<uint32_t>(sizeof(float)),
+            .bytes = mel128,
+        });
+        spec.item_seq_indices.push_back(0U);
+        spec.total_soft_tokens += soft_tokens;
+    }
+
+    const std::vector<int32_t> suffix =
+        make_suffix_tokens(rt.token_pool, kL2MediaSuffixTextTokens, 0xE24D0003ULL);
+    spec.tokens.insert(spec.tokens.end(), suffix.begin(), suffix.end());
+    spec.seq_offsets = {0U, static_cast<uint32_t>(spec.tokens.size())};
+    return spec;
+}
+
+void submit_embed_payload(warp_engine_t* engine, const char* model_id, uint64_t req_id,
+                          const EmbedPayloadSpec& spec, uint32_t dimensions, uint64_t hash_seed) {
+    const uint32_t batch_size = static_cast<uint32_t>(spec.seq_offsets.size() - 1U);
+    uint64_t cursor = sizeof(warp_embed_payload_header_t);
+
+    const auto tok_off = static_cast<uint32_t>(cursor);
+    const uint64_t tok_bytes = static_cast<uint64_t>(spec.tokens.size()) * sizeof(int32_t);
+    cursor += tok_bytes;
+
+    const auto off_off = static_cast<uint32_t>(cursor);
+    const uint64_t off_bytes = static_cast<uint64_t>(spec.seq_offsets.size()) * sizeof(uint32_t);
+    cursor += off_bytes;
+
+    uint32_t items_off = 0U;
+    uint32_t seq_idx_off = 0U;
+    std::vector<uint64_t> item_byte_offsets;
+    if (!spec.items.empty()) {
+        cursor = round_up_u64(cursor, alignof(warp_media_item_desc_t));
+        items_off = static_cast<uint32_t>(cursor);
+        cursor += static_cast<uint64_t>(spec.items.size()) * sizeof(warp_media_item_desc_t);
+
+        cursor = round_up_u64(cursor, alignof(uint32_t));
+        seq_idx_off = static_cast<uint32_t>(cursor);
+        cursor += static_cast<uint64_t>(spec.item_seq_indices.size()) * sizeof(uint32_t);
+
+        item_byte_offsets.reserve(spec.items.size());
+        for (const L2MediaItem& item : spec.items) {
+            cursor = round_up_u64(cursor, 64ULL);
+            item_byte_offsets.push_back(cursor);
+            cursor += static_cast<uint64_t>(item.bytes.size());
+        }
+    }
+
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(warp_staging_lease_t);
+    check_status(warp_staging_acquire(engine, cursor, &lease), "warp_staging_acquire(embed)");
+    StagingLeaseGuard lease_guard(engine, lease.handle);
+
+    auto* const base = static_cast<std::byte*>(lease.data);
+    warp_embed_payload_header_t hdr{};
+    hdr.struct_size = sizeof(warp_embed_payload_header_t);
+    hdr.magic = WARP_EMBED_PAYLOAD_MAGIC;
+    hdr.batch_size = batch_size;
+    hdr.total_tokens = static_cast<uint32_t>(spec.tokens.size());
+    hdr.item_count = static_cast<uint32_t>(spec.items.size());
+    hdr.tokens_byte_offset = tok_off;
+    hdr.seq_offsets_byte_offset = off_off;
+    hdr.items_byte_offset = items_off;
+    hdr.item_seq_indices_byte_offset = seq_idx_off;
+    hdr.total_payload_bytes = cursor;
+
+    std::memcpy(base, &hdr, sizeof(hdr));
+    std::memcpy(base + tok_off, spec.tokens.data(), static_cast<size_t>(tok_bytes));
+    std::memcpy(base + off_off, spec.seq_offsets.data(), static_cast<size_t>(off_bytes));
+
+    if (!spec.items.empty()) {
+        std::memcpy(base + seq_idx_off, spec.item_seq_indices.data(),
+                    spec.item_seq_indices.size() * sizeof(uint32_t));
+        for (size_t i = 0U; i < spec.items.size(); ++i) {
+            const L2MediaItem& item = spec.items[i];
+            warp_media_item_desc_t desc{};
+            desc.kind = item.kind;
+            desc.token_offset = item.token_offset;
+            desc.token_count = item.token_count;
+            desc.dim0 = item.dim0;
+            desc.dim1 = item.dim1;
+            desc.dim2 = item.dim2;
+            desc.byte_offset = item_byte_offsets[i];
+            desc.byte_length = static_cast<uint64_t>(item.bytes.size());
+            desc.content_hash_lo = mix_seed(hash_seed + (i * 2ULL) + 1ULL);
+            desc.content_hash_hi = mix_seed((hash_seed << 8U) ^ (i + 17ULL));
+            std::memcpy(base + items_off + (i * sizeof(desc)), &desc, sizeof(desc));
+            std::memcpy(base + item_byte_offsets[i], item.bytes.data(), item.bytes.size());
+        }
+    }
+
+    warp_request_t req{};
+    req.struct_size = sizeof(warp_request_t);
+    req.task_kind = static_cast<uint32_t>(WARP_TASK_EMBED);
+    req.request_id = req_id;
+    req.model_id = model_id;
+    req.prompt_tokens = nullptr;
+    req.prompt_token_count = 0U;
+    req.staging_lease_handle = lease.handle;
+    req.priority = static_cast<uint32_t>(WARP_PRIORITY_P0_ULTRA);
+    req.flags = WARP_REQ_FLAG_NONE;
+    req.embed_dimensions = dimensions;
+    check_status(warp_submit(engine, &req), "warp_submit(embed)");
+    lease_guard.dismiss();
+}
+
+void validate_unit_embedding_f32(std::span<const float> vec, std::string_view label) {
+    double sum_sq = 0.0;
+    for (const float v : vec) {
+        if (!std::isfinite(v)) {
+            throw BenchError(std::format("{} emitted non-finite embedding value", label));
+        }
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const double norm = std::sqrt(sum_sq);
+    if (std::abs(norm - 1.0) > 1e-3) {
+        throw BenchError(std::format("{} embedding L2 norm {} outside 1.0 +/- 1e-3", label, norm));
+    }
+}
+
+[[nodiscard]] double run_embed_once(Embgemma2L2Runtime& rt, const EmbedPayloadSpec& spec,
+                                    std::string_view label, uint64_t hash_seed) {
+    const uint32_t expected_batch = static_cast<uint32_t>(spec.seq_offsets.size() - 1U);
+    const uint32_t expected_dim =
+        (rt.model_info.embedding_dim > 0U) ? rt.model_info.embedding_dim : kEmbg2EmbedDim;
+    const uint64_t req_id = rt.next_request_id++;
+
+    uint32_t seen_items = 0U;
+    bool finished = false;
+    std::vector<float> last_vec(expected_dim, 0.0F);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    submit_embed_payload(rt.engine, rt.model_info.model_id, req_id, spec, expected_dim, hash_seed);
+    drain_pipeline_events_until(
+        rt.engine, WARP_PIPELINE_B, rt.event_fd_b, [&]() { return finished; },
+        [&](const warp_event_t& ev) {
+            if (ev.request_id != req_id) {
+                throw BenchError(std::format("{} received event for unexpected req_id {}", label,
+                                             ev.request_id));
+            }
+            check_status(static_cast<warp_status_t>(ev.status), label);
+            if (ev.event_kind != static_cast<uint8_t>(WARP_EVENT_EMBED) ||
+                ev.output_slab_kind != static_cast<uint8_t>(WARP_SLAB_EMBED) ||
+                ev.aux_u32 != expected_dim ||
+                ev.output_slab_bytes != (expected_dim * sizeof(float)) ||
+                ev.output_slab_data == nullptr) {
+                throw BenchError(std::format("{} received malformed WARP_EVENT_EMBED", label));
+            }
+            ++seen_items;
+            if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                std::memcpy(last_vec.data(), ev.output_slab_data, ev.output_slab_bytes);
+                finished = true;
+            }
+        });
+    const auto t1 = std::chrono::steady_clock::now();
+
+    if (seen_items != expected_batch) {
+        throw BenchError(
+            std::format("{} expected {} embed events, got {}", label, expected_batch, seen_items));
+    }
+    validate_unit_embedding_f32(last_vec, label);
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+void run_embg2_text_latency_case(Embgemma2L2Runtime& rt, std::string_view case_id, int seq_len,
+                                 std::optional<double> sla_limit,
+                                 std::vector<BenchCase>& out_cases) {
+    const EmbedPayloadSpec spec =
+        build_embed_text_payload(rt, 1U, seq_len, 0xE27E0000ULL + static_cast<uint64_t>(seq_len));
+    const int warmup = std::max(rt.warmup, kEmbg2MinShortWarmup);
+    const int iters = std::max(rt.iters, kEmbg2MinShortIters);
+
+    for (int i = 0; i < warmup; ++i) {
+        (void)run_embed_once(rt, spec, case_id, 0x100ULL + static_cast<uint64_t>(i));
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 embed text latency");
+
+    const warp_engine_metrics_t before = query_metrics(rt.engine);
+    std::vector<double> lat_samples;
+    lat_samples.reserve(static_cast<size_t>(iters));
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < iters; ++i) {
+        lat_samples.push_back(
+            run_embed_once(rt, spec, case_id, 0x200ULL + static_cast<uint64_t>(i)));
+        window.sample_peak();
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const warp_engine_metrics_t after = query_metrics(rt.engine);
+    const double pinned_mib = static_cast<double>(after.pinned_ram_peak_bytes) / kBytesPerMib;
+
+    BenchExtraMap extras;
+    extras.emplace("batch_size", uint64_t{1ULL});
+    extras.emplace("seq_len", static_cast<uint64_t>(seq_len));
+    extras.emplace("embed_graph_launches",
+                   sat_sub_u64_local(after.embed_graph_launches, before.embed_graph_launches));
+    extras.emplace("embed_eager_launches",
+                   sat_sub_u64_local(after.embed_eager_launches, before.embed_eager_launches));
+
+    out_cases.push_back(make_l2_case(std::string(case_id), "embed_latency", "ms", "lower_is_better",
+                                     compute_stats(lat_samples), telemetry, pinned_mib, sla_limit,
+                                     std::nullopt, std::move(extras)));
+}
+
+void run_embg2_text_throughput_case(Embgemma2L2Runtime& rt, std::string_view case_id,
+                                    uint32_t batch_size, int seq_len,
+                                    std::vector<BenchCase>& out_cases) {
+    const EmbedPayloadSpec spec = build_embed_text_payload(
+        rt, batch_size, seq_len, 0xE2BA0000ULL + static_cast<uint64_t>(batch_size));
+    const int warmup = std::max(rt.warmup, kDefaultL2Warmup);
+    const int iters = std::max(rt.iters, kEmbg2MinBatchIters);
+
+    for (int i = 0; i < warmup; ++i) {
+        (void)run_embed_once(rt, spec, case_id, 0x300ULL + static_cast<uint64_t>(i));
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 embed text throughput");
+
+    std::vector<double> lat_samples;
+    std::vector<double> emb_s_samples;
+    lat_samples.reserve(static_cast<size_t>(iters));
+    emb_s_samples.reserve(static_cast<size_t>(iters));
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < iters; ++i) {
+        const double ms = run_embed_once(rt, spec, case_id, 0x400ULL + static_cast<uint64_t>(i));
+        window.sample_peak();
+        lat_samples.push_back(ms);
+        emb_s_samples.push_back((static_cast<double>(batch_size) * 1000.0) / std::max(ms, 1e-9));
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+
+    BenchExtraMap extras;
+    extras.emplace("batch_size", static_cast<uint64_t>(batch_size));
+    extras.emplace("seq_len", static_cast<uint64_t>(seq_len));
+    extras.emplace("latency_p50_ms", compute_stats(lat_samples).p50);
+
+    out_cases.push_back(make_l2_case(std::string(case_id), "embed_throughput", "emb/s",
+                                     "higher_is_better", compute_stats(emb_s_samples), telemetry,
+                                     pinned_mib, std::nullopt, std::nullopt, std::move(extras)));
+}
+
+void run_embg2_multimodal_case(Embgemma2L2Runtime& rt, std::string_view case_id,
+                               std::string_view metric, const EmbedPayloadSpec& spec,
+                               uint32_t mel_frames, std::vector<BenchCase>& out_cases) {
+    uint64_t hash_seed = 0xE2900001ULL;
+    for (int i = 0; i < rt.warmup; ++i) {
+        (void)run_embed_once(rt, spec, case_id, hash_seed++);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 embed multimodal");
+
+    const warp_engine_metrics_t before = query_metrics(rt.engine);
+    std::vector<double> lat_samples;
+    lat_samples.reserve(static_cast<size_t>(rt.iters));
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        lat_samples.push_back(run_embed_once(rt, spec, case_id, hash_seed++));
+        window.sample_peak();
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const warp_engine_metrics_t after = query_metrics(rt.engine);
+    const double pinned_mib = static_cast<double>(after.pinned_ram_peak_bytes) / kBytesPerMib;
+
+    if (spec.has_image && after.vision_images_total <= before.vision_images_total) {
+        throw BenchError(std::format("{} expected vision_images_total to advance", case_id));
+    }
+    if (spec.has_audio && after.audio_clips_total <= before.audio_clips_total) {
+        throw BenchError(std::format("{} expected audio_clips_total to advance", case_id));
+    }
+
+    BenchExtraMap extras;
+    extras.emplace("prompt_tokens", static_cast<uint64_t>(spec.tokens.size()));
+    extras.emplace("media_soft_tokens", static_cast<uint64_t>(spec.total_soft_tokens));
+    if (spec.has_image) {
+        extras.emplace("image_width", static_cast<uint64_t>(kL2MediaImageWidth));
+        extras.emplace("image_height", static_cast<uint64_t>(kL2MediaImageHeight));
+        const uint64_t vis_us =
+            sat_sub_u64_local(after.vision_encode_time_us, before.vision_encode_time_us);
+        extras.emplace("vision_encode_ms_per_req",
+                       (static_cast<double>(vis_us) / 1000.0) / static_cast<double>(rt.iters));
+    }
+    if (spec.has_audio) {
+        extras.emplace("mel_frames", static_cast<uint64_t>(mel_frames));
+        const uint64_t aud_us =
+            sat_sub_u64_local(after.audio_encode_time_us, before.audio_encode_time_us);
+        extras.emplace("audio_encode_ms_per_req",
+                       (static_cast<double>(aud_us) / 1000.0) / static_cast<double>(rt.iters));
+    }
+    extras.emplace("encoder_borrow_count",
+                   sat_sub_u64_local(after.encoder_borrow_count, before.encoder_borrow_count));
+    extras.emplace("encoder_borrow_time_us",
+                   sat_sub_u64_local(after.encoder_borrow_time_us, before.encoder_borrow_time_us));
+
+    out_cases.push_back(make_l2_case(std::string(case_id), std::string(metric), "ms",
+                                     "lower_is_better", compute_stats(lat_samples), telemetry,
+                                     pinned_mib, std::nullopt, std::nullopt, std::move(extras)));
+}
+
+void run_embg2_coexist_case(Embgemma2L2Runtime& rt, const std::string& coexist_file_path,
+                            bool tied_bf16_lm_head, std::vector<BenchCase>& out_cases) {
+    auto opened = WarpFile::open(std::filesystem::path(coexist_file_path));
+    if (!opened.ok()) {
+        throw BenchError(std::format("failed to open coexist .warp file '{}': {}",
+                                     coexist_file_path, opened.error));
+    }
+    auto meta_res = opened.value->read_section_text("meta");
+    if (!meta_res.ok()) {
+        throw BenchError(
+            std::format("failed to read coexist .warp meta section: {}", meta_res.error));
+    }
+    auto tok_res = opened.value->read_section_text("tokenizer");
+    if (!tok_res.ok()) {
+        throw BenchError(
+            std::format("failed to read coexist .warp tokenizer section: {}", tok_res.error));
+    }
+    const L2MetaInfo coexist_meta = parse_l2_meta_info(*meta_res.value, *tok_res.value);
+    const std::string coexist_id =
+        extract_meta_model_id(*meta_res.value).value_or("gemma4:12b-it-qat");
+
+    warp_model_config_t coexist_cfg{};
+    coexist_cfg.struct_size = sizeof(warp_model_config_t);
+    coexist_cfg.flags =
+        tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    coexist_cfg.model_id = coexist_id.c_str();
+    coexist_cfg.model_path = coexist_file_path.c_str();
+    coexist_cfg.max_batch = 1U;
+    coexist_cfg.max_context_tokens = kPplxCoexistMaxContext;
+    coexist_cfg.max_chunk_tokens = kEmbg2CoexistChunkTokens;
+    coexist_cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
+    coexist_cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    coexist_cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED);
+    coexist_cfg.vision_mode = static_cast<uint32_t>(WARP_VISION_MODE_DISABLED);
+    coexist_cfg.audio_mode = static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED);
+    check_status(warp_model_load(rt.engine, &coexist_cfg, nullptr), "warp_model_load(coexist)");
+    const ScopedModelUnload unload_guard(rt.engine, coexist_id);
+
+    const warp_model_info_t coexist_info = query_model_info_by_id(rt.engine, coexist_id);
+    const std::vector<int32_t> coexist_pool =
+        build_safe_token_pool(coexist_info.vocab_size, coexist_meta);
+    const std::vector<warp_logit_bias_t> coexist_eos_bias =
+        build_eos_suppress_bias(coexist_meta, coexist_info.vocab_size);
+    const std::vector<int32_t> gen_prompt = make_prompt_tokens(
+        coexist_pool, coexist_meta.bos_token_id, kEmbg2CoexistGenPromptLen, 0xC0E4E201ULL);
+
+    const EmbedPayloadSpec embed_spec = build_embed_text_payload(rt, 1U, 32, 0xC0E4E202ULL);
+    // Prime bucket_m=32 CUDA Graph before starting background Pipeline A saturation.
+    (void)run_embed_once(rt, embed_spec, "coexist_p0_ultra_prime", 0x500ULL);
+
+    std::atomic<bool> stop_pipe_a{false};
+    std::atomic<uint64_t> pipe_a_tokens{0ULL};
+    std::atomic<int> pipe_a_err{0};
+
+    struct ScopedThreadJoin {
+        std::atomic<bool>* stop = nullptr;
+        std::thread* thr = nullptr;
+
+        ScopedThreadJoin(std::atomic<bool>* s, std::thread* t) noexcept : stop(s), thr(t) {}
+        ~ScopedThreadJoin() noexcept {
+            if (stop != nullptr) {
+                stop->store(true, std::memory_order_release);
+            }
+            if (thr != nullptr && thr->joinable()) {
+                thr->join();
+            }
+        }
+
+        ScopedThreadJoin(const ScopedThreadJoin&) = delete;
+        ScopedThreadJoin& operator=(const ScopedThreadJoin&) = delete;
+        ScopedThreadJoin(ScopedThreadJoin&&) = delete;
+        ScopedThreadJoin& operator=(ScopedThreadJoin&&) = delete;
+    };
+
+    std::thread pipe_a_thread([&]() {
+        uint64_t next_gen_id = kEmbg2CoexistPipeAReqBase;
+        while (!stop_pipe_a.load(std::memory_order_acquire) &&
+               pipe_a_err.load(std::memory_order_acquire) == 0) {
+            const uint64_t req_id = next_gen_id++;
+            warp_request_t req{};
+            req.struct_size = sizeof(warp_request_t);
+            req.task_kind = static_cast<uint32_t>(WARP_TASK_GENERATE);
+            req.request_id = req_id;
+            req.model_id = coexist_id.c_str();
+            req.prompt_tokens = gen_prompt.data();
+            req.prompt_token_count = static_cast<uint32_t>(gen_prompt.size());
+            req.max_new_tokens = kEmbg2CoexistGenTokens;
+            req.priority = static_cast<uint32_t>(WARP_PRIORITY_P2);
+            req.temperature = 0.0F;
+            req.top_p = 1.0F;
+            if (!coexist_eos_bias.empty()) {
+                req.logit_biases = coexist_eos_bias.data();
+                req.logit_bias_count = static_cast<uint32_t>(coexist_eos_bias.size());
+            }
+            if (const warp_status_t st = warp_submit(rt.engine, &req); st != WARP_OK) {
+                if (st == WARP_REFUSED_CAPACITY || st == WARP_ERR_BUSY) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                pipe_a_err.store(static_cast<int>(st), std::memory_order_release);
+                break;
+            }
+
+            bool finished = false;
+            bool cancel_sent = false;
+            while (!finished) {
+                if (!cancel_sent && stop_pipe_a.load(std::memory_order_acquire)) {
+                    (void)warp_cancel(rt.engine, req_id);
+                    cancel_sent = true;
+                }
+                std::array<warp_event_t, 32U> evs{};
+                uint32_t got = 0U;
+                const warp_status_t dst =
+                    warp_drain_events(rt.engine, WARP_PIPELINE_A, evs.data(),
+                                      static_cast<uint32_t>(evs.size()), &got);
+                if (dst != WARP_OK) {
+                    pipe_a_err.store(static_cast<int>(dst), std::memory_order_release);
+                    return;
+                }
+                for (uint32_t i = 0U; i < got; ++i) {
+                    if (evs[i].output_slab_handle != 0ULL) {
+                        (void)warp_output_release(rt.engine, evs[i].output_slab_handle);
+                    }
+                    const auto ev_st = static_cast<warp_status_t>(evs[i].status);
+                    if (ev_st != WARP_OK && ev_st != WARP_ERR_CANCELLED) {
+                        pipe_a_err.store(static_cast<int>(ev_st), std::memory_order_release);
+                    }
+                    if (evs[i].event_kind == static_cast<uint8_t>(WARP_EVENT_TOKEN)) {
+                        pipe_a_tokens.fetch_add(1ULL, std::memory_order_relaxed);
+                    }
+                    if (evs[i].request_id == req_id &&
+                        (evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                        finished = true;
+                    }
+                }
+                if (!finished && got == 0U) {
+                    pollfd pfd{.fd = rt.event_fd_a, .events = POLLIN, .revents = 0};
+                    if (::poll(&pfd, 1, 10) > 0) {
+                        uint64_t val = 0ULL;
+                        while (::read(rt.event_fd_a, &val, sizeof(val)) > 0) {
+                        }
+                    }
+                }
+            }
+        }
+    });
+    const ScopedThreadJoin join_guard(&stop_pipe_a, &pipe_a_thread);
+
+    const auto active_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (pipe_a_tokens.load(std::memory_order_relaxed) < 8ULL &&
+           pipe_a_err.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < active_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (const int err = pipe_a_err.load(std::memory_order_acquire); err != 0) {
+        throw BenchError(std::format("coexist Pipeline A saturation failed with status {}", err));
+    }
+    if (pipe_a_tokens.load(std::memory_order_relaxed) == 0ULL) {
+        throw BenchError("coexist Pipeline A produced 0 tokens before deadline");
+    }
+
+    const int warmup = std::max(rt.warmup, kEmbg2MinShortWarmup);
+    const int iters = std::max(rt.iters, kEmbg2MinCoexistIters);
+    uint64_t hash_seed = 0x600ULL;
+    for (int i = 0; i < warmup; ++i) {
+        (void)run_embed_once(rt, embed_spec, "coexist_p0_ultra_b1_s32", hash_seed++);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+
+    const warp_engine_metrics_t before = query_metrics(rt.engine);
+    std::vector<double> lat_samples;
+    lat_samples.reserve(static_cast<size_t>(iters));
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < iters; ++i) {
+        lat_samples.push_back(
+            run_embed_once(rt, embed_spec, "coexist_p0_ultra_b1_s32", hash_seed++));
+        window.sample_peak();
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const warp_engine_metrics_t after = query_metrics(rt.engine);
+
+    stop_pipe_a.store(true, std::memory_order_release);
+    pipe_a_thread.join();
+    if (const int err = pipe_a_err.load(std::memory_order_acquire); err != 0) {
+        throw BenchError(std::format("coexist Pipeline A saturation encountered status {}", err));
+    }
+
+    const double pinned_mib = static_cast<double>(after.pinned_ram_peak_bytes) / kBytesPerMib;
+    BenchExtraMap extras;
+    extras.emplace("pipe_a_preempt_yields", sat_sub_u64_local(after.pipe_a_preempt_yields_total,
+                                                              before.pipe_a_preempt_yields_total));
+    extras.emplace("green_ctx_active", after.green_ctx_active);
+    extras.emplace("pipe_a_tokens", pipe_a_tokens.load(std::memory_order_relaxed));
+    extras.emplace("coexist_model_id", coexist_id);
+
+    out_cases.push_back(make_l2_case("l2_coexist_p0_ultra_b1_s32_ms",
+                                     "embed_coexist_p0_ultra_latency", "ms", "lower_is_better",
+                                     compute_stats(lat_samples), telemetry, pinned_mib,
+                                     kEmbg2P0UltraSlaMs, std::nullopt, std::move(extras)));
+}
+
+BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
+                                   const std::vector<std::string>& selected_cases) {
+    auto is_enabled = [&](std::string_view key) noexcept {
+        return selected_cases.empty() ||
+               std::ranges::find(selected_cases, key) != selected_cases.end();
+    };
+
+    auto opened = WarpFile::open(std::filesystem::path(options.file_path));
+    if (!opened.ok()) {
+        throw BenchError(
+            std::format("failed to open .warp file '{}': {}", options.file_path, opened.error));
+    }
+    const WarpFile& warp_file = *opened.value;
+    const std::string model_sha256 = warp_file.header_sha256_hex();
+
+    auto meta_res = warp_file.read_section_text("meta");
+    if (!meta_res.ok()) {
+        throw BenchError(std::format("failed to read .warp meta section: {}", meta_res.error));
+    }
+    auto tok_json_res = warp_file.read_section_text("tokenizer");
+    if (!tok_json_res.ok()) {
+        throw BenchError(
+            std::format("failed to read .warp tokenizer section: {}", tok_json_res.error));
+    }
+    const L2MetaInfo meta_info = parse_l2_meta_info(*meta_res.value, *tok_json_res.value);
+    const std::string canonical_model_id =
+        extract_meta_model_id(*meta_res.value).value_or(options.model_id);
+
+    GpuBenchContext ctx(options.device_index);
+
+    warp_engine_options_t engine_opts{};
+    engine_opts.struct_size = sizeof(warp_engine_options_t);
+    engine_opts.device_index = options.device_index;
+    if (!options.coexist_file_path.empty() && ctx.probe_res.green_ctx_enabled != 0U) {
+        engine_opts.flags = WARP_ENGINE_FLAG_ENABLE_GREEN_CTX;
+    }
+    engine_opts.preprobed_result = &ctx.probe_res;
+
+    warp_engine_t* raw_engine = nullptr;
+    check_status(warp_engine_create(&engine_opts, &raw_engine), "warp_engine_create");
+    const UniqueWarpEngine engine(raw_engine);
+
+    int event_fd_a = -1;
+    int event_fd_b = -1;
+    check_status(warp_engine_event_fd(engine.get(), WARP_PIPELINE_A, &event_fd_a),
+                 "warp_engine_event_fd(A)");
+    check_status(warp_engine_event_fd(engine.get(), WARP_PIPELINE_B, &event_fd_b),
+                 "warp_engine_event_fd(B)");
+
+    warp_model_config_t model_cfg{};
+    model_cfg.struct_size = sizeof(warp_model_config_t);
+    model_cfg.flags = WARP_MODEL_FLAG_NONE;
+    model_cfg.model_id = canonical_model_id.c_str();
+    model_cfg.model_path = options.file_path.c_str();
+    model_cfg.max_batch = kEmbg2MaxBatch;
+    model_cfg.max_context_tokens = kEmbg2MaxContext;
+    model_cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    model_cfg.vision_mode = static_cast<uint32_t>(WARP_VISION_MODE_AUTO);
+    model_cfg.audio_mode = static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO);
+    check_status(warp_model_load(engine.get(), &model_cfg, nullptr),
+                 "warp_model_load(embeddinggemma-2)");
+
+    const warp_model_info_t model_info = query_model_info_by_id(engine.get(), canonical_model_id);
+
+    BenchResult result = ctx.make_result();
+    result.model_id = canonical_model_id;
+    result.model_sha256 = model_sha256;
+
+    Embgemma2L2Runtime rt{
+        .ctx = ctx,
+        .engine = engine.get(),
+        .event_fd_a = event_fd_a,
+        .event_fd_b = event_fd_b,
+        .model_info = model_info,
+        .meta_info = meta_info,
+        .token_pool = build_safe_token_pool(model_info.vocab_size, meta_info),
+        .warmup = options.warmup,
+        .iters = options.iters,
+        .next_request_id = 1ULL,
+    };
+
+    if (is_enabled("embed_text_b1_s32")) {
+        run_embg2_text_latency_case(rt, "l2_embed_text_b1_s32_ms", 32, kEmbg2P0UltraSlaMs,
+                                    result.cases);
+    }
+    if (is_enabled("embed_text_b1_s128")) {
+        run_embg2_text_latency_case(rt, "l2_embed_text_b1_s128_ms", 128, std::nullopt,
+                                    result.cases);
+    }
+    if (is_enabled("embed_text_b1_s512")) {
+        run_embg2_text_latency_case(rt, "l2_embed_text_b1_s512_ms", 512, std::nullopt,
+                                    result.cases);
+    }
+    if (is_enabled("embed_text_b8_s64")) {
+        run_embg2_text_throughput_case(rt, "l2_embed_text_b8_s64_emb_s", 8U, 64, result.cases);
+    }
+    if (is_enabled("embed_text_b32_s64")) {
+        run_embg2_text_throughput_case(rt, "l2_embed_text_b32_s64_emb_s", 32U, 64, result.cases);
+    }
+    if (is_enabled("embed_text_b64_s64")) {
+        run_embg2_text_throughput_case(rt, "l2_embed_text_b64_s64_emb_s", 64U, 64, result.cases);
+    }
+
+    const bool has_vision = (model_info.has_vision != 0U);
+    const bool has_audio = (model_info.has_audio != 0U);
+    const bool want_img = is_enabled("embed_image_1img");
+    const bool want_a1 = is_enabled("embed_audio_1s");
+    const bool want_a10 = is_enabled("embed_audio_10s");
+    const bool want_a30 = is_enabled("embed_audio_30s");
+    const bool want_tri = is_enabled("embed_trimodal_e2e");
+
+    if (!selected_cases.empty()) {
+        if ((want_img || want_tri) && !has_vision) {
+            throw BenchError("embeddinggemma-2 image/trimodal cases require vision section");
+        }
+        if ((want_a1 || want_a10 || want_a30 || want_tri) && !has_audio) {
+            throw BenchError("embeddinggemma-2 audio/trimodal cases require audio section");
+        }
+    }
+
+    const std::vector<std::byte> rgb8 =
+        (has_vision && (want_img || want_tri))
+            ? make_l2_media_rgb8(kL2MediaImageWidth, kL2MediaImageHeight)
+            : std::vector<std::byte>{};
+    const std::vector<std::byte> mel_30s = (has_audio && (want_a30 || want_tri))
+                                               ? make_l2_media_mel128(kEmbg2AudioMel30s)
+                                               : std::vector<std::byte>{};
+
+    if (has_vision && want_img) {
+        const EmbedPayloadSpec spec =
+            build_embed_multimodal_payload(rt, true, 0U, rgb8, std::vector<std::byte>{});
+        run_embg2_multimodal_case(rt, "l2_embed_image_1img_ms", "embed_image_latency", spec, 0U,
+                                  result.cases);
+    }
+    if (has_audio && want_a1) {
+        const std::vector<std::byte> mel_1s = make_l2_media_mel128(kEmbg2AudioMel1s);
+        const EmbedPayloadSpec spec =
+            build_embed_multimodal_payload(rt, false, kEmbg2AudioMel1s, rgb8, mel_1s);
+        run_embg2_multimodal_case(rt, "l2_embed_audio_1s_ms", "embed_audio_latency", spec,
+                                  kEmbg2AudioMel1s, result.cases);
+    }
+    if (has_audio && want_a10) {
+        const std::vector<std::byte> mel_10s = make_l2_media_mel128(kEmbg2AudioMel10s);
+        const EmbedPayloadSpec spec =
+            build_embed_multimodal_payload(rt, false, kEmbg2AudioMel10s, rgb8, mel_10s);
+        run_embg2_multimodal_case(rt, "l2_embed_audio_10s_ms", "embed_audio_latency", spec,
+                                  kEmbg2AudioMel10s, result.cases);
+    }
+    if (has_audio && want_a30) {
+        const EmbedPayloadSpec spec =
+            build_embed_multimodal_payload(rt, false, kEmbg2AudioMel30s, rgb8, mel_30s);
+        run_embg2_multimodal_case(rt, "l2_embed_audio_30s_ms", "embed_audio_latency", spec,
+                                  kEmbg2AudioMel30s, result.cases);
+    }
+    if (has_vision && has_audio && want_tri) {
+        const EmbedPayloadSpec spec =
+            build_embed_multimodal_payload(rt, true, kEmbg2AudioMel30s, rgb8, mel_30s);
+        run_embg2_multimodal_case(rt, "l2_embed_trimodal_e2e_ms", "embed_trimodal_latency", spec,
+                                  kEmbg2AudioMel30s, result.cases);
+    }
+    if (!options.coexist_file_path.empty() && is_enabled("coexist_p0_ultra_b1_s32")) {
+        run_embg2_coexist_case(rt, options.coexist_file_path, options.tied_bf16_lm_head,
+                               result.cases);
+    }
+
+    const warp_engine_metrics_t final_m = query_metrics(engine.get());
+    if (final_m.staging_leases_live != 0ULL || final_m.output_slabs_live != 0ULL) {
+        throw BenchError(std::format(
+            "embeddinggemma-2 L2 teardown detected leaked handles (staging_leases_live={}, "
+            "output_slabs_live={})",
+            final_m.staging_leases_live, final_m.output_slabs_live));
+    }
+
+    finalize_result_telemetry(result);
+    return result;
+}
+
 } // namespace
 
 BenchResult run_l2_bench(const BenchCliOptions& options) {
@@ -2971,8 +3782,9 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     if (options.iters < kMinL2Iters) {
         throw std::invalid_argument("L2 benchmarks require iters >= 5");
     }
+    const bool is_embg2 = is_embeddinggemma2_model_id(options.model_id);
     if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "gemma4:26b-a4b-it-qat" &&
-        options.model_id != "pplx-decider:4b") {
+        options.model_id != "pplx-decider:4b" && !is_embg2) {
         throw std::invalid_argument(std::format("unsupported L2 model '{}'", options.model_id));
     }
     if (options.file_path.empty()) {
@@ -2992,8 +3804,17 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         }
         return run_pplx_l2_bench(options, selected_cases);
     }
+    if (is_embg2) {
+        if (options.coexist_file_path.empty() &&
+            std::ranges::find(selected_cases, "coexist_p0_ultra_b1_s32") != selected_cases.end()) {
+            throw std::invalid_argument(
+                "--cases 'coexist_p0_ultra_b1_s32' requires --coexist-file <path.warp>");
+        }
+        return run_l2_embeddinggemma2(options, selected_cases);
+    }
     if (!options.coexist_file_path.empty()) {
-        throw std::invalid_argument("--coexist-file is only accepted for --model pplx-decider:4b");
+        throw std::invalid_argument(
+            "--coexist-file is only accepted for --model pplx-decider:4b or embeddinggemma-2");
     }
 
     const bool is_26b = (options.model_id == "gemma4:26b-a4b-it-qat");

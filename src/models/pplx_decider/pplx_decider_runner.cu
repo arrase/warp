@@ -2317,7 +2317,11 @@ PplxDecider4bRunner::~PplxDecider4bRunner() noexcept {
         ev_fork_ = nullptr;
     }
     if (aux_stream_ != nullptr) {
-        (void)cudaStreamDestroy(aux_stream_);
+        if (weights_) {
+            weights_->runtime().destroy_aux_stream(aux_stream_);
+        } else {
+            (void)cudaStreamDestroy(aux_stream_);
+        }
         aux_stream_ = nullptr;
     }
 }
@@ -2367,11 +2371,11 @@ PplxDecider4bRunner::create(const PplxDecider4bOptions& options) {
             std::format("cudaSetDevice({}) failed in PplxDecider4bRunner::create: {}",
                         rt.device_index(), cudaGetErrorString(err)));
     }
-    if (const cudaError_t err =
-            cudaStreamCreateWithFlags(&runner->aux_stream_, cudaStreamNonBlocking);
-        err != cudaSuccess) {
+    if (auto aux_res = rt.create_aux_stream(); !aux_res.ok()) {
         return Result<std::unique_ptr<PplxDecider4bRunner>>::failure(
-            std::format("failed to create pplx aux stream: {}", cudaGetErrorString(err)));
+            std::format("failed to create pplx aux stream: {}", aux_res.error));
+    } else {
+        runner->aux_stream_ = *aux_res.value;
     }
     if (const warp_status_t reg_st =
             rt.quiescer().register_stream(reinterpret_cast<VmmStreamHandle>(runner->aux_stream_));
@@ -2561,7 +2565,6 @@ PplxDecider4bRunner::capture_short_bucket_graph(int bucket_m,
         (bucket_m + attn::kAttnNonPagedHd256Br - 1) / attn::kAttnNonPagedHd256Br;
 
     const ScratchResetGuard rg{&scratch};
-    ScopedEncoderBorrow encoder_borrow;
     StreamSyncGuard sync_guard(stream, aux_stream_);
     scratch.reset_all();
 
@@ -2673,6 +2676,9 @@ PplxDecider4bRunner::capture_short_bucket_graph(int bucket_m,
 warp_status_t PplxDecider4bRunner::run_short_bucket_graph(const core::ClassifyRunInput& input,
                                                           int bucket_m,
                                                           std::vector<float>& out_logits) noexcept {
+    core::PipelineARuntime& rt = weights_->runtime();
+    const auto exec_guard = rt.quiescer().acquire_execution_guard();
+
     auto it = graph_cache_.find(bucket_m);
     if (it == graph_cache_.end()) {
         CapturedBucketGraph fresh{};
@@ -2684,7 +2690,6 @@ warp_status_t PplxDecider4bRunner::run_short_bucket_graph(const core::ClassifyRu
     }
     const CapturedBucketGraph& cg = it->second;
 
-    core::PipelineARuntime& rt = weights_->runtime();
     ScratchArena& scratch = rt.scratch_arena();
     const cudaStream_t stream = rt.compute_stream();
     const int total_t = static_cast<int>(input.tokens.size());
@@ -2810,7 +2815,6 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
 
     const ScratchResetGuard rg{&scratch};
     ScopedEncoderBorrow encoder_borrow;
-    StreamSyncGuard sync_guard(stream, aux_stream_);
     scratch.reset_all();
 
     int32_t* d_tokens = nullptr;
@@ -2830,6 +2834,66 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
         return WARP_ERR_OUT_OF_MEMORY;
     }
 
+    const bool single_iso_unit = is_isolated && (input.seq_offsets.size() == 2U);
+    const bool use_fast_single_shot =
+        (total_t <= kFastSingleShotMaxTokens) && (!is_isolated || single_iso_unit);
+
+    // Prepare chunked tile layout and optional EncoderRegion borrow BEFORE acquiring
+    // ExecutionGuard so ScopedEncoderBorrow::acquire_auto / ~ScopedEncoderBorrow can take
+    // StreamQuiescer's exclusive gate lock without self-deadlocking.
+    std::vector<attn::AttnNonPagedQTileDesc> all_chunk_tiles;
+    std::vector<ChunkedTileSlice> q_chunks;
+    attn::AttnNonPagedQTileDesc* d_chunk_tiles = nullptr;
+    __nv_bfloat16* h_chunked = nullptr;
+    if (!use_fast_single_shot) {
+        for (int32_t q0 = 0; q0 < total_t; q0 += kAttnQChunkLarge) {
+            const int32_t q_len = std::min<int32_t>(kAttnQChunkLarge, total_t - q0);
+            const auto sliced = slice_tiles_for_q_chunk(h_full_tiles, q0, q0 + q_len);
+            q_chunks.push_back(ChunkedTileSlice{
+                .q_beg = q0,
+                .q_len = q_len,
+                .tile_offset = static_cast<int32_t>(all_chunk_tiles.size()),
+                .tile_count = static_cast<int32_t>(sliced.size()),
+            });
+            all_chunk_tiles.insert(all_chunk_tiles.end(), sliced.begin(), sliced.end());
+        }
+        if (const warp_status_t st = alloc_scratch(scratch, all_chunk_tiles.size(), d_chunk_tiles);
+            st != WARP_OK) {
+            return st;
+        }
+
+        const uint64_t h_bytes =
+            static_cast<uint64_t>(total_t) * static_cast<uint64_t>(cfg.hidden_size) * 2ULL;
+        const uint64_t kv_bytes = static_cast<uint64_t>(total_t) *
+                                  static_cast<uint64_t>(cfg.num_key_value_heads) *
+                                  static_cast<uint64_t>(cfg.head_dim) * 4ULL;
+        const uint64_t working_margin = 36ULL * 1024ULL * 1024ULL;
+        const bool needs_encoder_borrow =
+            (h_bytes + kv_bytes + working_margin) > scratch.remaining_bytes();
+
+        if (needs_encoder_borrow) {
+            const size_t pages =
+                static_cast<size_t>(round_up_u64(h_bytes, kVmmPageBytes) / kVmmPageBytes);
+            auto borrow_res = ScopedEncoderBorrow::acquire_auto(scratch, pages);
+            if (!borrow_res.ok()) {
+                return (borrow_res.status == WARP_ERR_OUT_OF_MEMORY ||
+                        borrow_res.status == WARP_REFUSED_CAPACITY)
+                           ? WARP_ERR_OUT_OF_MEMORY
+                           : borrow_res.status;
+            }
+            encoder_borrow = std::move(*borrow_res.value);
+            h_chunked = reinterpret_cast<__nv_bfloat16*>(encoder_borrow.base_va());
+        } else if (const warp_status_t st = alloc_scratch(
+                       scratch, static_cast<size_t>(total_t) * static_cast<size_t>(cfg.hidden_size),
+                       h_chunked);
+                   st != WARP_OK) {
+            return st;
+        }
+    }
+
+    const auto exec_guard = rt.quiescer().acquire_execution_guard();
+    StreamSyncGuard sync_guard(stream, aux_stream_);
+
     if (cudaMemcpyAsync(d_tokens, input.tokens.data(), input.tokens.size() * sizeof(int32_t),
                         cudaMemcpyHostToDevice, stream) != cudaSuccess ||
         cudaMemcpyAsync(d_positions, h_positions.data(), h_positions.size() * sizeof(int32_t),
@@ -2843,10 +2907,6 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
                         cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         return WARP_ERR_CUDA;
     }
-
-    const bool single_iso_unit = is_isolated && (input.seq_offsets.size() == 2U);
-    const bool use_fast_single_shot =
-        (total_t <= kFastSingleShotMaxTokens) && (!is_isolated || single_iso_unit);
 
     if (use_fast_single_shot) {
         attn::AttnNonPagedQTileDesc* d_full_tiles = nullptr;
@@ -2953,60 +3013,12 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
     } else {
         // Chunked path (multi-unit isolated or long context up to 32K, Gate B(b) winner:
         // ScopedEncoderBorrow when h + full KV + working set exceeds transient slab).
-        std::vector<attn::AttnNonPagedQTileDesc> all_chunk_tiles;
-        std::vector<ChunkedTileSlice> q_chunks;
-        for (int32_t q0 = 0; q0 < total_t; q0 += kAttnQChunkLarge) {
-            const int32_t q_len = std::min<int32_t>(kAttnQChunkLarge, total_t - q0);
-            const auto sliced = slice_tiles_for_q_chunk(h_full_tiles, q0, q0 + q_len);
-            q_chunks.push_back(ChunkedTileSlice{
-                .q_beg = q0,
-                .q_len = q_len,
-                .tile_offset = static_cast<int32_t>(all_chunk_tiles.size()),
-                .tile_count = static_cast<int32_t>(sliced.size()),
-            });
-            all_chunk_tiles.insert(all_chunk_tiles.end(), sliced.begin(), sliced.end());
-        }
-        attn::AttnNonPagedQTileDesc* d_chunk_tiles = nullptr;
-        if (const warp_status_t st = alloc_scratch(scratch, all_chunk_tiles.size(), d_chunk_tiles);
-            st != WARP_OK) {
-            return st;
-        }
         if (cudaMemcpyAsync(d_chunk_tiles, all_chunk_tiles.data(),
                             all_chunk_tiles.size() * sizeof(attn::AttnNonPagedQTileDesc),
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             return WARP_ERR_CUDA;
         }
-
-        const uint64_t h_bytes =
-            static_cast<uint64_t>(total_t) * static_cast<uint64_t>(cfg.hidden_size) * 2ULL;
-        const uint64_t kv_bytes = static_cast<uint64_t>(total_t) *
-                                  static_cast<uint64_t>(cfg.num_key_value_heads) *
-                                  static_cast<uint64_t>(cfg.head_dim) * 4ULL;
-        const uint64_t working_margin = 36ULL * 1024ULL * 1024ULL;
-        const bool needs_encoder_borrow =
-            (h_bytes + kv_bytes + working_margin) > scratch.remaining_bytes();
-
-        __nv_bfloat16* h = nullptr;
-        if (needs_encoder_borrow) {
-            const size_t pages =
-                static_cast<size_t>(round_up_u64(h_bytes, kVmmPageBytes) / kVmmPageBytes);
-            auto borrow_res = ScopedEncoderBorrow::acquire_auto(scratch, pages);
-            if (!borrow_res.ok()) {
-                return (borrow_res.status == WARP_ERR_OUT_OF_MEMORY ||
-                        borrow_res.status == WARP_REFUSED_CAPACITY)
-                           ? WARP_ERR_OUT_OF_MEMORY
-                           : borrow_res.status;
-            }
-            encoder_borrow = std::move(*borrow_res.value);
-            h = reinterpret_cast<__nv_bfloat16*>(encoder_borrow.base_va());
-        } else {
-            if (const warp_status_t st = alloc_scratch(
-                    scratch, static_cast<size_t>(total_t) * static_cast<size_t>(cfg.hidden_size),
-                    h);
-                st != WARP_OK) {
-                return st;
-            }
-        }
+        __nv_bfloat16* const h = h_chunked;
 
         const PdlScope pdl;
         if (const warp_status_t st = kernels::gather_rows_bf16(

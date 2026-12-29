@@ -19,14 +19,17 @@ benchmarks/
 │   ├── l1_moe_cpu.json        # warp-bench --level l1 --suite moe_cpu
 │   ├── l1_vision.json         # warp-bench --level l1 --suite vision --file <gemma4-26b-vision.warp>
 │   ├── l1_unified_embedder.json # warp-bench --level l1 --suite unified_embedder --file <gemma4-12b-unified.warp>
+│   ├── l1_embgemma2_encoders.json # warp-bench --level l1 --suite embgemma2_encoders --file <embeddinggemma-2.warp>
 │   ├── l1_image_dsp.json      # target/release/bench_image_dsp --gpu-slug <gpu_slug>
 │   ├── l1_audio_dsp.json      # target/release/bench_audio_dsp --gpu-slug <gpu_slug>
 │   ├── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
 │   ├── l2_gemma4_26b.json     # warp-bench --level l2 --model gemma4:26b-a4b-it-qat --file <gemma4-26b.warp>
 │   ├── l2_pplx_decider_4b.json # warp-bench --level l2 --model pplx-decider:4b --file <pplx-decider.warp>
+│   ├── l2_embeddinggemma_2.json # warp-bench --level l2 --model embeddinggemma-2:latest --file <embeddinggemma-2.warp>
 │   ├── l3_gemma4_12b.json     # uv run --project tools bench-serve --model-path <model-mxfp8.warp>
 │   ├── l3_gemma4_26b.json     # uv run --project tools bench-serve --model gemma4:26b-a4b-it-qat --model-path <gemma4-26b.warp>
-│   └── l3_pplx_decider_4b.json # uv run --project tools bench-serve --model pplx-decider:4b --model-path <pplx-decider.warp>
+│   ├── l3_pplx_decider_4b.json # uv run --project tools bench-serve --model pplx-decider:4b --model-path <pplx-decider.warp>
+│   └── l3_embeddinggemma_2.json # uv run --project tools bench-serve --model embeddinggemma-2:latest --model-path <embeddinggemma-2.warp>
 └── reference/<gpu_slug>/      # Code-independent hardware/driver references (per-model shape catalogs)
     ├── l1_gemm_ref_gemma4_12b.json      # warp-bench --level l1 --suite gemm_ref --file <gemma4.warp>
     ├── l1_gemm_ref_gemma4_26b.json      # warp-bench --level l1 --suite gemm_ref --file <gemma4-26b.warp>
@@ -35,7 +38,7 @@ benchmarks/
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_vision`, `l1_unified_embedder`, `l1_image_dsp`, `l1_audio_dsp`, `l2_gemma4_12b`, `l2_gemma4_26b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_gemma4_26b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_vision`, `l1_unified_embedder`, `l1_embgemma2_encoders`, `l1_image_dsp`, `l1_audio_dsp`, `l2_gemma4_12b`, `l2_gemma4_26b`, `l2_pplx_decider_4b`, `l2_embeddinggemma_2`, `l3_gemma4_12b`, `l3_gemma4_26b`, `l3_pplx_decider_4b`, `l3_embeddinggemma_2`, and future L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
 - `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref_gemma4_12b.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
@@ -46,6 +49,7 @@ Stores results for suites whose performance depends directly on Warp code (`l1_p
 - `l1_moe_cpu` runs 32 model-independent CPU MoE cases (`LlcFlush > 2× LLC` across `avx2` + `avx2_vnni` ISA tiers): `INT4_SYM_G32` (`704×2816` GeGLU) and `NVFP4_PLANES` (`512×2048` SwiGLU) over `NT ∈ {1, 2, 4, 8}`, reporting latency (`µs/expert`), effective weight bandwidth (`GB/s`), and `ddr_bw_pct`.
 - `l1_vision` runs 10 multimodal Gemma 4 26B vision cases over a multimodal `.warp` (`vision` section): 180-page `EncoderRegion` VMM retract → borrow → unmap → restore (`encoder_region_borrow_unmap_180p`), non-paged `HD = 72 → 80` bidirectional varlen FA2 (`UnpadStoreEpilogue<80, 72>` across `630`, `2520`, `4×2520`), paged SWA hybrid-span vs text-only prefill (`swa_hybrid_span_1img_280`, `swa_text_only_pp512`), and full 27-layer `Gemma4ViT` + `embed_vision` (VRAM-resident `1×2520` and 2-slot `EncoderRegion` streaming `1×2520`, `2×2520`, `4×2520`).
 - `l1_unified_embedder` runs 8 trimodal Gemma 4 12B `gemma4_unified` cases over a multimodal `.warp` (`99.9 MiB` always-resident BF16 projector, `L2Flush = 64 MiB`): vision `672×960` (`280` tok) single/concatenated batches (`K = 1, 2, 4`) and raw `16 kHz` PCM audio (`1 s`, `10 s`, `30 s`, `120 s`, and async-pipelined `2 × 30 s`).
+- `l1_embgemma2_encoders` runs 9 Pipeline B `embeddinggemma-2` encoder & attention microbenchmarks over `embeddinggemma-2.warp`: 27-layer `Gemma4ViT` (`vit_embed2_vram_1img`, `vit_embed2_enc_region_1img`), 12-layer `UsmConformerAudio` (`1 s`, `10 s`, `30 s` VRAM + `30 s` `EncoderRegion`), standalone `12×24` local relative attention (`window_left = 13`), and non-paged bidirectional SWA (`HD = 256, W = 512`) and Split-D (`HD = 512, k_eq_v = false`) FA2.
 - `l1_image_dsp` runs 7 pure-safe-Rust CPU `warp-media-image` preprocessing cases (decode, EXIF orientation, 22-bit bicubic resize via `MediaPool` Rayon row stripes, RGB8 staging) across `512²`, `1080p` PNG/JPEG EXIF-6, `4K` PNG/WebP, `16 MP` PNG, and `4× 1080p` batch.
 - `l1_audio_dsp` runs 7 pure-safe-Rust CPU `warp-media-audio` preprocessing cases (`symphonia 0.6.1` planar decode, `f64` sparse polyphase `sinc_interp_hann` FIR resampling + `16 kHz` bypass, `realfft` `f64` R2C + sparse HTK Mel projection over `MediaPool`, zero-copy 64-byte-aligned staging) across `30 s` `44.1 / 48 / 16 kHz` `AUDIO_PCM16K` and `AUDIO_MEL128` plus `4× 30 s` parallel batch, recording `p50/p95` latency (`ms`) and `rtf_p50`/`rtf_p95` telemetry.
 - `l2_gemma4_12b` runs the end-to-end 48-layer Gemma 4 12B QAT text runner exclusively through the flat 17-function C99 C-ABI (`MXFP8 lm_head` + UVA `embed_tokens`, `StaticRingCow` SWA paging, `C = 512`, `FusedPostGraph` GPU sampling, `Sync` decode loop, CUDA Graphs with `PdlScope`, `GraphOverlappedMask` + `MultiRowDecodeGraph` `llguidance`, Dekker `eventfd` + blocking wait, and `MultiClass` output slabs) across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128`/`tg512` (`B = 1, 2, 4`), constrained `tg128_b1_llg_json` / `tg128_b1_llg_tools`, in-place `hot_reconfig` (`l2_hot_reconfig_pause_ms`), and realistic Phase 16 speculative decoding cases (`tg256_b1_{prose,code}_{off,mtp}` + `tg128_b1_llg_json_mtp` using `SuffixDrafter` → 4L QAT `INT4_SYM_G32` MTP), enforcing `graph_hits_pct >= 99.0%` SLA.
@@ -53,6 +57,8 @@ Stores results for suites whose performance depends directly on Warp code (`l1_p
 - `l3_gemma4_26b` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/chat/completions` (`bench-serve --model gemma4:26b-a4b-it-qat --server-arg=--disable-prefix-cache --server-arg=--max-batch --server-arg=2`) with speculative decoding enabled by default (`auto`), covering `pp512/4096/32768`, `tg128` (`B = 1, 2`), realistic prose/code `tg256` (`B = 1, 2`), and constrained `llguidance` JSON/tools decode (`tg128_b1_llg_{json,tools}_mtp`).
 - `l2_pplx_decider_4b` runs the end-to-end 32-layer `pplx-decider:4b` System 1 classifier (`NVFP4_PLANES` + `FP8`, `2.408 GiB` VRAM weights, `0 B` persistent KV/GDN, full Layer-31 `prune_last` + FP32 `readout [255, 2560]`) exclusively through the flat 17-function C99 C-ABI (`WARP_TASK_CLASSIFY` / `WARP_EVENT_CLASSIFY` / `warp_model_set_residency`) across `classify_short_m32` (`M = 32`), `classify_short_noul` (`M = 82`), `classify_choice_4` (`M = 117`), `classify_opts_255` (`K = 255`, `T = 2048`), `classify_multi_sep` / `classify_multi_iso` (`8` questions over `ctx = 512`), `classify_ctx_4096` (`T = 4096`), `ram_parking` (`VRAM_ACTIVE -> RAM_PARKED -> VRAM_ACTIVE` with `ru_majflt == 0` enforcement when `mlock`ed), and optional `coexist_12b_pplx` when `--coexist-file <gemma4.warp>` is passed. Short resident classify enforces tier- and bandwidth-grounded `P0-System1` `sla_limit` (`<= 3.0 ms` on `32–96 GB`, `<= 9.0 ms` on `16–24 GB` with `gddr7_bw_gbs >= 600 GB/s` such as RTX 5070 Ti/5080, and physically grounded `<= 10.0 ms` [`M = 32`] / `<= 12.0 ms` [`M = 82` real `noul`] on `RTX 5060 Ti 16 GB` where `36 SMs` @ `423 GB/s` impose a `6.11 ms` pure GDDR7 weight-read floor).
 - `l3_pplx_decider_4b` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/classify` (`bench-serve --model pplx-decider:4b`, with repeatable `--extra-model-path` for multi-model coexistence) across `classify_short_noul`, `classify_choice_4`, `classify_opts_255`, `classify_multi_sep`, `classify_multi_iso`, and optional `coexist_12b_pplx` (issuing `/v1/classify` concurrently while `/v1/chat/completions` streams on `gemma4:12b-it-qat`), reporting `latency_ms`, `req/s` / `q/s`, `mbu_pct`, `vram_peak_mib`, and tier-grounded `sla_limit`.
+- `l2_embeddinggemma_2` runs the end-to-end Pipeline B `embeddinggemma-2:latest` trimodal embedding engine (`WARP_PIPELINE_B`, `16 MiB` `cuBLASLt` workspace, `6`-bucket `B = 1` CUDA Graphs, `EncoderRegion` vision/audio streaming on `16 GB` GPUs) exclusively through the flat C99 C-ABI (`WARP_TASK_EMBED` / `WARP_EVENT_EMBED`) across `l2_embed_text_b1_{s32,s128,s512}_ms` (`b1_s32` SLA `<= 2.0 ms`), `l2_embed_text_b{8,32,64}_s64_emb_s`, `l2_embed_image_1img_ms`, `l2_embed_audio_{1s,10s,30s}_ms`, `l2_embed_trimodal_e2e_ms`, and optional `l2_coexist_p0_ultra_b1_s32_ms` when `--coexist-file` is passed.
+- `l3_embeddinggemma_2` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/embeddings` and `POST /v1/rerank` (`bench-serve --model embeddinggemma-2:latest`) across `l3_embed_text_b1_s32_{float,b64}_ms` (SLA `<= 2.5 ms`), `l3_embed_text_b64_s64_emb_s`, `l3_embed_image_single_ms`, `l3_embed_audio_30s_ms`, `l3_embed_trimodal_ms`, `l3_rerank_dense_16_ms`, plus optional `--extra-model-path` hybrid rerank (`l3_rerank_hybrid_16_ms`) and dual-pipeline chat coexistence (`l3_coexist_{12b,26b}_embgemma2_ms`), automatically pairing L3 vs L2 overhead against `l2_embeddinggemma_2.json`.
 - Regression gating is noise-aware: a case fails only when its regression exceeds both the base threshold (3% for L1, 5% for L2/L3) and the combined relative IQR noise floor `(base.iqr + cur.iqr) / (2 * base_stat)`.
 - SLA limits and VRAM growth thresholds remain unconditional.
 
@@ -82,10 +88,11 @@ cargo build --release -p warp-media-audio --bin bench_audio_dsp
 uv run --project tools bench-suite check \
   --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp \
   --warp-file .warp_golden/gemma4:26b-a4b-it-qat.warp \
-  --warp-file .warp_golden/pplx-decider:4b.warp
+  --warp-file .warp_golden/pplx-decider:4b.warp \
+  --warp-file .warp_golden/embeddinggemma-2.warp
 ```
 
-Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_image_dsp`, and `l1_audio_dsp`), or pass `--suites attn,gdn,moe_gpu,moe_cpu,image_dsp,audio_dsp` to target specific suites. Pass a multimodal `gemma4:26b-a4b-it-qat.warp` (with embedded `vision` section) to include `l1_vision` and a multimodal `gemma4:12b-it-qat-mxfp8.warp` (with embedded `gemma4_unified` section) to include `l1_unified_embedder` (text-only `.warp` files automatically skip them unless `--suites vision` or `--suites unified_embedder` is explicitly requested).
+Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_image_dsp`, and `l1_audio_dsp`), or pass `--suites attn,gdn,moe_gpu,moe_cpu,image_dsp,audio_dsp` to target specific suites. Pass a multimodal `gemma4:26b-a4b-it-qat.warp` (with embedded `vision` section) to include `l1_vision`, a multimodal `gemma4:12b-it-qat-mxfp8.warp` (with embedded `gemma4_unified` section) to include `l1_unified_embedder`, and `embeddinggemma-2.warp` to include `l1_embgemma2_encoders`, `l2_embeddinggemma_2`, and `l3_embeddinggemma_2` (text-only `12b`/`26b` `.warp` files automatically skip `vision`/`unified_embedder` unless explicitly requested via `--suites`).
 
 ### Regenerate Baselines and Stale References
 
@@ -93,7 +100,8 @@ Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vm
 uv run --project tools bench-suite update \
   --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp \
   --warp-file .warp_golden/gemma4:26b-a4b-it-qat.warp \
-  --warp-file .warp_golden/pplx-decider:4b.warp
+  --warp-file .warp_golden/pplx-decider:4b.warp \
+  --warp-file .warp_golden/embeddinggemma-2.warp
 ```
 
 ### Direct Tool Invocations
@@ -107,6 +115,7 @@ uv run --project tools bench-suite update \
 ./build/warp-bench --level l1 --suite moe_cpu --output /tmp/l1_moe_cpu.json
 ./build/warp-bench --level l1 --suite vision --file .warp_golden/gemma4:26b-a4b-it-qat.warp --output /tmp/l1_vision.json
 ./build/warp-bench --level l1 --suite unified_embedder --file .warp_golden/gemma4:12b-it-qat-mxfp8.warp --output /tmp/l1_unified_embedder.json
+./build/warp-bench --level l1 --suite embgemma2_encoders --file .warp_golden/embeddinggemma-2.warp --output /tmp/l1_embgemma2_encoders.json
 ./target/release/bench_image_dsp --gpu-slug <gpu_slug> --output /tmp/l1_image_dsp.json
 ./target/release/bench_audio_dsp --gpu-slug <gpu_slug> --output /tmp/l1_audio_dsp.json
 ./build/warp-bench --level l1 --suite io --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_io.json
@@ -118,8 +127,10 @@ uv run --project tools bench-suite update \
 ./build/warp-bench --level l2 --model gemma4:12b-it-qat --file .warp_golden/gemma4:12b-it-qat-mxfp8.warp --output /tmp/l2_gemma4_12b.json
 ./build/warp-bench --level l2 --model gemma4:26b-a4b-it-qat --file .warp_golden/gemma4:26b-a4b-it-qat.warp --output /tmp/l2_gemma4_26b.json
 ./build/warp-bench --level l2 --model pplx-decider:4b --file .warp_golden/pplx-decider:4b.warp --output /tmp/l2_pplx_decider_4b.json
+./build/warp-bench --level l2 --model embeddinggemma-2:latest --file .warp_golden/embeddinggemma-2.warp --output /tmp/l2_embeddinggemma_2.json
 uv run --project tools bench-serve --warp-bin target/release/warp --model gemma4:26b-a4b-it-qat --model-path .warp_golden/gemma4:26b-a4b-it-qat.warp --server-arg=--disable-prefix-cache --server-arg=--max-batch --server-arg=2 --l2-baseline benchmarks/baselines/<gpu_slug>/l2_gemma4_26b.json --output /tmp/l3_gemma4_26b.json
 uv run --project tools bench-serve --warp-bin target/release/warp --model pplx-decider:4b --model-path .warp_golden/pplx-decider:4b.warp --l2-baseline benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json --output /tmp/l3_pplx_decider_4b.json
+uv run --project tools bench-serve --warp-bin target/release/warp --model embeddinggemma-2:latest --model-path .warp_golden/embeddinggemma-2.warp --l2-baseline benchmarks/baselines/<gpu_slug>/l2_embeddinggemma_2.json --output /tmp/l3_embeddinggemma_2.json
 
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_prober.json /tmp/l1_prober.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gemm_int4.json /tmp/l1_gemm_int4.json
@@ -130,13 +141,16 @@ uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_mo
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_moe_cpu.json /tmp/l1_moe_cpu.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_vision.json /tmp/l1_vision.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_unified_embedder.json /tmp/l1_unified_embedder.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_embgemma2_encoders.json /tmp/l1_embgemma2_encoders.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_image_dsp.json /tmp/l1_image_dsp.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_audio_dsp.json /tmp/l1_audio_dsp.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_12b.json /tmp/l2_gemma4_12b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_26b.json /tmp/l2_gemma4_26b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json /tmp/l2_pplx_decider_4b.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_embeddinggemma_2.json /tmp/l2_embeddinggemma_2.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l3_gemma4_26b.json /tmp/l3_gemma4_26b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l3_pplx_decider_4b.json /tmp/l3_pplx_decider_4b.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l3_embeddinggemma_2.json /tmp/l3_embeddinggemma_2.json
 ```
 
 ## Recording Requirements (Spec §8.3)
@@ -532,3 +546,33 @@ Every kernel fusion, precision, async DMA overlap, VRAM arena placement, transie
 - **Trimodal `l2_gemma4_12b.json` & `l3_gemma4_12b.json` (pre-update `bench_diff` confirmed `0` latency/throughput regressions across all `39` L2 and `12` L3 existing text-only cases — every text-only case improved `+0.9%` to `+7.5%`, e.g. `l2_tg128_b1` `52.79 tok/s` [`90.3% MBU`], `l3_tg128_b1` `52.70 tok/s` [`-0.19%` L3 vs L2 overhead, Overhead Gate **PASS**]; the only delta was the spec-budgeted `+100–102 MiB` always-resident `gemma4_unified` `50`-page VMM arena):**
   - **L2 C-ABI (`l2_gemma4_12b.json`, `WARP_MEDIA_PAYLOAD_MAGIC`):** `l2_pp_image_ttft_ms` **`97.66 / 98.02 ms`** (`7,442 MiB` VRAM, `280` visual tok), `l2_pp_audio_30s_ttft_ms` **`213.64 / 213.96 ms`** (`7,594 MiB` VRAM, `750` causal audio tok across `512`-tok chunks), `l2_pp_trimodal_ttft_ms` **`309.16 / 309.48 ms`** (`7,690 MiB` VRAM, `1,030` media tok).
   - **L3 HTTP/SSE (`l3_gemma4_12b.json`, `target/release/warp serve --disable-prefix-cache --speculative disabled`, OpenAI `image_url` Data URI + `48 kHz` WAV raw Base64 `input_audio`):** `l3_vision_single_img_ttft` **`96.13 / 96.32 ms`** (`7,692 MiB` VRAM, `vram_vision_mib = 100.0`), `l3_audio_30s_wav_ttft` **`239.34 / 241.33 ms`** (`7,698 MiB` VRAM), `l3_trimodal_img_audio_ttft` **`310.95 / 310.98 ms`** (`7,700 MiB` VRAM).
+
+## Phase 20 Empirical Silicon Gates (Gates A–E, `rtx5060ti_16g` + `i5-13400F`, `v0.4` Pipeline B & `embeddinggemma-2`)
+
+Every kernel, quantization variant, dual-pipeline workspace/preemption policy, and Rust HTTP serving choice for **Pipeline B** (`libwarp_pipe_b_embgemma2.a`, `libwarp_usm_conformer.a`, extended `libwarp_attn_nonpaged.a`, `PipelineBRuntime`, `POST /v1/embeddings`, and `POST /v1/rerank`) was gated empirically on `RTX 5060 Ti 16 GB` (`sm_120`, 36 SMs, 32 MiB L2, CUDA 13.1, `throttled == false`, `Release`) + `i5-13400F` (`AVX2+VNNI`, `MediaPool` 4 threads):
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **Gate A1** | Non-paged bidirectional SWA (`|q-k| <= 512`, `HD=256`) & Split-D (`HD=512`, `k_eq_v=false`) | Locked **mask-free interior K-tile SWA loop** + **`SplitDSmemLayout<4, false, false, 2>`** (`82,944 B`, `REG=128`, `0 B` spills) | `B=1 S=32`: SWA **`7.97 µs`**, Split-D **`10.11 µs`**; `B=1 S=512`: SWA **`0.041 ms`** (`50.9% MFU`), Split-D **`0.078 ms`** (`53.6% MFU`); `B=32 S=512`: `0.973 / 2.032 ms`; `0` regression on Phase 11 `l1_attn.json` (33/33 PASS). |
+| **Gate A2–A4** | `embeddinggemma-2` PLE epilogue, pooling commutation, & `B=1` CUDA Graphs | Locked **fused `ple_postnorm_res_scale_prenorm`**, **commuted `MeanPool -> Proj`**, & **6-bucket `B=1` CUDA Graph `{16, 32, 64, 128, 256, 512}`** | `(A2)` **`1.015×–1.026×`** (`cos = 1.0000000`); `(A3)` **`1.001×–1.006×`** (`min_mrl_cos = 0.9999995`, eliminating `T/B` projection work); `(A4)` **`1.035×`** at `S=16` (`1.462` vs `1.514 ms`), **`1.024×`** at `S=32` (`1.726` vs `1.768 ms`), `min_mrl_cos = 1.0000000` across all 4 MRL dims. |
+| **Gate A5** | `.warp` v1 `embeddinggemma-2` text-linear precision (`BF16` vs `FP8` vs `MXFP8`) | Locked **bit-exact `BF16` default/oracle**; opt-in **`FP8`** (`1.46×`, `0.0000` nDCG delta) & **`MXFP8`** (`1.68×`, `-0.08%` nDCG delta) supported homogeneously in `.warp` v1 | `BF16`: `B1(32/128/512) = 1.724 / 2.676 / 5.238 ms`, `B64 = 1,879.4 emb/s`, `text nDCG@10 = 0.9516 (delta -0.0000)`, `mm nDCG@4 = 1.0000`. `FP8`: `B1 = 1.777 / 2.346 / 3.862 ms`, `B64 = 2,744.0 emb/s` (`1.46×`), `nDCG@10 = 0.9516 (delta -0.0000)`. `MXFP8`: `B1 = 1.860 / 2.286 / 3.829 ms`, `B64 = 3,159.5 emb/s` (`1.68×`), `nDCG@10 = 0.9508 (delta -0.0008 < 0.5%)`. |
+| **Gate B** | `UsmConformerAudio` (`12L`, `12×24`, `480` clamps, SSCP, `LConv1D`, `30 s` audio) | Locked **`B1` direct-`R[12-dist]` `12×24`**, **`B2` fused `ClippableLinear` clamps**, **`B3` fused SSCP**, & **`B4` fused `LConv1D`** under `PdlScope` (`0 B` spills) | `(B1)` **`0.056` vs `0.296 ms`** (**`5.29×`**, `cos = 1.0000000`); `(B2)` **`0.011` vs `0.061 ms`** (**`5.55×`**, `diff_bits = 0`); `(B3)` `0.725` vs `0.714 ms` (`cos = 1.0000000`, zero `im2col` scratch); `(B4)` **`0.027` vs `0.036 ms`** (**`1.33×`**, `diff_bits = 0`); full `30 s` VRAM **`15.76 ms`** (`54.5% MFU`). |
+| **Gate C** | `< 64 SM` Pipeline B `cuBLASLt` workspace (`8 / 16 / 32 MiB`) & isolated scratch | Locked **dedicated `16 MiB` `cuBLASLt` workspace** + **demand-mapped `64 MiB` `local_act_scratch_`** | `8 MiB` `p50 = 1.613 ms` / `p95 = 1.875 ms`; **`16 MiB` `p50 = 1.588 ms` / `p95 = 1.814 ms`** (matches `32 MiB` `1.592 ms` while saving `16 MiB` VRAM). Zero lock/bump race with Pipeline A `VA_Scratch`. |
+| **Gate D** | `< 64 SM` (`36 SMs`) intra-layer preemption under live `12b` & `26b` saturation | Locked **`D1` 48-segment decode + 16-slice `lm_head` + `pace_depth=0` (`cudaStreamQuery` -> blocking on `pipe_b_pending`) + CV wakeup**, activated strictly while a Pipeline B model is `VRAM_ACTIVE` (monolithic `0%` overhead when solo) | `D2_MonolithicGraph`: `P0-Ultra p50 = 6.12 ms, p95 = 8.23 ms`. **`D1_SegmentedGraph`**: **`P0-Ultra p50 = 1.73–1.76 ms, p95 = 1.86–1.99 ms`** (`-1.04%` to `-1.60%` idle decode delta vs monolithic, strictly `< 2.0%`); `12b` L2 coexistence **`p50 = 1.87 ms`**, `26b` L2 coexistence **`p50 = 1.70 ms, p95 = 1.87 ms`**. |
+| **Gate E** | Rust HTTP `/v1/embeddings` & `/v1/rerank` (batching, base64, hybrid Stage-1) | Locked **`E1` 0-wait opportunistic `EmbedCoalescer`**, **`E2` zero-alloc `[0u8; 3072]` LE `f32` `base64`**, & **`E3` hybrid `256d` `3×` overfetch** | `(E1)` immediate `0 µs` `B=1` Graph when idle (`1.874 ms` p50 / `1.938 ms` p95 HTTP `base64`), coalescing queued text arrivals into eager varlen `B > 1`. `(E2)` `base64` trims HTTP `P0-Ultra` latency by `-0.04` to `-0.22 ms` vs JSON float formatting. `(E3)` hybrid `256d 3×` hits identical **`0.9955 nDCG@3`** to `4×` and `8×` while cutting latency **`-32%`** (`61.15` vs `89.89 ms` / `116.01 ms`). |
+
+### Official `v0.4` Baselines (`benchmarks/baselines/rtx5060ti_16g/`, `Release`, `throttled == false`)
+
+- **`l1_embgemma2_encoders.json` (`9` cases, `embeddinggemma-2.warp`, disjoint from `l1_vision.json` & `l1_unified_embedder.json`, `window_left = 13`):**
+  - `vit_embed2_vram_1img`: **`29.60 / 29.93 ms`** (`79.3% MFU`, `618 MiB` VRAM); `vit_embed2_enc_region_1img`: **`35.18 / 37.06 ms`** (`66.7% MFU`, `388 MiB` VRAM).
+  - `conformer_audio_vram_{1s,10s,30s}`: **`6.11 / 7.77 / 17.02 ms`** (`56.7% MFU` @ `30 s`, `896 MiB`); `conformer_audio_enc_region_30s`: **`52.47 / 52.65 ms`** (`444 MiB`).
+  - `conformer_attn_12x24_30s`: **`0.092 / 0.094 ms`** (`1.4% MFU`); `attn_nonpaged_swa512_hd256_b1_s512`: **`0.041 / 0.043 ms`** (`57.2% MFU`); `attn_nonpaged_splitd_hd512_b1_s512`: **`0.078 / 0.080 ms`** (`60.2% MFU`).
+- **`l2_embeddinggemma_2.json` (`11` cases, C-ABI `WARP_PIPELINE_B`, `16 GB` `ENCODER_REGION` auto modes):**
+  - `l2_embed_text_b1_{s32,s128,s512}_ms`: **`1.740 / 2.969 / 5.359 ms`** (`b1_s32` p95 **`1.793 ms <= 2.000 ms` SLA PASS**, `988–990 MiB` VRAM).
+  - `l2_embed_text_b{8,32,64}_s64_emb_s`: **`1,799.5 / 1,850.8 / 1,845.9 emb/s`** (`990 MiB` VRAM).
+  - `l2_embed_image_1img_ms` (`960×672`, `280` tok): **`40.78 / 41.21 ms`** (`1,080 MiB`); `l2_embed_audio_{1s,10s,30s}_ms`: **`53.31 / 55.52 / 62.30 ms`** (`1,096–1,124 MiB`); `l2_embed_trimodal_e2e_ms`: **`99.97 / 100.70 ms`** (`1,124 MiB` VRAM).
+  - L2 Coexistence (`--coexist-file`, `l2_coexist_p0_ultra_b1_s32_ms`): `12b + embeddinggemma-2` **`1.873 ms` p50** (`8,818 MiB` VRAM); `26b + embeddinggemma-2` **`1.698 ms` p50 / `1.868 ms` p95** (`13,516 MiB` VRAM).
+- **`l3_embeddinggemma_2.json` (`7` cases, `target/release/warp serve` HTTP Keep-Alive, `--l2-baseline l2_embeddinggemma_2.json` L3-vs-L2 Overhead Gate **PASS**, `bench-diff --strict` **PASS**):**
+  - `l3_embed_text_b1_s32_float_ms`: **`1.933 / 2.051 ms`** (`+0.192 ms` vs L2, `<= 2.500 ms` SLA PASS); `l3_embed_text_b1_s32_b64_ms`: **`1.811 / 2.126 ms`** (`+0.070 ms` vs L2, `<= 2.500 ms` SLA PASS).
+  - `l3_embed_text_b64_s64_emb_s`: **`1,704.94 emb/s`**; `l3_embed_image_single_ms`: **`38.50 / 39.34 ms`**; `l3_embed_audio_30s_ms`: **`74.48 / 75.79 ms`**; `l3_embed_trimodal_ms`: **`89.45 / 89.75 ms`**; `l3_rerank_dense_16_ms`: **`7.369 / 7.562 ms`** (`2,171 docs/s`).
+  - L3 Coexistence & Hybrid Rerank: `l3_rerank_hybrid_16_ms` (`256d 3×` + `pplx-decider:4b`) **`55.13 / 55.50 ms`** (`290.2 docs/s`, `3,458 MiB` VRAM); `l3_coexist_26b_embgemma2_ms` **`2.091 ms` p50** (with `26b` streaming at `90.64 tok/s`, `11,726 MiB` VRAM; Rust Keep-Alive `gpu_e2e_14` `base64` **`1.86 ms` p50**); `l3_coexist_12b_embgemma2_ms` **`2.781 ms` p50** (single-loop Python asyncio SSE+HTTP; Rust Keep-Alive `gpu_e2e_13` `base64` **`2.00 ms` p50 / `2.07 ms` p95**).

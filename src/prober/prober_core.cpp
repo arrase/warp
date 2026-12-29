@@ -432,18 +432,19 @@ TierBudgetOutcome compute_tier_budget(const TierBudgetInput& input) noexcept {
     budget.vram_budget_for_arenas_bytes =
         sat_sub_u64(vram_usable_bytes, base_runtime_overhead_bytes);
 
+    // Green Contexts remain disabled by default until empirically validated on real >= 64 SM
+    // silicon (opt-in via WARP_ENGINE_FLAG_ENABLE_GREEN_CTX); retain SM partition & dual
+    // cuBLASLt workspace sizing so opt-in runs have full reserved headroom.
+    budget.green_ctx_enabled = false;
     if (input.sm_count < kGreenCtxSmallSmThreshold) {
-        budget.green_ctx_enabled = false;
         budget.green_ctx_p0_sms = 0U;
         budget.green_ctx_backfill_sms = input.sm_count;
         budget.p2_quantum_us = kP2QuantumLowSmUs;
     } else if (input.sm_count < kGreenCtxLargeSmThreshold) {
-        budget.green_ctx_enabled = true;
         budget.green_ctx_p0_sms = kGreenCtxSmallP0Sms;
         budget.green_ctx_backfill_sms = (input.sm_count - kGreenCtxSmallP0Sms) & ~1U;
         budget.p2_quantum_us = kP2QuantumHighSmUs;
     } else {
-        budget.green_ctx_enabled = true;
         budget.green_ctx_p0_sms = kGreenCtxLargeP0Sms;
         budget.green_ctx_backfill_sms = (input.sm_count - kGreenCtxLargeP0Sms) & ~1U;
         budget.p2_quantum_us = kP2QuantumHighSmUs;

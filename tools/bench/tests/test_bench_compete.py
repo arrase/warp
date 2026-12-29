@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import socket
 import stat
+import struct
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -1110,3 +1113,511 @@ def test_bench_compete_scrape_metrics_cross_origin_and_errors(tmp_path: Path) ->
     assert snap_ok.vram_moe_bytes == 8_589_934_592
     assert snap_404 is None
     assert snap_dead is None
+
+
+@dataclass
+class _MockMultiModalCoexistServer:
+    delay_per_token_s: float = 0.008
+    embed_delay_s: float = 0.0005
+    embed_503_every: int = 0
+    expose_pipe_b_metrics: bool = False
+    chat_requests: list[dict[str, Any]] = field(default_factory=list)
+    embed_requests: list[dict[str, Any]] = field(default_factory=list)
+    classify_requests: list[dict[str, Any]] = field(default_factory=list)
+    rerank_requests: list[dict[str, Any]] = field(default_factory=list)
+    embed_calls: int = 0
+    preempt_yields_total: int = 0
+    graph_launches_total: int = 0
+    _server: asyncio.AbstractServer | None = None
+    port: int = 0
+
+    async def start(self) -> str:
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        self.port = int(self._server.sockets[0].getsockname()[1])
+        return f"http://127.0.0.1:{self.port}"
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _send_json(self, writer: asyncio.StreamWriter, status: int, obj: dict[str, Any]) -> None:
+        body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        head = (
+            f"HTTP/1.1 {status} OK\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+    async def _send_text(self, writer: asyncio.StreamWriter, status: int, text: str) -> None:
+        body = text.encode("utf-8")
+        head = (
+            f"HTTP/1.1 {status} OK\r\n"
+            "Content-Type: text/plain\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+    async def _handle_chat(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
+        self.chat_requests.append(payload)
+        max_tokens = int(payload.get("max_tokens", 6))
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head)
+        await writer.drain()
+
+        async def write_chunk(raw: bytes) -> None:
+            writer.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+            await writer.drain()
+
+        await write_chunk(b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n')
+        for idx in range(max_tokens):
+            await asyncio.sleep(self.delay_per_token_s)
+            frame = {"choices": [{"index": 0, "delta": {"content": f"w{idx} "}}]}
+            await write_chunk(f"data: {json.dumps(frame, separators=(',', ':'))}\n\n".encode())
+        await write_chunk(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n')
+        usage = {"choices": [], "usage": {"prompt_tokens": 128, "completion_tokens": max_tokens}}
+        await write_chunk(f"data: {json.dumps(usage, separators=(',', ':'))}\n\n".encode())
+        await write_chunk(b"data: [DONE]\n\n")
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+
+    async def _handle_embeddings(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
+        self.embed_requests.append(payload)
+        self.embed_calls += 1
+        if self.embed_delay_s > 0.0:
+            await asyncio.sleep(self.embed_delay_s)
+        if self.embed_503_every > 0 and (self.embed_calls % self.embed_503_every == 0):
+            await self._send_json(writer, 503, {"error": {"message": "capacity exceeded"}})
+            return
+        self.graph_launches_total += 1
+        self.preempt_yields_total += 2
+        b64_vec = base64.b64encode(struct.pack("<4f", 0.5, 0.5, 0.5, 0.5)).decode("ascii")
+        resp = {
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": b64_vec}],
+            "model": payload.get("model", "embeddinggemma-2:latest"),
+            "usage": {"prompt_tokens": 32, "total_tokens": 32},
+        }
+        await self._send_json(writer, 200, resp)
+
+    async def _dispatch(self, writer: asyncio.StreamWriter, method: str, path: str, body: bytes) -> None:
+        if method == "GET" and path == "/health":
+            await self._send_json(writer, 200, {"status": "ok", "loaded": True})
+        elif method == "GET" and path == "/metrics" and self.expose_pipe_b_metrics:
+            prom = "\n".join(
+                [
+                    f"warp_embed_requests_total {self.embed_calls}",
+                    f"warp_embed_items_total {self.embed_calls}",
+                    f"warp_embed_graph_launches_total {self.graph_launches_total}",
+                    "warp_embed_eager_launches_total 0",
+                    f"warp_pipe_a_preempt_yields_total {self.preempt_yields_total}",
+                    "warp_green_ctx_active 0",
+                    "warp_green_ctx_p0_sms 0",
+                    "warp_green_ctx_backfill_sms 0",
+                ]
+            )
+            await self._send_text(writer, 200, prom + "\n")
+        elif method == "POST" and path == "/v1/chat/completions":
+            await self._handle_chat(writer, json.loads(body.decode("utf-8")))
+        elif method == "POST" and path == "/v1/embeddings":
+            await self._handle_embeddings(writer, json.loads(body.decode("utf-8")))
+        elif method == "POST" and path == "/v1/classify":
+            payload = json.loads(body.decode("utf-8"))
+            self.classify_requests.append(payload)
+            await self._send_json(writer, 200, {"model": payload["model"], "results": {"needs_web": {"noul": 0.9}}})
+        elif method == "POST" and path == "/v1/rerank":
+            payload = json.loads(body.decode("utf-8"))
+            self.rerank_requests.append(payload)
+            await self._send_json(
+                writer,
+                200,
+                {
+                    "id": "rerank-1",
+                    "model": payload["model"],
+                    "mode": payload.get("mode", "hybrid"),
+                    "results": [{"index": 0, "relevance_score": 0.98}],
+                    "usage": {"total_tokens": 128},
+                },
+            )
+        else:
+            await self._send_json(writer, 404, {"error": "not found"})
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                req_line = await reader.readline()
+                if not req_line:
+                    break
+                method, path, _ = req_line.decode("latin-1").strip().split(" ", 2)
+                content_len = 0
+                while True:
+                    h_line = await reader.readline()
+                    if not h_line or h_line in (b"\r\n", b"\n"):
+                        break
+                    k, v = h_line.decode("latin-1").split(":", 1)
+                    if k.strip().lower() == "content-length":
+                        content_len = int(v.strip())
+                body = await reader.readexactly(content_len) if content_len > 0 else b""
+                await self._dispatch(writer, method, path, body)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+def _assert_scenario_5_results(
+    reports: list[dict[str, Any]],
+    md: str,
+    warp_srv: _MockMultiModalCoexistServer,
+    basalt_srv: _MockMultiModalCoexistServer,
+) -> None:
+    warp_rep, basalt_rep, embed_only_rep = reports
+    assert warp_rep["scenario"] == "scenario_5_multimodal_e2e"
+    warp_by_id = {c["id"]: c for c in warp_rep["cases"]}
+    basalt_by_id = {c["id"]: c for c in basalt_rep["cases"]}
+    embed_only_by_id = {c["id"]: c for c in embed_only_rep["cases"]}
+
+    assert warp_by_id["mm_chat_vision_single"]["status"] == "ok"
+    assert warp_by_id["mm_chat_vision_single"]["ttft_p50_ms"] > 0.0
+    assert warp_by_id["mm_chat_vision_single"]["tok_s_p50"] > 0.0
+    assert warp_by_id["mm_chat_vision_single"]["e2e_ms"] > 0.0
+    assert warp_by_id["mm_chat_audio_30s"]["status"] == "ok"
+    assert warp_by_id["mm_embed_trimodal"]["status"] == "ok"
+    assert warp_by_id["mm_embed_trimodal"]["e2e_ms"] > 0.0
+
+    # Basalt ran vision only and gracefully marked audio + trimodal embed as unsupported without hitting those routes.
+    assert basalt_by_id["mm_chat_vision_single"]["status"] == "ok"
+    assert basalt_by_id["mm_chat_audio_30s"]["status"] == "unsupported"
+    assert basalt_by_id["mm_embed_trimodal"]["status"] == "unsupported"
+    assert basalt_srv.embed_requests == []
+    assert embed_only_by_id["mm_embed_trimodal"]["status"] == "ok"
+    assert embed_only_by_id["mm_chat_vision_single"]["status"] == "unsupported"
+
+    # Verify Warp received image_url, 30s input_audio, and trimodal embed payloads.
+    mm_chat_parts = [
+        p.get("type")
+        for r in warp_srv.chat_requests
+        if isinstance(r["messages"][0]["content"], list)
+        for p in r["messages"][0]["content"]
+    ]
+    assert "image_url" in mm_chat_parts
+    assert "input_audio" in mm_chat_parts
+    assert len(warp_srv.embed_requests) == 2
+    tri_parts = warp_srv.embed_requests[0]["input"]["content"]
+    assert [p["type"] for p in tri_parts] == ["text", "image_url", "input_audio"]
+
+    assert "## Competitive Comparison \u2014 Scenario 5 (E2E Multimodal Image + Audio)" in md
+    assert "### Per-Case Multimodal Metrics" in md
+    assert "unsupported (multimodal_audio=false)" in md
+    assert "unsupported (supports_embeddings=false)" in md
+    assert "### Speedup Ratios (`warp` vs `basalt`)" in md
+
+
+def test_bench_compete_scenario_5_multimodal_and_unsupported_handling(tmp_path: Path) -> None:
+    async def scenario() -> tuple[
+        list[dict[str, Any]], str, _MockMultiModalCoexistServer, _MockMultiModalCoexistServer
+    ]:
+        warp_srv = _MockMultiModalCoexistServer(delay_per_token_s=0.002)
+        basalt_srv = _MockMultiModalCoexistServer(delay_per_token_s=0.005)
+        embed_only_srv = _MockMultiModalCoexistServer(delay_per_token_s=0.001)
+        warp_url = await warp_srv.start()
+        basalt_url = await basalt_srv.start()
+        embed_only_url = await embed_only_srv.start()
+        try:
+            cfg_path = tmp_path / "scenario5_engines.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "scenario": "5",
+                        "baseline_engine": "basalt",
+                        "decode_tokens": 4,
+                        "engines": [
+                            {
+                                "name": "warp",
+                                "chat_model": "gemma4:12b-it-qat",
+                                "embed_model": "embeddinggemma-2:latest",
+                                "url": warp_url,
+                                "multimodal_vision": True,
+                                "multimodal_audio": True,
+                                "supports_embeddings": True,
+                            },
+                            {
+                                "name": "basalt",
+                                "chat_model": "gemma4:12b-it-qat",
+                                "url": basalt_url,
+                                "multimodal_vision": True,
+                                "multimodal_audio": False,
+                                "supports_embeddings": False,
+                            },
+                            {
+                                "name": "embed_only",
+                                "embed_model": "embeddinggemma-2:latest",
+                                "url": embed_only_url,
+                                "multimodal_vision": False,
+                                "multimodal_audio": False,
+                                "supports_embeddings": True,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = tmp_path / "s5_out"
+            md_out = tmp_path / "s5.md"
+            parsed = build_parser().parse_args(
+                [
+                    "--engines-config",
+                    str(cfg_path),
+                    "--scenario",
+                    "5",
+                    "--warmup",
+                    "0",
+                    "--passes",
+                    "2",
+                    "--no-nvml",
+                    "--no-probe",
+                    "--out-dir",
+                    str(out_dir),
+                    "--markdown-out",
+                    str(md_out),
+                ]
+            )
+            reports, md = await run_compete_async(_build_compete_config_from_args(parsed))
+            assert (out_dir / "summary.json").is_file()
+            assert md_out.is_file()
+            assert embed_only_srv.chat_requests == []
+            return reports, md, warp_srv, basalt_srv
+        finally:
+            await warp_srv.stop()
+            await basalt_srv.stop()
+            await embed_only_srv.stop()
+
+    reports, md, warp_srv, basalt_srv = asyncio.run(scenario())
+    _assert_scenario_5_results(reports, md, warp_srv, basalt_srv)
+
+
+def _assert_scenario_6_results(reports: list[dict[str, Any]], md: str, summary: dict[str, Any]) -> None:
+    assert summary["schema_version"] == 1
+    assert summary["scenario"] == "scenario_6_coexistence_p0_ultra"
+
+    warp_rep, sidecar_rep, starved_rep = reports
+    warp_by_id = {c["id"]: c for c in warp_rep["cases"]}
+    sidecar_by_id = {c["id"]: c for c in sidecar_rep["cases"]}
+    starved_by_id = {c["id"]: c for c in starved_rep["cases"]}
+
+    embed_case = warp_by_id["coexist_p0_ultra_embed"]
+    assert embed_case["status"] == "ok"
+    assert embed_case["saturation_batch_size"] == 2
+    assert embed_case["p50_ms"] > 0.0
+    assert embed_case["p95_ms"] >= embed_case["p50_ms"]
+    assert embed_case["max_ms"] >= embed_case["p95_ms"]
+    assert embed_case["http_503_count"] == 0
+    assert embed_case["zero_503"] is True
+    assert embed_case["pipe_a_decode_tok_s"] > 0.0
+    assert embed_case["pipe_a_idle_decode_tok_s"] > 0.0
+    assert embed_case["decode_retention_pct"] > 0.0
+    assert embed_case["pipe_a_preempt_yields"] == 8
+    assert embed_case["embed_graph_launches"] == 4
+    assert embed_case["green_ctx_active"] == 0
+
+    assert warp_by_id["coexist_p0_system1_classify"]["status"] == "ok"
+    assert warp_by_id["coexist_p0_system1_classify"]["p50_ms"] > 0.0
+    assert warp_by_id["coexist_rerank_hybrid"]["status"] == "ok"
+    assert warp_by_id["coexist_rerank_hybrid"]["p95_ms"] > 0.0
+
+    # Sidecar suffered HTTP 503 on 2 of 4 requests and gracefully marks missing classify/hybrid unsupported.
+    assert sidecar_by_id["coexist_p0_ultra_embed"]["http_503_count"] == 2
+    assert sidecar_by_id["coexist_p0_ultra_embed"]["zero_503"] is False
+    assert sidecar_by_id["coexist_p0_ultra_embed"]["total_requests"] == 4
+    assert sidecar_by_id["coexist_p0_system1_classify"]["status"] == "unsupported"
+    assert sidecar_by_id["coexist_rerank_hybrid"]["status"] == "unsupported"
+
+    # 100%-503 starved engine records saturated_503 cleanly without crashing.
+    assert starved_by_id["coexist_p0_ultra_embed"]["status"] == "saturated_503"
+    assert starved_by_id["coexist_p0_ultra_embed"]["p50_ms"] is None
+    assert starved_by_id["coexist_p0_ultra_embed"]["http_503_count"] == 4
+
+    assert "## Competitive Comparison \u2014 Scenario 6 (Multi-Model Coexistence & P0-Ultra / P0-System1)" in md
+    assert "### Per-Case Coexistence Metrics" in md
+    assert "Pipe A tok/s (idle -> sat)" in md
+    assert "Retention%" in md
+    assert "unsupported (classify_model not configured)" in md
+    assert "### Speedup Ratios (`warp` vs `sidecar`)" in md
+
+
+def test_bench_compete_scenario_6_coexistence_p0_ultra_system1_and_503s(tmp_path: Path) -> None:
+    async def scenario() -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+        warp_srv = _MockMultiModalCoexistServer(
+            delay_per_token_s=0.01,
+            embed_delay_s=0.0005,
+            expose_pipe_b_metrics=True,
+        )
+        sidecar_srv = _MockMultiModalCoexistServer(
+            delay_per_token_s=0.012,
+            embed_delay_s=0.002,
+            embed_503_every=2,
+        )
+        starved_srv = _MockMultiModalCoexistServer(
+            delay_per_token_s=0.01,
+            embed_delay_s=0.0005,
+            embed_503_every=1,
+        )
+        warp_url = await warp_srv.start()
+        sidecar_url = await sidecar_srv.start()
+        starved_url = await starved_srv.start()
+        try:
+            cfg_path = tmp_path / "scenario6_engines.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "scenario": "6",
+                        "baseline_engine": "sidecar",
+                        "decode_tokens": 6,
+                        "batches": [2],
+                        "engines": [
+                            {
+                                "name": "warp",
+                                "chat_model": "gemma4:12b-it-qat",
+                                "embed_model": "embeddinggemma-2:latest",
+                                "classify_model": "pplx-decider:4b",
+                                "url": warp_url,
+                                "scrape_warp_metrics": True,
+                            },
+                            {
+                                "name": "sidecar",
+                                "chat_model": "gemma4:12b-it-qat",
+                                "embed_model": "embeddinggemma-2:latest",
+                                "url": sidecar_url,
+                            },
+                            {
+                                "name": "starved",
+                                "chat_model": "gemma4:12b-it-qat",
+                                "embed_model": "embeddinggemma-2:latest",
+                                "url": starved_url,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = tmp_path / "s6_out"
+            md_out = tmp_path / "s6.md"
+            parsed = build_parser().parse_args(
+                [
+                    "--engines-config",
+                    str(cfg_path),
+                    "--scenario",
+                    "6",
+                    "--warmup",
+                    "0",
+                    "--passes",
+                    "4",
+                    "--no-nvml",
+                    "--no-probe",
+                    "--out-dir",
+                    str(out_dir),
+                    "--markdown-out",
+                    str(md_out),
+                ]
+            )
+            reports, md = await run_compete_async(_build_compete_config_from_args(parsed))
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            assert len(warp_srv.classify_requests) == 4
+            assert len(warp_srv.rerank_requests) == 4
+            assert warp_srv.rerank_requests[0]["mode"] == "hybrid"
+            assert warp_srv.rerank_requests[0]["top_n"] == 3
+            assert warp_srv.rerank_requests[0]["pre_filter_k"] == 9
+            return reports, md, summary
+        finally:
+            await warp_srv.stop()
+            await sidecar_srv.stop()
+            await starved_srv.stop()
+
+    reports, md, summary = asyncio.run(scenario())
+    _assert_scenario_6_results(reports, md, summary)
+
+
+def test_bench_compete_empty_optional_str_and_full_endpoint_url_normalization() -> None:
+    parsed = _parse_engine_entry(
+        {
+            "name": "split_srv",
+            "model": "gemma4:12b-it-qat",
+            "url": "http://127.0.0.1:8000",
+            "embed_url": "",
+            "classify_url": "",
+            "metrics_url": "",
+        }
+    )
+    assert parsed.embed_url is None
+    assert parsed.classify_url is None
+    assert parsed.metrics_url is None
+
+    assert bench_compete._normalize_service_base_url(None) is None
+    assert bench_compete._normalize_service_base_url("http://127.0.0.1:8081") == "http://127.0.0.1:8081"
+    assert bench_compete._normalize_service_base_url("http://127.0.0.1:8081/") == "http://127.0.0.1:8081"
+    assert bench_compete._normalize_service_base_url("http://127.0.0.1:8081/v1/embeddings") == "http://127.0.0.1:8081"
+    assert bench_compete._normalize_service_base_url("http://127.0.0.1:8082/v1/classify") == "http://127.0.0.1:8082"
+    assert (
+        bench_compete._normalize_service_base_url("http://127.0.0.1:8083/api/v1/rerank") == "http://127.0.0.1:8083/api"
+    )
+    assert _split_endpoint_url("http://127.0.0.1:8000", "http://127.0.0.1:9000/", "/metrics") == (
+        "http://127.0.0.1:9000",
+        "/metrics",
+    )
+
+    # Verify full endpoint URLs (with /v1/embeddings and /v1/classify) never double-join paths live.
+    async def run_split_full_urls() -> tuple[int, int, int]:
+        chat_srv = _MockMultiModalCoexistServer(delay_per_token_s=0.008)
+        embed_srv = _MockMultiModalCoexistServer(embed_delay_s=0.0005)
+        classify_srv = _MockMultiModalCoexistServer()
+        chat_url = await chat_srv.start()
+        embed_url = await embed_srv.start()
+        classify_url = await classify_srv.start()
+        try:
+            target = EngineTarget(
+                name="split_full",
+                model="gemma4:12b-it-qat",
+                chat_model="gemma4:12b-it-qat",
+                embed_model="embeddinggemma-2:latest",
+                classify_model="pplx-decider:4b",
+                url=chat_url,
+                embed_url=f"{embed_url}/v1/embeddings",
+                classify_url=f"{classify_url}/v1/classify",
+            )
+            reports, _ = await run_compete_async(
+                CompeteConfig(
+                    engines=(target,),
+                    scenario="6",
+                    decode_tokens=4,
+                    batches=(1,),
+                    warmup=0,
+                    passes=2,
+                    no_nvml=True,
+                )
+            )
+            by_id = {c["id"]: c for c in reports[0]["cases"]}
+            assert by_id["coexist_p0_ultra_embed"]["status"] == "ok"
+            assert by_id["coexist_p0_system1_classify"]["status"] == "ok"
+            assert by_id["coexist_rerank_hybrid"]["status"] == "ok"
+            return (
+                len(embed_srv.embed_requests),
+                len(classify_srv.classify_requests),
+                len(embed_srv.rerank_requests),
+            )
+        finally:
+            await chat_srv.stop()
+            await embed_srv.stop()
+            await classify_srv.stop()
+
+    assert asyncio.run(run_split_full_urls()) == (2, 2, 2)

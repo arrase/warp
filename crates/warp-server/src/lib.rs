@@ -13,17 +13,20 @@ pub use dto::{
     AnswerNowResponse, ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice,
     ChatCompletionRequest, ChatCompletionResponse, ChatTemplateKwargsDto, ChunkDelta,
     ClassifyResponse, ClassifyResultItemDto, ClassifyUsageDto, CompletionTokensDetails,
+    EmbeddingDataDto, EmbeddingRequest, EmbeddingResponse, EmbeddingUsageDto, EmbeddingVectorDto,
     HealthResponse, JsonSchemaFormatDto, LogprobsContent, ModelObject, ModelsListResponse,
-    NoulProbabilitiesDto, PromptTokensDetails, ReasoningEffortDto, ResponseFormatDto,
-    ResponseMessage, StopSequences, StreamOptionsDto, TokenLogprob, ToolCall, ToolCallDelta,
-    ToolCallFunction, ToolCallFunctionDelta, ToolChoiceDto, TopLogprob, Usage,
+    NoulProbabilitiesDto, PromptTokensDetails, ReasoningEffortDto, RerankDocumentDto,
+    RerankDocumentInput, RerankRequest, RerankResponse, RerankResultDto, RerankUsageDto,
+    ResponseFormatDto, ResponseMessage, StopSequences, StreamOptionsDto, TokenLogprob, ToolCall,
+    ToolCallDelta, ToolCallFunction, ToolCallFunctionDelta, ToolChoiceDto, TopLogprob, Usage,
 };
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, ServerMetrics};
+pub use routes::embeddings::{MAX_EMBED_DIM, encode_embedding_base64};
 pub use server::{NoDelayTcpListener, build_router, serve_with_shutdown};
 pub use state::{
-    AppState, CancelHandle, ClassifySubmitParams, EventFields, EventSlab, EventStreamRx,
-    EventTopLogprobs, InferenceBackend, LoadedChatModel, LoadedClassifyModel, LoadedModel,
-    LoadedModelKind, MockEvent, ModelHandle, ModelLoadSpec, ModelLookupError, ModelQueryEntry,
-    PrepareInput, PreparedPrompt, ReceivedEvent, StagedMediaInput, StagedMediaPayload,
-    SubmitParams, WarpRuntime, resolve_default_model_id,
+    AppState, CancelHandle, ClassifySubmitParams, EmbedSubmitParams, EventFields, EventSlab,
+    EventStreamRx, EventTopLogprobs, InferenceBackend, LoadedChatModel, LoadedClassifyModel,
+    LoadedEmbedModel, LoadedModel, LoadedModelKind, MockEvent, ModelHandle, ModelLoadSpec,
+    ModelLookupError, ModelQueryEntry, PrepareInput, PreparedPrompt, ReceivedEvent,
+    StagedMediaInput, StagedMediaPayload, SubmitParams, WarpRuntime, resolve_default_model_id,
 };

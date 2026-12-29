@@ -152,3 +152,151 @@ def test_warp_format_allowlist_allows_arch_enum_but_forbids_models_include(tmp_p
 def test_nonexistent_root_returns_error(tmp_path: Path) -> None:
     missing = tmp_path / "does_not_exist"
     assert check_model_layering.main(["--root", str(missing)]) == 1
+
+
+def test_shared_cmake_referencing_warp_pipe_b_target_fails(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/vmm/CMakeLists.txt",
+        "target_link_libraries(warp_vmm PRIVATE warp_pipe_b_embgemma2)\n",
+    )
+    res = _run_cli(tmp_path)
+    assert res.returncode == 1
+    assert "src/vmm/CMakeLists.txt:1: no-cmake-model-dep:" in res.stderr
+    assert "warp_pipe_b_embgemma2" in res.stderr
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content", "expected_rule", "expected_snippet"),
+    [
+        (
+            "src/models/embeddinggemma2/CMakeLists.txt",
+            "target_link_libraries(warp_pipe_b_embgemma2 PUBLIC warp_pipeline_a_runtime)\n",
+            "no-pipe-b-to-pipe-a-cmake-dep",
+            "warp_pipeline_a_runtime",
+        ),
+        (
+            "src/models/embeddinggemma2/CMakeLists.txt",
+            "target_link_libraries(warp_pipe_b_embgemma2 PUBLIC warp_attn)\n",
+            "no-pipe-b-to-pipe-a-cmake-dep",
+            "warp_attn",
+        ),
+        (
+            "src/models/embeddinggemma2/CMakeLists.txt",
+            "target_link_libraries(warp_pipe_b_embgemma2 PRIVATE warp_scheduler)\n",
+            "no-pipe-b-to-pipe-a-cmake-dep",
+            "warp_scheduler",
+        ),
+        (
+            "src/models/embeddinggemma2/embgemma2_runner.cu",
+            '#include "warp/core/pipeline_a_runtime.hpp"\n',
+            "no-pipe-b-to-pipe-a-include",
+            "pipeline_a_runtime.hpp",
+        ),
+        (
+            "src/models/embeddinggemma2/embgemma2_runner.cu",
+            '#include "warp/scheduler/scheduler_pipe_a.hpp"\n',
+            "no-pipe-b-to-pipe-a-include",
+            "scheduler_pipe_a.hpp",
+        ),
+        (
+            "src/models/embeddinggemma2/embgemma2_runner.cu",
+            '#include "warp/attn/attn.hpp"\n',
+            "no-pipe-b-to-pipe-a-include",
+            "warp/attn/attn.hpp",
+        ),
+        (
+            "src/models/embeddinggemma2/embgemma2_runner.cu",
+            '#include "warp/kernels/elementwise.hpp"\n',
+            "no-pipe-b-to-pipe-a-include",
+            "elementwise.hpp",
+        ),
+        (
+            "src/models/gemma4_12b/CMakeLists.txt",
+            "target_link_libraries(warp_model_gemma4_12b PRIVATE warp_pipe_b_embgemma2)\n",
+            "no-pipe-a-to-pipe-b-cmake-dep",
+            "warp_pipe_b_embgemma2",
+        ),
+        (
+            "src/models/gemma4_26b/CMakeLists.txt",
+            "target_link_libraries(warp_model_gemma4_26b PRIVATE warp_pipeline_b_runtime)\n",
+            "no-pipe-a-to-pipe-b-cmake-dep",
+            "warp_pipeline_b_runtime",
+        ),
+        (
+            "src/models/pplx_decider/pplx_decider_runner.cu",
+            '#include "warp/core/pipeline_b_runtime.hpp"\n',
+            "no-pipe-a-to-pipe-b-include",
+            "pipeline_b_runtime.hpp",
+        ),
+    ],
+)
+def test_cross_pipeline_isolation_negative_controls(
+    tmp_path: Path, rel_path: str, content: str, expected_rule: str, expected_snippet: str
+) -> None:
+    _write(tmp_path, rel_path, content)
+    res = _run_cli(tmp_path)
+    assert res.returncode == 1
+    assert f"{rel_path}:1: {expected_rule}:" in res.stderr
+    assert expected_snippet in res.stderr
+
+
+def test_pipe_b_allows_nonpaged_attn_and_pdl_header(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/models/embeddinggemma2/CMakeLists.txt",
+        "target_link_libraries(warp_pipe_b_embgemma2 PUBLIC\n"
+        "  warp_attn_nonpaged warp_attn_host warp_pipeline_b_runtime)\n",
+    )
+    _write(
+        tmp_path,
+        "src/models/embeddinggemma2/embgemma2_kernels.cu",
+        '#include "warp/kernels/pdl.cuh"\n#include "warp/attn/attn_nonpaged.hpp"\n',
+    )
+    res = _run_cli(tmp_path)
+    assert res.returncode == 0, res.stderr
+
+
+def test_rust_shared_crate_model_token_fails_outside_cfg_test(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "crates/warp-ffi/src/lib.rs",
+        'pub const BAD: &str = "gemma4";\n',
+    )
+    res = _run_cli(tmp_path)
+    assert res.returncode == 1
+    assert "crates/warp-ffi/src/lib.rs:1: no-rust-model-token:" in res.stderr
+
+
+def test_rust_shared_crate_allows_tokens_inside_cfg_test(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "crates/warp-ffi/src/engine.rs",
+        'pub fn clean() {}\n#[cfg(test)]\nmod tests {\n    const M: &str = "gemma4:26b";\n}\n',
+    )
+    res = _run_cli(tmp_path)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize(
+    ("crate_name", "bad_dep"),
+    [
+        ("warp-ffi", "warp-tokenizer"),
+        ("warp-ffi", "warp-server"),
+        ("warp-security", "warp-server"),
+        ("warp-media-image", "warp-tokenizer"),
+        ("warp-media-audio", "warp-server"),
+        ("warp-media-pool", "warp-ffi"),
+        ("warp-tokenizer", "warp-server"),
+    ],
+)
+def test_rust_reverse_dependency_fails(tmp_path: Path, crate_name: str, bad_dep: str) -> None:
+    _write(
+        tmp_path,
+        f"crates/{crate_name}/Cargo.toml",
+        f'[package]\nname = "{crate_name}"\n\n[dependencies]\n{bad_dep} = {{ path = "../{bad_dep}" }}\n',
+    )
+    res = _run_cli(tmp_path)
+    assert res.returncode == 1
+    assert f"crates/{crate_name}/Cargo.toml:5: no-rust-reverse-dep:" in res.stderr
+    assert bad_dep in res.stderr

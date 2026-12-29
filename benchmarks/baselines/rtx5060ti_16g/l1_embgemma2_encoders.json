@@ -1,0 +1,42 @@
+{
+  "build_type": "Release",
+  "cases": [
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"borrowed_pages":0,"encoder_borrow_time_us":0,"image_height":672,"image_width":960,"total_patches":2520,"total_soft_tokens":280},"id":"vit_embed2_vram_1img","iqr":0.22612953186035156,"level":"L1","mbu_pct":null,"metric":"vit_embed2_latency","mfu_pct":79.3043992794627,"min":29.17673683166504,"p50":29.60161590576172,"p95":29.933843994140624,"p99":30.015896224975585,"pinned_ram_peak_mib":1.84765625,"rss_peak_mib":601.95703125,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":180.891,"power_w_before":33.547,"sm_clock_mhz_after":2685,"sm_clock_mhz_before":1275,"temp_c_after":72,"temp_c_before":47},"unit":"ms","vram_peak_mib":618.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"borrowed_pages":45,"encoder_borrow_time_us":2432,"image_height":672,"image_width":960,"total_patches":2520,"total_soft_tokens":280},"id":"vit_embed2_enc_region_1img","iqr":1.5635852813720703,"level":"L1","mbu_pct":null,"metric":"vit_embed2_latency","mfu_pct":66.72048575607498,"min":34.035457611083984,"p50":35.18467140197754,"p95":37.06406421661377,"p99":37.44405326843262,"pinned_ram_peak_mib":321.82421875,"rss_peak_mib":858.6171875,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":162.479,"power_w_before":180.891,"sm_clock_mhz_after":2707,"sm_clock_mhz_before":2685,"temp_c_after":71,"temp_c_before":72},"unit":"ms","vram_peak_mib":388.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"borrowed_pages":0,"encoder_borrow_time_us":0,"mel_frames":99,"total_soft_tokens":25},"id":"conformer_audio_vram_1s","iqr":0.2233119010925293,"level":"L1","mbu_pct":null,"metric":"conformer_audio_latency","mfu_pct":5.377735655695314,"min":5.764575958251953,"p50":6.106031894683838,"p95":6.321436977386474,"p99":6.426285185813904,"pinned_ram_peak_mib":0.05078125,"rss_peak_mib":858.6171875,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":100.807,"power_w_before":149.004,"sm_clock_mhz_after":2797,"sm_clock_mhz_before":2715,"temp_c_after":55,"temp_c_before":57},"unit":"ms","vram_peak_mib":896.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"borrowed_pages":0,"encoder_borrow_time_us":0,"mel_frames":999,"total_soft_tokens":250},"id":"conformer_audio_vram_10s","iqr":0.19379198551177979,"level":"L1","mbu_pct":null,"metric":"conformer_audio_latency","mfu_pct":41.42484700706289,"min":7.532832145690918,"p50":7.774495840072632,"p95":7.995787215232849,"p99":8.046162881851195,"pinned_ram_peak_mib":0.48828125,"rss_peak_mib":858.6171875,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":75.313,"power_w_before":100.807,"sm_clock_mhz_after":2775,"sm_clock_mhz_before":2797,"temp_c_after":62,"temp_c_before":55},"unit":"ms","vram_peak_mib":896.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"borrowed_pages":0,"encoder_borrow_time_us":0,"mel_frames":2999,"total_soft_tokens":750},"id":"conformer_audio_vram_30s","iqr":0.21828699111938477,"level":"L1","mbu_pct":null,"metric":"conformer_audio_latency","mfu_pct":56.70058043096407,"min":16.707551956176758,"p50":17.01516819000244,"p95":17.284736728668214,"p99":17.339972324371338,"pinned_ram_peak_mib":1.46484375,"rss_peak_mib":858.6171875,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":136.039,"power_w_before":75.313,"sm_clock_mhz_after":2715,"sm_clock_mhz_before":2775,"temp_c_after":67,"temp_c_before":62},"unit":"ms","vram_peak_mib":896.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"borrowed_pages":66,"encoder_borrow_time_us":3235,"mel_frames":2999,"total_soft_tokens":750},"id":"conformer_audio_enc_region_30s","iqr":0.1520071029663086,"level":"L1","mbu_pct":null,"metric":"conformer_audio_latency","mfu_pct":18.38777740581085,"min":52.33059310913086,"p50":52.468000411987305,"p95":52.6483190536499,"p99":53.14486087799072,"pinned_ram_peak_mib":584.4921875,"rss_peak_mib":1127.58203125,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":76.746,"power_w_before":136.039,"sm_clock_mhz_after":2782,"sm_clock_mhz_before":2715,"temp_c_after":54,"temp_c_before":67},"unit":"ms","vram_peak_mib":444.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"num_blocks":63,"tokens":750},"id":"conformer_attn_12x24_30s","iqr":0.0013679973781108856,"level":"L1","mbu_pct":15.990586259915867,"metric":"conformer_local_attn_latency","mfu_pct":1.4063302415405896,"min":0.09158399701118469,"p50":0.09216000139713287,"p95":0.0942080020904541,"p99":0.096622721478343,"pinned_ram_peak_mib":0.0,"rss_peak_mib":1127.58203125,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":76.746,"power_w_before":76.746,"sm_clock_mhz_after":2782,"sm_clock_mhz_before":2782,"temp_c_after":54,"temp_c_before":54},"unit":"ms","vram_peak_mib":204.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"head_dim":256,"n_head":4,"n_kv":2,"seq_len":512,"window_size":512},"id":"attn_nonpaged_swa512_hd256_b1_s512","iqr":3.200024366378784e-05,"level":"L1","mbu_pct":18.356016269383062,"metric":"attn_nonpaged_swa512_latency","mfu_pct":57.21918324722888,"min":0.04047999903559685,"p50":0.04092799872159958,"p95":0.04297599941492081,"p99":0.04299231953918934,"pinned_ram_peak_mib":0.0,"rss_peak_mib":1127.58203125,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":76.746,"power_w_before":76.746,"sm_clock_mhz_after":2782,"sm_clock_mhz_before":2782,"temp_c_after":54,"temp_c_before":54},"unit":"ms","vram_peak_mib":200.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","extras":{"head_dim":512,"n_head":4,"n_kv":1,"seq_len":512,"window_size":0},"id":"attn_nonpaged_splitd_hd512_b1_s512","iqr":3.200024366378784e-05,"level":"L1","mbu_pct":16.0891893625495,"metric":"attn_nonpaged_splitd_latency","mfu_pct":60.18366475108991,"min":0.07577600330114365,"p50":0.07782399654388428,"p95":0.08006559871137142,"p99":0.08242176160216332,"pinned_ram_peak_mib":0.0,"rss_peak_mib":1127.58203125,"sla_limit":null,"suite":"embgemma2_encoders","telemetry":{"clocks_event_reasons":0,"mem_clock_mhz_after":13801,"mem_clock_mhz_before":13801,"power_w_after":76.746,"power_w_before":76.746,"sm_clock_mhz_after":2782,"sm_clock_mhz_before":2782,"temp_c_after":54,"temp_c_before":54},"unit":"ms","vram_peak_mib":202.0}
+  ],
+  "clocks_event_reasons": 0,
+  "cpu_isa": "AVX2+VNNI",
+  "cpu_model": "13th Gen Intel(R) Core(TM) i5-13400F",
+  "cuda_version": "13.1",
+  "driver_version": "595.112.07",
+  "git_sha": "ee48ba27ad7c9e1ef1a27dd7e16006ade250c1a8",
+  "gpu_name": "NVIDIA GeForce RTX 5060 Ti",
+  "gpu_slug": "rtx5060ti_16g",
+  "model_id": "embeddinggemma-2:latest",
+  "model_sha256": "276ea3c07942ee8f4cff7669707da32a387269b4426c87550f1d266adfdb3a6e",
+  "prober_roofline": {
+    "bf16_tflops": 45.84982752831678,
+    "cpu_llc_bytes": 20971520,
+    "ddr_bw_gbs": 45.479451052174845,
+    "fp8_tflops": 181.43319393298728,
+    "gddr7_bw_gbs": 418.7185726164293,
+    "int8_tops": 181.43319393298728,
+    "l2_cache_bytes": 33554432,
+    "nvfp4_tflops": 362.86638786597456,
+    "pcie_d2h_gbs": 13.998183839530249,
+    "pcie_h2d_gbs": 12.984818576992748,
+    "probe_duration_ms": 37.234318,
+    "sm_clock_mhz": 2805
+  },
+  "schema_version": 1,
+  "sm_count": 36,
+  "throttled": false,
+  "vram_usable_mib": 14875.25
+}

@@ -63,6 +63,7 @@ struct CublasLtAlgoKey {
     CublasLtOutputDtype output_dtype = CublasLtOutputDtype::BF16;
     CublasLtOutputLayout output_layout = CublasLtOutputLayout::RowMajor;
     CublasLtPointerMode pointer_mode = CublasLtPointerMode::Host;
+    uint32_t sm_count_target = 0U;
 
     [[nodiscard]] bool operator==(const CublasLtAlgoKey& other) const noexcept = default;
 };
@@ -114,6 +115,7 @@ struct CublasLtOperands {
     float beta = 0.0F;
     const float* alpha_dev = nullptr;
     const float* beta_dev = nullptr;
+    uint64_t output_ld = 0ULL;
 };
 
 [[nodiscard]] bool is_cublaslt_aligned(const std::byte* ptr) noexcept;
@@ -163,13 +165,15 @@ class CublasLtPipelineState {
     CublasLtPipelineState& operator=(CublasLtPipelineState&& other) noexcept;
 
     [[nodiscard]] warp_status_t init(const CublasLtSession& session, std::byte* workspace,
-                                     size_t workspace_bytes) noexcept;
+                                     size_t workspace_bytes,
+                                     uint32_t sm_count_target = 0U) noexcept;
     void reset() noexcept;
 
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] cublasLtHandle_t handle() const noexcept { return handle_; }
     [[nodiscard]] std::byte* workspace() const noexcept { return workspace_; }
     [[nodiscard]] size_t workspace_bytes() const noexcept { return workspace_bytes_; }
+    [[nodiscard]] uint32_t sm_count_target() const noexcept { return sm_count_target_; }
 
   private:
     friend class CublasLtExecutor;
@@ -196,6 +200,7 @@ class CublasLtPipelineState {
     cublasLtHandle_t handle_ = nullptr;
     std::byte* workspace_ = nullptr;
     size_t workspace_bytes_ = 0U;
+    uint32_t sm_count_target_ = 0U;
     std::array<cublasLtMatmulDesc_t, kPrecisionCount * kPointerModeCount> op_descs_{};
     std::array<cublasLtMatrixLayout_t, kAbTypeCount> a_layouts_{};
     std::array<cublasLtMatrixLayout_t, kAbTypeCount> b_layouts_{};
@@ -208,10 +213,17 @@ class CublasLtExecutor {
 
     [[nodiscard]] warp_status_t prepare(CublasLtPipelineState& pipeline,
                                         std::span<const CublasLtPrepareSpec> specs,
-                                        cudaStream_t stream);
+                                        cudaStream_t stream, bool run_graph_warmup = false);
 
     [[nodiscard]] warp_status_t prepare_one(CublasLtPipelineState& pipeline,
                                             const CublasLtPrepareSpec& spec, cudaStream_t stream);
+
+    // Executes a minimal valid cublasLtMatmul on stream followed by cudaStreamSynchronize
+    // after heuristic selection and before cudaStreamBeginCapture so Green Context streams
+    // initialize internal cuBLASLt context metadata outside graph capture.
+    [[nodiscard]] warp_status_t warmup_for_graph_capture(CublasLtPipelineState& pipeline,
+                                                         std::span<const CublasLtPrepareSpec> specs,
+                                                         cudaStream_t stream);
 
     [[nodiscard]] warp_status_t execute(CublasLtPipelineState& pipeline, const CublasLtAlgoKey& key,
                                         const CublasLtOperands& operands,

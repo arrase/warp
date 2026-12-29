@@ -54,7 +54,11 @@ impl UserTokenizeCtx {
         Ok(out)
     }
 
-    fn encode_u32_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), TokenizerError> {
+    fn encode_splits(
+        &self,
+        text: &str,
+        mut on_tokens: impl FnMut(&[tokenizers::Token]) -> Result<(), TokenizerError>,
+    ) -> Result<(), TokenizerError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -77,12 +81,30 @@ impl UserTokenizeCtx {
             let tokens = model
                 .tokenize(split)
                 .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
-            out.reserve(tokens.len());
-            for token in tokens {
-                out.push(token.id);
-            }
+            on_tokens(&tokens)?;
         }
         Ok(())
+    }
+
+    fn encode_u32_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), TokenizerError> {
+        self.encode_splits(text, |tokens| {
+            out.reserve(tokens.len());
+            out.extend(tokens.iter().map(|token| token.id));
+            Ok(())
+        })
+    }
+
+    fn encode_i32_into(&self, text: &str, out: &mut Vec<i32>) -> Result<(), TokenizerError> {
+        self.encode_splits(text, |tokens| {
+            out.reserve(tokens.len());
+            for token in tokens {
+                let id = i32::try_from(token.id).map_err(|_| {
+                    TokenizerError::Tokenize(format!("token id {} overflows i32", token.id))
+                })?;
+                out.push(id);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -345,12 +367,12 @@ impl Gemma4Tokenizer {
         push_u32_ids(encoding.get_ids(), out)
     }
 
-    fn encode_user_into(&self, text: &str, out: &mut Vec<i32>) -> Result<(), TokenizerError> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let raw_ids = self.user_ctx.encode_u32(text)?;
-        push_u32_ids(&raw_ids, out)
+    pub(crate) fn encode_user_into(
+        &self,
+        text: &str,
+        out: &mut Vec<i32>,
+    ) -> Result<(), TokenizerError> {
+        self.user_ctx.encode_i32_into(text, out)
     }
 }
 

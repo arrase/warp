@@ -201,9 +201,14 @@ static int test_engine_and_model_contracts(void) {
                                  WARP_ERR_INVALID_ARG);
 
         bad = valid;
-        bad.flags = 1U;
+        bad.flags = (1U << 31U);
         failures += check_status("engine_create_bad_flags", warp_engine_create(&bad, &eng),
                                  WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.flags = WARP_ENGINE_FLAG_ENABLE_GREEN_CTX;
+        failures += check_status("engine_create_enable_green_ctx_null_out",
+                                 warp_engine_create(&bad, NULL), WARP_ERR_INVALID_ARG);
 
         bad = valid;
         bad.device_index = -1;
@@ -226,8 +231,8 @@ static int test_engine_and_model_contracts(void) {
             check_status("event_fd_null_out", warp_engine_event_fd(NULL, WARP_PIPELINE_A, NULL),
                          WARP_ERR_INVALID_ARG);
         failures +=
-            check_status("event_fd_pipe_b_unsupported",
-                         warp_engine_event_fd(NULL, WARP_PIPELINE_B, &fd), WARP_ERR_UNSUPPORTED);
+            check_status("event_fd_pipe_b_null_engine",
+                         warp_engine_event_fd(NULL, WARP_PIPELINE_B, &fd), WARP_ERR_INVALID_ARG);
         failures += check_status("event_fd_invalid_pipe",
                                  warp_engine_event_fd(NULL, (warp_pipeline_t)99, &fd),
                                  WARP_ERR_INVALID_ARG);
@@ -308,8 +313,13 @@ static int test_engine_and_model_contracts(void) {
                                  warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
-        bad.reserved_v17 = 1U;
-        failures += check_status("model_load_nonzero_reserved_v17",
+        bad.audio_mode = (uint32_t)WARP_AUDIO_MODE_DISABLED + 1U;
+        failures += check_status("model_load_bad_audio_mode",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.audio_mode = (uint32_t)WARP_AUDIO_MODE_ENCODER_REGION;
+        failures += check_status("model_load_valid_audio_mode_null_engine",
                                  warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
@@ -485,8 +495,9 @@ static int test_runtime_and_control_contracts(void) {
         }
 
         warp_request_t bad = valid;
-        bad.reserved = 1U;
-        failures += check_status("submit_reserved", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+        bad.embed_dimensions = 128U;
+        failures += check_status("submit_generate_nonzero_embed_dims", warp_submit(NULL, &bad),
+                                 WARP_ERR_INVALID_ARG);
 
         bad = valid;
         bad.task_kind = 99U;
@@ -628,6 +639,59 @@ static int test_runtime_and_control_contracts(void) {
                                      WARP_ERR_INVALID_ARG);
         }
 
+        /* WARP_TASK_EMBED validation checks */
+        {
+            warp_request_t emb;
+            (void)memset(&emb, 0, sizeof(emb));
+            emb.struct_size = (uint32_t)sizeof(warp_request_t);
+            emb.task_kind = WARP_TASK_EMBED;
+            emb.request_id = 3ULL;
+            emb.model_id = "test-embed";
+            emb.prompt_tokens = NULL;
+            emb.prompt_token_count = 0U;
+            emb.staging_lease_handle = 1ULL;
+            emb.priority = WARP_PRIORITY_P0_ULTRA;
+            emb.max_new_tokens = 0U;
+            emb.embed_dimensions = 0U;
+
+            bad = emb;
+            bad.staging_lease_handle = 0ULL;
+            failures += check_status("submit_embed_missing_lease", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            bad = emb;
+            bad.prompt_tokens = prompt;
+            bad.prompt_token_count = 2U;
+            failures += check_status("submit_embed_with_prompt_tokens", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            bad = emb;
+            bad.embed_dimensions = 192U;
+            failures += check_status("submit_embed_bad_mrl_dim", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            bad = emb;
+            bad.max_new_tokens = 1U;
+            failures += check_status("submit_embed_nonzero_max_tokens", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            bad = emb;
+            bad.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+            failures += check_status("submit_embed_with_multimodal_flag", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            {
+                const uint32_t valid_dims[5] = {0U, 128U, 256U, 512U, 768U};
+                size_t d = 0U;
+                for (d = 0U; d < 5U; ++d) {
+                    warp_request_t ok_emb = emb;
+                    ok_emb.embed_dimensions = valid_dims[d];
+                    failures += check_status("submit_embed_valid_dim_null_engine",
+                                             warp_submit(NULL, &ok_emb), WARP_ERR_INVALID_ARG);
+                }
+            }
+        }
+
         failures +=
             check_status("submit_null_engine", warp_submit(NULL, &valid), WARP_ERR_INVALID_ARG);
     }
@@ -644,9 +708,9 @@ static int test_runtime_and_control_contracts(void) {
         failures += check_status("drain_null_buf_cap1",
                                  warp_drain_events(NULL, WARP_PIPELINE_A, NULL, 1U, &count),
                                  WARP_ERR_INVALID_ARG);
-        failures += check_status("drain_pipe_b_unsupported",
+        failures += check_status("drain_pipe_b_null_engine",
                                  warp_drain_events(NULL, WARP_PIPELINE_B, &ev, 1U, &count),
-                                 WARP_ERR_UNSUPPORTED);
+                                 WARP_ERR_INVALID_ARG);
         failures += check_status("drain_invalid_pipe",
                                  warp_drain_events(NULL, (warp_pipeline_t)99, &ev, 1U, &count),
                                  WARP_ERR_INVALID_ARG);
@@ -731,28 +795,42 @@ static int test_phase13_struct_layouts_and_enums(void) {
     failures +=
         check_cond("enum_target_residency_auto_0", (uint32_t)WARP_TARGET_RESIDENCY_AUTO == 0U);
     failures += check_cond("enum_vision_mode_auto_0", (uint32_t)WARP_VISION_MODE_AUTO == 0U);
+    failures += check_cond("enum_audio_mode_auto_0", (uint32_t)WARP_AUDIO_MODE_AUTO == 0U);
+    failures += check_cond("enum_audio_mode_vram_1", (uint32_t)WARP_AUDIO_MODE_VRAM == 1U);
+    failures +=
+        check_cond("enum_audio_mode_encoder_2", (uint32_t)WARP_AUDIO_MODE_ENCODER_REGION == 2U);
+    failures += check_cond("enum_audio_mode_disabled_3", (uint32_t)WARP_AUDIO_MODE_DISABLED == 3U);
     failures += check_cond("enum_media_image_rgb8_1", (uint32_t)WARP_MEDIA_IMAGE_RGB8 == 1U);
     failures += check_cond("enum_media_audio_pcm16k_2", (uint32_t)WARP_MEDIA_AUDIO_PCM16K == 2U);
     failures += check_cond("enum_media_audio_mel128_3", (uint32_t)WARP_MEDIA_AUDIO_MEL128 == 3U);
     failures += check_cond("enum_infeasible_none_0", (uint32_t)WARP_INFEASIBLE_NONE == 0U);
     failures += check_cond("enum_infeasible_vision_8",
                            (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE == 8U);
+    failures += check_cond("enum_infeasible_audio_9",
+                           (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE == 9U);
+    failures += check_cond("enum_task_embed_3", (uint32_t)WARP_TASK_EMBED == 3U);
+    failures += check_cond("enum_event_embed_5", (uint32_t)WARP_EVENT_EMBED == 5U);
     failures += check_cond("media_magic", WARP_MEDIA_PAYLOAD_MAGIC == 0x574D4544U);
+    failures += check_cond("embed_magic", WARP_EMBED_PAYLOAD_MAGIC == 0x57454D42U);
+    failures += check_cond("engine_flag_green_ctx", WARP_ENGINE_FLAG_ENABLE_GREEN_CTX == 1U);
 
     /* Flat zero-padding struct sizes and field offsets (in lockstep with warp_c_abi.cpp/sys.rs). */
     failures += check_cond("media_header_size_32", sizeof(warp_media_payload_header_t) == 32U);
     failures += check_cond("media_item_size_56", sizeof(warp_media_item_desc_t) == 56U);
+    failures += check_cond("embed_header_size_48", sizeof(warp_embed_payload_header_t) == 48U);
+    failures += check_cond("embed_header_off_total_payload",
+                           offsetof(warp_embed_payload_header_t, total_payload_bytes) == 40U);
     failures += check_cond("media_header_off_total_payload",
                            offsetof(warp_media_payload_header_t, total_payload_bytes) == 24U);
     failures += check_cond("media_item_off_byte_offset",
                            offsetof(warp_media_item_desc_t, byte_offset) == 24U);
     failures += check_cond("media_item_off_content_hash_hi",
                            offsetof(warp_media_item_desc_t, content_hash_hi) == 48U);
-    failures += check_cond("feasibility_size_176", sizeof(warp_feasibility_t) == 176U);
+    failures += check_cond("feasibility_size_192", sizeof(warp_feasibility_t) == 192U);
     failures += check_cond("model_config_size_72", sizeof(warp_model_config_t) == 72U);
-    failures += check_cond("model_load_result_size_264", sizeof(warp_model_load_result_t) == 264U);
-    failures += check_cond("model_info_size_352", sizeof(warp_model_info_t) == 352U);
-    failures += check_cond("engine_metrics_size_416", sizeof(warp_engine_metrics_t) == 416U);
+    failures += check_cond("model_load_result_size_296", sizeof(warp_model_load_result_t) == 296U);
+    failures += check_cond("model_info_size_376", sizeof(warp_model_info_t) == 376U);
+    failures += check_cond("engine_metrics_size_480", sizeof(warp_engine_metrics_t) == 480U);
 
     failures += check_cond("feasibility_off_vram_moe_budget",
                            offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
@@ -762,8 +840,12 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_feasibility_t, pinned_vision_bytes) == 160U);
     failures += check_cond("feasibility_off_rec_vision_mode",
                            offsetof(warp_feasibility_t, recommended_vision_mode) == 168U);
-    failures += check_cond("feasibility_off_reserved_v17",
-                           offsetof(warp_feasibility_t, reserved_v17) == 172U);
+    failures += check_cond("feasibility_off_rec_audio_mode",
+                           offsetof(warp_feasibility_t, recommended_audio_mode) == 172U);
+    failures += check_cond("feasibility_off_vram_audio",
+                           offsetof(warp_feasibility_t, vram_audio_bytes) == 176U);
+    failures += check_cond("feasibility_off_pinned_audio",
+                           offsetof(warp_feasibility_t, pinned_audio_bytes) == 184U);
     failures += check_cond("model_config_off_target_residency",
                            offsetof(warp_model_config_t, target_residency) == 40U);
     failures +=
@@ -776,20 +858,24 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_model_config_t, moe_vram_budget_bytes) == 56U);
     failures += check_cond("model_config_off_vision_mode",
                            offsetof(warp_model_config_t, vision_mode) == 64U);
-    failures += check_cond("model_config_off_reserved_v17",
-                           offsetof(warp_model_config_t, reserved_v17) == 68U);
+    failures +=
+        check_cond("model_config_off_audio_mode", offsetof(warp_model_config_t, audio_mode) == 68U);
     failures += check_cond("model_load_result_off_vram_weights",
                            offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
     failures += check_cond("model_load_result_off_feasibility",
                            offsetof(warp_model_load_result_t, feasibility) == 64U);
     failures += check_cond("model_load_result_off_vision_mode",
-                           offsetof(warp_model_load_result_t, vision_mode) == 240U);
-    failures += check_cond("model_load_result_off_reserved_v17",
-                           offsetof(warp_model_load_result_t, reserved_v17) == 244U);
+                           offsetof(warp_model_load_result_t, vision_mode) == 256U);
+    failures += check_cond("model_load_result_off_audio_mode",
+                           offsetof(warp_model_load_result_t, audio_mode) == 260U);
     failures += check_cond("model_load_result_off_vram_vision",
-                           offsetof(warp_model_load_result_t, vram_vision_bytes) == 248U);
+                           offsetof(warp_model_load_result_t, vram_vision_bytes) == 264U);
     failures += check_cond("model_load_result_off_pinned_vision",
-                           offsetof(warp_model_load_result_t, pinned_vision_bytes) == 256U);
+                           offsetof(warp_model_load_result_t, pinned_vision_bytes) == 272U);
+    failures += check_cond("model_load_result_off_vram_audio",
+                           offsetof(warp_model_load_result_t, vram_audio_bytes) == 280U);
+    failures += check_cond("model_load_result_off_pinned_audio",
+                           offsetof(warp_model_load_result_t, pinned_audio_bytes) == 288U);
     failures +=
         check_cond("model_info_off_is_mlocked", offsetof(warp_model_info_t, is_mlocked) == 196U);
     failures += check_cond("model_info_off_vram_weights",
@@ -812,8 +898,16 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_model_info_t, pinned_vision_bytes) == 336U);
     failures +=
         check_cond("model_info_off_has_audio", offsetof(warp_model_info_t, has_audio) == 344U);
-    failures += check_cond("model_info_off_reserved_v19",
-                           offsetof(warp_model_info_t, reserved_v19) == 348U);
+    failures +=
+        check_cond("model_info_off_audio_mode", offsetof(warp_model_info_t, audio_mode) == 348U);
+    failures += check_cond("model_info_off_vram_audio",
+                           offsetof(warp_model_info_t, vram_audio_bytes) == 352U);
+    failures += check_cond("model_info_off_pinned_audio",
+                           offsetof(warp_model_info_t, pinned_audio_bytes) == 360U);
+    failures +=
+        check_cond("model_info_off_pipeline", offsetof(warp_model_info_t, pipeline) == 368U);
+    failures += check_cond("model_info_off_embedding_dim",
+                           offsetof(warp_model_info_t, embedding_dim) == 372U);
     failures += check_cond("engine_metrics_off_vram_scratch",
                            offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
     failures += check_cond("engine_metrics_off_refused_capacity",
@@ -848,6 +942,22 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_engine_metrics_t, audio_clips_total) == 400U);
     failures += check_cond("engine_metrics_off_audio_encode_us",
                            offsetof(warp_engine_metrics_t, audio_encode_time_us) == 408U);
+    failures += check_cond("engine_metrics_off_embed_requests",
+                           offsetof(warp_engine_metrics_t, embed_requests_total) == 416U);
+    failures += check_cond("engine_metrics_off_embed_items",
+                           offsetof(warp_engine_metrics_t, embed_items_total) == 424U);
+    failures += check_cond("engine_metrics_off_embed_graph_launches",
+                           offsetof(warp_engine_metrics_t, embed_graph_launches) == 432U);
+    failures += check_cond("engine_metrics_off_embed_eager_launches",
+                           offsetof(warp_engine_metrics_t, embed_eager_launches) == 440U);
+    failures += check_cond("engine_metrics_off_pipe_a_preempt_yields",
+                           offsetof(warp_engine_metrics_t, pipe_a_preempt_yields_total) == 448U);
+    failures += check_cond("engine_metrics_off_green_ctx_active",
+                           offsetof(warp_engine_metrics_t, green_ctx_active) == 456U);
+    failures += check_cond("engine_metrics_off_green_ctx_p0_sms",
+                           offsetof(warp_engine_metrics_t, green_ctx_p0_sms) == 464U);
+    failures += check_cond("engine_metrics_off_green_ctx_backfill_sms",
+                           offsetof(warp_engine_metrics_t, green_ctx_backfill_sms) == 472U);
 
     /* Verify every evolved field is accessible under strict ISO C99. */
     {
@@ -895,7 +1005,11 @@ static int test_phase13_struct_layouts_and_enums(void) {
         info.moe_hot_experts = 96U;
         info.moe_total_experts = 128U;
         info.has_audio = 1U;
-        info.reserved_v19 = 0U;
+        info.audio_mode = (uint32_t)WARP_AUDIO_MODE_VRAM;
+        info.vram_audio_bytes = 131072ULL;
+        info.pinned_audio_bytes = 262144ULL;
+        info.pipeline = (uint32_t)WARP_PIPELINE_B;
+        info.embedding_dim = 768U;
         failures += check_cond(
             "model_info_fields_c99",
             info.vram_kv_budget_bytes == 1024ULL && info.vram_gdn_bytes == 2048ULL &&
@@ -903,7 +1017,9 @@ static int test_phase13_struct_layouts_and_enums(void) {
                 info.pinned_driver_ram_overhead_bytes == 16384ULL &&
                 info.host_parked_bytes == 32768ULL && info.vram_moe_bytes == 65536ULL &&
                 info.moe_hot_experts == 96U && info.moe_total_experts == 128U &&
-                info.has_audio == 1U && info.reserved_v19 == 0U);
+                info.has_audio == 1U && info.audio_mode == (uint32_t)WARP_AUDIO_MODE_VRAM &&
+                info.vram_audio_bytes == 131072ULL && info.pinned_audio_bytes == 262144ULL &&
+                info.pipeline == (uint32_t)WARP_PIPELINE_B && info.embedding_dim == 768U);
 
         (void)memset(&m, 0, sizeof(m));
         m.struct_size = (uint32_t)sizeof(m);
@@ -929,6 +1045,14 @@ static int test_phase13_struct_layouts_and_enums(void) {
         m.moe_cold_experts_total = 20ULL;
         m.audio_clips_total = 21ULL;
         m.audio_encode_time_us = 22ULL;
+        m.embed_requests_total = 23ULL;
+        m.embed_items_total = 24ULL;
+        m.embed_graph_launches = 25ULL;
+        m.embed_eager_launches = 26ULL;
+        m.pipe_a_preempt_yields_total = 27ULL;
+        m.green_ctx_active = 1ULL;
+        m.green_ctx_p0_sms = 8ULL;
+        m.green_ctx_backfill_sms = 62ULL;
         failures += check_cond(
             "engine_metrics_fields_c99",
             m.vram_scratch_bytes == 1ULL && m.vram_cuda_graphs_reserved_bytes == 2ULL &&
@@ -941,7 +1065,32 @@ static int test_phase13_struct_layouts_and_enums(void) {
                 m.spec_verify_steps_total == 15ULL && m.spec_suffix_hits_total == 16ULL &&
                 m.spec_drafter_time_us == 17ULL && m.moe_gpu_time_us == 18ULL &&
                 m.moe_cpu_time_us == 19ULL && m.moe_cold_experts_total == 20ULL &&
-                m.audio_clips_total == 21ULL && m.audio_encode_time_us == 22ULL);
+                m.audio_clips_total == 21ULL && m.audio_encode_time_us == 22ULL &&
+                m.embed_requests_total == 23ULL && m.embed_items_total == 24ULL &&
+                m.embed_graph_launches == 25ULL && m.embed_eager_launches == 26ULL &&
+                m.pipe_a_preempt_yields_total == 27ULL && m.green_ctx_active == 1ULL &&
+                m.green_ctx_p0_sms == 8ULL && m.green_ctx_backfill_sms == 62ULL);
+
+        {
+            warp_embed_payload_header_t ehdr;
+            (void)memset(&ehdr, 0, sizeof(ehdr));
+            ehdr.struct_size = (uint32_t)sizeof(warp_embed_payload_header_t);
+            ehdr.magic = WARP_EMBED_PAYLOAD_MAGIC;
+            ehdr.batch_size = 2U;
+            ehdr.total_tokens = 12U;
+            ehdr.item_count = 1U;
+            ehdr.tokens_byte_offset = 48U;
+            ehdr.seq_offsets_byte_offset = 96U;
+            ehdr.items_byte_offset = 112U;
+            ehdr.item_seq_indices_byte_offset = 168U;
+            ehdr.total_payload_bytes = 512ULL;
+            failures +=
+                check_cond("embed_payload_header_c99",
+                           ehdr.struct_size == 48U && ehdr.magic == WARP_EMBED_PAYLOAD_MAGIC &&
+                               ehdr.batch_size == 2U && ehdr.total_tokens == 12U &&
+                               ehdr.item_count == 1U && ehdr.item_seq_indices_byte_offset == 168U &&
+                               ehdr.total_payload_bytes == 512ULL);
+        }
 
         {
             warp_media_payload_header_t mhdr;

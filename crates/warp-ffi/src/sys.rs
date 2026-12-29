@@ -17,8 +17,10 @@ pub const WARP_MAX_TOP_LOGPROBS: usize = 20;
 pub const WARP_EVENT_SIZE_BYTES: usize = 64;
 pub const WARP_CLASSIFY_PAYLOAD_MAGIC: u32 = 0x5743_4C53;
 pub const WARP_MEDIA_PAYLOAD_MAGIC: u32 = 0x574D_4544;
+pub const WARP_EMBED_PAYLOAD_MAGIC: u32 = 0x5745_4D42;
 
 pub const WARP_ENGINE_FLAG_NONE: u32 = 0;
+pub const WARP_ENGINE_FLAG_ENABLE_GREEN_CTX: u32 = 1 << 0;
 
 pub const WARP_MODEL_FLAG_NONE: u32 = 0;
 pub const WARP_MODEL_FLAG_DRY_RUN: u32 = 1 << 0;
@@ -175,6 +177,16 @@ pub use warp_vision_mode_t::*;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_audio_mode_t {
+    WARP_AUDIO_MODE_AUTO = 0,
+    WARP_AUDIO_MODE_VRAM = 1,
+    WARP_AUDIO_MODE_ENCODER_REGION = 2,
+    WARP_AUDIO_MODE_DISABLED = 3,
+}
+pub use warp_audio_mode_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum warp_media_kind_t {
     WARP_MEDIA_IMAGE_RGB8 = 1,
     WARP_MEDIA_AUDIO_PCM16K = 2,
@@ -215,6 +227,7 @@ pub enum warp_infeasible_reason_t {
     WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE = 6,
     WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7,
     WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE = 8,
+    WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE = 9,
 }
 pub use warp_infeasible_reason_t::*;
 
@@ -224,6 +237,7 @@ pub enum warp_task_kind_t {
     WARP_TASK_GENERATE = 0,
     WARP_TASK_SCORE_FORCED = 1,
     WARP_TASK_CLASSIFY = 2,
+    WARP_TASK_EMBED = 3,
 }
 pub use warp_task_kind_t::*;
 
@@ -275,6 +289,7 @@ pub enum warp_event_kind_t {
     WARP_EVENT_COMPLETE = 2,
     WARP_EVENT_ERROR = 3,
     WARP_EVENT_CLASSIFY = 4,
+    WARP_EVENT_EMBED = 5,
 }
 pub use warp_event_kind_t::*;
 
@@ -480,11 +495,13 @@ pub struct warp_feasibility_t {
     pub vram_vision_bytes: u64,
     pub pinned_vision_bytes: u64,
     pub recommended_vision_mode: u32,
-    pub reserved_v17: u32,
+    pub recommended_audio_mode: u32,
+    pub vram_audio_bytes: u64,
+    pub pinned_audio_bytes: u64,
 }
 
 const _: () =
-    assert!(size_of::<warp_feasibility_t>() == 176 && align_of::<warp_feasibility_t>() == 8);
+    assert!(size_of::<warp_feasibility_t>() == 192 && align_of::<warp_feasibility_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -503,7 +520,7 @@ pub struct warp_model_config_t {
     pub priority: u32,
     pub moe_vram_budget_bytes: u64,
     pub vision_mode: u32,
-    pub reserved_v17: u32,
+    pub audio_mode: u32,
 }
 
 impl Default for warp_model_config_t {
@@ -523,7 +540,7 @@ impl Default for warp_model_config_t {
             priority: WARP_MODEL_PRIORITY_AUTO as u32,
             moe_vram_budget_bytes: 0,
             vision_mode: WARP_VISION_MODE_AUTO as u32,
-            reserved_v17: 0,
+            audio_mode: WARP_AUDIO_MODE_AUTO as u32,
         }
     }
 }
@@ -549,9 +566,11 @@ pub struct warp_model_load_result_t {
     pub pinned_ram_bytes: u64,
     pub feasibility: warp_feasibility_t,
     pub vision_mode: u32,
-    pub reserved_v17: u32,
+    pub audio_mode: u32,
     pub vram_vision_bytes: u64,
     pub pinned_vision_bytes: u64,
+    pub vram_audio_bytes: u64,
+    pub pinned_audio_bytes: u64,
 }
 
 impl Default for warp_model_load_result_t {
@@ -572,15 +591,17 @@ impl Default for warp_model_load_result_t {
             pinned_ram_bytes: 0,
             feasibility: warp_feasibility_t::default(),
             vision_mode: WARP_VISION_MODE_AUTO as u32,
-            reserved_v17: 0,
+            audio_mode: WARP_AUDIO_MODE_AUTO as u32,
             vram_vision_bytes: 0,
             pinned_vision_bytes: 0,
+            vram_audio_bytes: 0,
+            pinned_audio_bytes: 0,
         }
     }
 }
 
 const _: () = assert!(
-    size_of::<warp_model_load_result_t>() == 264 && align_of::<warp_model_load_result_t>() == 8
+    size_of::<warp_model_load_result_t>() == 296 && align_of::<warp_model_load_result_t>() == 8
 );
 
 #[repr(C)]
@@ -626,7 +647,11 @@ pub struct warp_model_info_t {
     pub vram_vision_bytes: u64,
     pub pinned_vision_bytes: u64,
     pub has_audio: u32,
-    pub reserved_v19: u32,
+    pub audio_mode: u32,
+    pub vram_audio_bytes: u64,
+    pub pinned_audio_bytes: u64,
+    pub pipeline: u32,
+    pub embedding_dim: u32,
 }
 
 impl Default for warp_model_info_t {
@@ -639,7 +664,7 @@ impl Default for warp_model_info_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_model_info_t>() == 352 && align_of::<warp_model_info_t>() == 8);
+    assert!(size_of::<warp_model_info_t>() == 376 && align_of::<warp_model_info_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -772,6 +797,45 @@ const _: () =
     assert!(size_of::<warp_media_item_desc_t>() == 56 && align_of::<warp_media_item_desc_t>() == 8);
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct warp_embed_payload_header_t {
+    pub struct_size: u32,
+    pub magic: u32,
+    pub batch_size: u32,
+    pub total_tokens: u32,
+    pub item_count: u32,
+    pub tokens_byte_offset: u32,
+    pub seq_offsets_byte_offset: u32,
+    pub items_byte_offset: u32,
+    pub item_seq_indices_byte_offset: u32,
+    pub reserved: u32,
+    pub total_payload_bytes: u64,
+}
+
+impl Default for warp_embed_payload_header_t {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            magic: WARP_EMBED_PAYLOAD_MAGIC,
+            batch_size: 0,
+            total_tokens: 0,
+            item_count: 0,
+            tokens_byte_offset: 0,
+            seq_offsets_byte_offset: 0,
+            items_byte_offset: 0,
+            item_seq_indices_byte_offset: 0,
+            reserved: 0,
+            total_payload_bytes: 0,
+        }
+    }
+}
+
+const _: () = assert!(
+    size_of::<warp_embed_payload_header_t>() == 48
+        && align_of::<warp_embed_payload_header_t>() == 8
+);
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct warp_request_t {
     pub struct_size: u32,
@@ -800,7 +864,7 @@ pub struct warp_request_t {
     pub thinking_loop_tokens: i32,
     pub score_chunk_size: u32,
     pub score_lm_head_micro_batch: u32,
-    pub reserved: u32,
+    pub embed_dimensions: u32,
 }
 
 impl Default for warp_request_t {
@@ -832,10 +896,12 @@ impl Default for warp_request_t {
             thinking_loop_tokens: 0,
             score_chunk_size: 0,
             score_lm_head_micro_batch: 0,
-            reserved: 0,
+            embed_dimensions: 0,
         }
     }
 }
+
+const _: () = assert!(size_of::<warp_request_t>() == 136 && align_of::<warp_request_t>() == 8);
 
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
@@ -939,6 +1005,14 @@ pub struct warp_engine_metrics_t {
     pub encoder_borrow_time_us: u64,
     pub audio_clips_total: u64,
     pub audio_encode_time_us: u64,
+    pub embed_requests_total: u64,
+    pub embed_items_total: u64,
+    pub embed_graph_launches: u64,
+    pub embed_eager_launches: u64,
+    pub pipe_a_preempt_yields_total: u64,
+    pub green_ctx_active: u64,
+    pub green_ctx_p0_sms: u64,
+    pub green_ctx_backfill_sms: u64,
 }
 
 impl Default for warp_engine_metrics_t {
@@ -951,7 +1025,7 @@ impl Default for warp_engine_metrics_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_engine_metrics_t>() == 416 && align_of::<warp_engine_metrics_t>() == 8);
+    assert!(size_of::<warp_engine_metrics_t>() == 480 && align_of::<warp_engine_metrics_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -994,6 +1068,9 @@ pub struct warp_feasibility_model_spec_t {
     pub vision_bytes: u64,
     pub vision_encoder_borrow_pages: u32,
     pub media_flags: u32,
+    pub audio_bytes: u64,
+    pub audio_encoder_borrow_pages: u32,
+    pub embedding_dim: u32,
 }
 
 impl Default for warp_feasibility_model_spec_t {
@@ -1006,7 +1083,7 @@ impl Default for warp_feasibility_model_spec_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_feasibility_model_spec_t>() == 184
+    size_of::<warp_feasibility_model_spec_t>() == 200
         && align_of::<warp_feasibility_model_spec_t>() == 8
 );
 

@@ -14,7 +14,7 @@ namespace {
 
 static_assert(std::is_standard_layout_v<warp_feasibility_model_spec_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_model_spec_t>);
-static_assert(sizeof(warp_feasibility_model_spec_t) == 184U);
+static_assert(sizeof(warp_feasibility_model_spec_t) == 200U);
 static_assert(offsetof(warp_feasibility_model_spec_t, struct_size) == 0U);
 static_assert(offsetof(warp_feasibility_model_spec_t, arch_id) == 4U);
 static_assert(offsetof(warp_feasibility_model_spec_t, pipeline_kind) == 8U);
@@ -35,6 +35,9 @@ static_assert(offsetof(warp_feasibility_model_spec_t, vram_drafter_bytes) == 160
 static_assert(offsetof(warp_feasibility_model_spec_t, vision_bytes) == 168U);
 static_assert(offsetof(warp_feasibility_model_spec_t, vision_encoder_borrow_pages) == 176U);
 static_assert(offsetof(warp_feasibility_model_spec_t, media_flags) == 180U);
+static_assert(offsetof(warp_feasibility_model_spec_t, audio_bytes) == 184U);
+static_assert(offsetof(warp_feasibility_model_spec_t, audio_encoder_borrow_pages) == 192U);
+static_assert(offsetof(warp_feasibility_model_spec_t, embedding_dim) == 196U);
 
 static_assert(std::is_standard_layout_v<warp_feasibility_budget_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_budget_t>);
@@ -51,7 +54,7 @@ static_assert(offsetof(warp_feasibility_budget_t, persistent_scratch_used_bytes)
 
 static_assert(std::is_standard_layout_v<warp_feasibility_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_t>);
-static_assert(sizeof(warp_feasibility_t) == 176U);
+static_assert(sizeof(warp_feasibility_t) == 192U);
 static_assert(offsetof(warp_feasibility_t, feasible) == 0U);
 static_assert(offsetof(warp_feasibility_t, infeasible_reason) == 4U);
 static_assert(offsetof(warp_feasibility_t, max_achievable_context_tokens) == 8U);
@@ -63,23 +66,27 @@ static_assert(offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
 static_assert(offsetof(warp_feasibility_t, vram_vision_bytes) == 152U);
 static_assert(offsetof(warp_feasibility_t, pinned_vision_bytes) == 160U);
 static_assert(offsetof(warp_feasibility_t, recommended_vision_mode) == 168U);
-static_assert(offsetof(warp_feasibility_t, reserved_v17) == 172U);
+static_assert(offsetof(warp_feasibility_t, recommended_audio_mode) == 172U);
+static_assert(offsetof(warp_feasibility_t, vram_audio_bytes) == 176U);
+static_assert(offsetof(warp_feasibility_t, pinned_audio_bytes) == 184U);
 
 static_assert(std::is_standard_layout_v<warp_model_config_t>);
 static_assert(std::is_trivially_copyable_v<warp_model_config_t>);
 static_assert(sizeof(warp_model_config_t) == 72U);
 static_assert(offsetof(warp_model_config_t, moe_vram_budget_bytes) == 56U);
 static_assert(offsetof(warp_model_config_t, vision_mode) == 64U);
-static_assert(offsetof(warp_model_config_t, reserved_v17) == 68U);
+static_assert(offsetof(warp_model_config_t, audio_mode) == 68U);
 
 static_assert(std::is_standard_layout_v<warp_model_load_result_t>);
 static_assert(std::is_trivially_copyable_v<warp_model_load_result_t>);
-static_assert(sizeof(warp_model_load_result_t) == 264U);
+static_assert(sizeof(warp_model_load_result_t) == 296U);
 static_assert(offsetof(warp_model_load_result_t, feasibility) == 64U);
-static_assert(offsetof(warp_model_load_result_t, vision_mode) == 240U);
-static_assert(offsetof(warp_model_load_result_t, reserved_v17) == 244U);
-static_assert(offsetof(warp_model_load_result_t, vram_vision_bytes) == 248U);
-static_assert(offsetof(warp_model_load_result_t, pinned_vision_bytes) == 256U);
+static_assert(offsetof(warp_model_load_result_t, vision_mode) == 256U);
+static_assert(offsetof(warp_model_load_result_t, audio_mode) == 260U);
+static_assert(offsetof(warp_model_load_result_t, vram_vision_bytes) == 264U);
+static_assert(offsetof(warp_model_load_result_t, pinned_vision_bytes) == 272U);
+static_assert(offsetof(warp_model_load_result_t, vram_audio_bytes) == 280U);
+static_assert(offsetof(warp_model_load_result_t, pinned_audio_bytes) == 288U);
 
 template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn) noexcept {
     try {
@@ -126,7 +133,8 @@ template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn
             req_cfg->speculative > static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED) ||
             req_cfg->priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2) ||
             req_cfg->target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED) ||
-            req_cfg->vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED)) {
+            req_cfg->vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED) ||
+            req_cfg->audio_mode > static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED)) {
             return WARP_ERR_INVALID_ARG;
         }
     }

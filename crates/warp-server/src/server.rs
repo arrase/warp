@@ -43,6 +43,8 @@ pub fn build_router(state: Arc<AppState>, security_cfg: Arc<SecurityConfig>) -> 
     Router::new()
         .route("/v1/chat/completions", post(routes::chat::chat_completions))
         .route("/v1/classify", post(routes::classify::classify))
+        .route("/v1/embeddings", post(routes::embeddings::embeddings))
+        .route("/v1/rerank", post(routes::rerank::rerank))
         .route(
             "/v1/requests/{id}/answer-now",
             post(routes::ops::answer_now),

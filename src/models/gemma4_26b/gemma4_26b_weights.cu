@@ -1831,6 +1831,28 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             "CublasLtExecutor::prepare_one failed for lm_head (status={})", static_cast<int>(st)));
     }
 
+    constexpr uint64_t kLmHeadVocabSliceRows = 16384ULL;
+    if (vocab_u64 >= (2ULL * kLmHeadVocabSliceRows) &&
+        (vocab_u64 % kLmHeadVocabSliceRows) == 0ULL) {
+        out->meta_.lm_head_slice_key = out->meta_.lm_head_key;
+        out->meta_.lm_head_slice_key.n = kLmHeadVocabSliceRows;
+        const CublasLtPrepareSpec lm_slice_spec{
+            .key = out->meta_.lm_head_slice_key,
+            .weight_sample = out->tensors_.uses_mxfp8_lm_head ? out->tensors_.lm_head_mxfp8.codes
+                                                              : out->tensors_.lm_head_bf16,
+            .weight_scale_sample =
+                out->tensors_.uses_mxfp8_lm_head ? out->tensors_.lm_head_mxfp8.scales : nullptr,
+        };
+        if (const warp_status_t st = rt.cublaslt_executor().prepare_one(
+                rt.cublaslt_pipeline(), lm_slice_spec, rt.compute_stream());
+            st != WARP_OK) {
+            return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
+                std::format("CublasLtExecutor::prepare_one failed for lm_head slice (status={})",
+                            static_cast<int>(st)));
+        }
+        out->meta_.lm_head_vocab_slices = static_cast<int>(vocab_u64 / kLmHeadVocabSliceRows);
+    }
+
     out->meta_.router_decode_key = kernels::make_moe_router_cublaslt_key(
         out->meta_.moe_geom, CublasLtRegime::Decode, CublasLtOutputDtype::FP32);
     out->meta_.router_prefill_key = kernels::make_moe_router_cublaslt_key(

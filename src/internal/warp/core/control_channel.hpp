@@ -26,6 +26,7 @@ enum class ControlCommandKind : uint8_t {
     ModelLoad = 3,
     SetResidency = 4,
     Shutdown = 5,
+    ExecuteParkingPlan = 6,
 };
 
 struct ControlCommand {

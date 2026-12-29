@@ -66,6 +66,11 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
                                                      float* d_logits_f32_out,
                                                      cudaStream_t stream) override;
 
+    [[nodiscard]] warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
+                                                           int64_t rows, int slice_idx,
+                                                           float* d_logits_f32_out,
+                                                           cudaStream_t stream) override;
+
     [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                     cudaStream_t stream) override;
 
@@ -76,15 +81,7 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override {
         return weights_->restore_borrowed_moe_pages(max_pages);
     }
-    [[nodiscard]] scheduler::VisionCapabilities vision_capabilities() const noexcept override {
-        return scheduler::VisionCapabilities{
-            .supported = weights_->vision_enabled(),
-            .has_weights = weights_->has_vision_weights(),
-            .active_mode = weights_->vision().mode,
-        };
-    }
-    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>>
-    suffix_drafter_ignored_token_ranges() const override;
+    [[nodiscard]] scheduler::BackendMediaInfo media_info() const noexcept override;
     [[nodiscard]] warp_status_t
     encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
                          scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;

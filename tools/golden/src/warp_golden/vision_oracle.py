@@ -555,6 +555,33 @@ def _resolve_torch_device(device: str) -> torch.device:
     return _resolve_torch_device_for(device, _TORCH)
 
 
+def _make_output_hook_for(
+    captured: dict[str, torch.Tensor],
+    key: str,
+    tensor_cls: type[torch.Tensor],
+) -> Callable[[torch.nn.Module, tuple[object, ...], torch.Tensor | tuple[object, ...]], None]:
+    def _fn(_mod: torch.nn.Module, _inp: tuple[object, ...], out: torch.Tensor | tuple[object, ...]) -> None:
+        raw: object = out[0] if isinstance(out, tuple) and out else out
+        if not isinstance(raw, tensor_cls):
+            raise GoldenError(f"unexpected non-tensor hook output for '{key}'")
+        captured[key] = raw.detach()
+
+    return _fn
+
+
+def _make_input_hook_for(
+    captured: dict[str, torch.Tensor],
+    key: str,
+    tensor_cls: type[torch.Tensor],
+) -> Callable[[torch.nn.Module, tuple[object, ...]], None]:
+    def _fn(_mod: torch.nn.Module, inp: tuple[object, ...]) -> None:
+        if not inp or not isinstance(inp[0], tensor_cls):
+            raise GoldenError(f"unexpected non-tensor hook input for '{key}'")
+        captured[key] = inp[0].detach()
+
+    return _fn
+
+
 def _load_prefixed_state_dict(
     weight_map: dict[str, Path],
     prefix: str,
@@ -658,25 +685,18 @@ def _capture_vision_batch(
     captured: dict[str, torch.Tensor] = {}
     handles: list[RemovableHandle] = []
 
-    def _hook_tensor(
-        key: str,
-    ) -> Callable[[torch.nn.Module, tuple[object, ...], torch.Tensor | tuple[object, ...]], None]:
-        def _fn(_mod: torch.nn.Module, _inp: tuple[object, ...], out: torch.Tensor | tuple[object, ...]) -> None:
-            raw: object = out
-            if isinstance(out, tuple) and out:
-                raw = out[0]
-            if not isinstance(raw, _TORCH.Tensor):
-                raise GoldenError(f"unexpected non-tensor hook output for '{key}'")
-            captured[key] = raw.detach()
-
-        return _fn
-
-    handles.append(vision_tower.patch_embedder.register_forward_hook(_hook_tensor("patch_embed")))
+    handles.append(
+        vision_tower.patch_embedder.register_forward_hook(_make_output_hook_for(captured, "patch_embed", _TORCH.Tensor))
+    )
     handles.extend(
-        vision_tower.encoder.layers[layer_idx].register_forward_hook(_hook_tensor(f"encoder.layers.{layer_idx}.out"))
+        vision_tower.encoder.layers[layer_idx].register_forward_hook(
+            _make_output_hook_for(captured, f"encoder.layers.{layer_idx}.out", _TORCH.Tensor)
+        )
         for layer_idx in trace_layers
     )
-    handles.append(vision_tower.pooler.register_forward_hook(_hook_tensor("pooler_raw")))
+    handles.append(
+        vision_tower.pooler.register_forward_hook(_make_output_hook_for(captured, "pooler_raw", _TORCH.Tensor))
+    )
 
     try:
         with _TORCH.inference_mode():

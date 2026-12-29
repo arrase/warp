@@ -57,20 +57,20 @@ inline constexpr std::string_view kWarpNvfp4ScalesDtype = "UE4M3";
 inline constexpr std::string_view kWarpNvfp4ScaleLayout = "tiled_128x4";
 inline constexpr std::string_view kWarpNvfp4CodesLayout = "row_k_lo_hi";
 inline constexpr std::string_view kSectionVision = "vision";
+inline constexpr std::string_view kSectionAudio = "audio";
 inline constexpr std::string_view kSectionGemma4Unified = "gemma4_unified";
 
 enum class WarpArchId : uint8_t {
-    GEMMA4_UNIFIED = 1U, // HF model_type "gemma4_unified"
-    GEMMA4 = 2U,         // HF model_type "gemma4" (MoE)
-    QWEN3_5 = 3U,        // HF model_type "qwen3_5" (verify on download, Phase 10)
-    QWEN4EXP = 4U,       // HF model_type "qwen4exp" (verify on download, Phase 21)
-    // Note: embeddinggemma-2 currently loads via Safetensors; its HF model_type will be
-    // re-added here if the Phase 20 .warp v1 packaging design note is adopted.
+    GEMMA4_UNIFIED = 1U,   // HF model_type "gemma4_unified"
+    GEMMA4 = 2U,           // HF model_type "gemma4" (MoE)
+    QWEN3_5 = 3U,          // HF model_type "qwen3_5"
+    QWEN4EXP = 4U,         // HF model_type "qwen4exp" (verify on download, Phase 21)
+    EMBEDDING_GEMMA2 = 5U, // HF model_type "embedding_gemma2"
 };
 
 [[nodiscard]] constexpr bool is_valid_warp_arch_id(uint32_t raw) noexcept {
     return raw >= static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED) &&
-           raw <= static_cast<uint32_t>(WarpArchId::QWEN4EXP);
+           raw <= static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2);
 }
 
 [[nodiscard]] constexpr std::string_view warp_arch_name(WarpArchId arch) noexcept {
@@ -84,6 +84,8 @@ enum class WarpArchId : uint8_t {
         return "qwen3_5";
     case QWEN4EXP:
         return "qwen4exp";
+    case EMBEDDING_GEMMA2:
+        return "embedding_gemma2";
     }
     return "";
 }

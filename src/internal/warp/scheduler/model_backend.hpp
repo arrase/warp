@@ -7,11 +7,16 @@
 #include "warp/scheduler/scheduler_types.hpp"
 #include "warp/speculative/neural_drafter.hpp"
 #include "warp/vmm_arenas.hpp"
+#include "warp/vmm_green_ctx.hpp"
 #include "warp/warp_vocab.hpp"
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -37,6 +42,13 @@ struct EncodedMediaScatter {
     size_t embed_row_offset = 0U; // row offset inside backend's encoded media buffer
 };
 
+struct LayerRangeSpec {
+    int layer_begin = 0;
+    int layer_end = -1; // -1 = all transformer layers
+    bool run_embed = true;
+    bool run_final_norm = true;
+};
+
 struct PrefillRunArgs {
     const int32_t* d_token_ids = nullptr;
     const int32_t* d_positions = nullptr;
@@ -55,6 +67,7 @@ struct PrefillRunArgs {
     const RunnerTraceHooks* trace_hooks = nullptr;
     uint64_t request_id = 0ULL;
     std::span<const attn::AttnBidirSpan> bidir_spans;
+    LayerRangeSpec layer_range{};
 };
 
 struct DecodeRunArgs {
@@ -72,6 +85,7 @@ struct DecodeRunArgs {
     int max_kv_len = 0;
     uint16_t* d_final_norm_out_optional = nullptr;
     const RunnerTraceHooks* trace_hooks = nullptr;
+    LayerRangeSpec layer_range{};
 };
 
 struct TargetFrozenKvViews {
@@ -101,8 +115,16 @@ struct BackendAttnGeometry {
     const attn::AttnLayerConfig* global_attn_config = nullptr;
     int num_swa_layers = 0;
     int num_global_layers = 0;
+    int num_transformer_layers = 0;
+    int lm_head_vocab_slices = 1;
     float final_logit_softcap = 0.0F;
     bool supports_full_resident_graphs = false;
+};
+
+struct BackendMediaInfo {
+    MediaCapabilities capabilities{};
+    std::array<std::pair<int32_t, int32_t>, 2U> ignored_token_ranges{};
+    size_t ignored_token_range_count = 0U;
 };
 
 struct BackendRuntimeRefs {
@@ -113,6 +135,13 @@ struct BackendRuntimeRefs {
     StreamQuiescer* quiescer = nullptr;
     CudaGraphsPoolBudget* graphs_budget = nullptr;
     const warp_prober_result_t* prober_result = nullptr;
+    GreenCtxPartition* green_ctx_partition = nullptr;
+    std::atomic<uint32_t>* pipe_b_pending = nullptr;
+    std::atomic<uint64_t>* pipe_a_preempt_yields = nullptr;
+    std::atomic<bool>* safe_point_pending = nullptr;
+    std::mutex* yield_mu = nullptr;
+    std::condition_variable* yield_cv = nullptr;
+    std::atomic<uint32_t>* pipe_b_active_models = nullptr;
 };
 
 struct BackendOutputBuffers {
@@ -153,6 +182,20 @@ class PipeAModelBackend {
                                                              int64_t rows, float* d_logits_f32_out,
                                                              cudaStream_t stream) = 0;
 
+    // Optional vocab-sliced lm_head for sub-millisecond cooperative preemption on < 64 SM GPUs.
+    // When forward_decode_batch is called with layer_range.run_final_norm=true and
+    // d_logits_out=nullptr, backends supporting slicing run only final RMSNorm and accept
+    // d_norm_bf16=nullptr here.
+    [[nodiscard]] virtual warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
+                                                                   int64_t rows, int slice_idx,
+                                                                   float* d_logits_f32_out,
+                                                                   cudaStream_t stream) {
+        if (slice_idx != 0) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return forward_lm_head_rows(d_norm_bf16, rows, d_logits_f32_out, stream);
+    }
+
     [[nodiscard]] virtual warp_status_t reconfigure(const SchedulerConfig& new_cfg,
                                                     size_t new_swa_max_pages,
                                                     size_t new_global_max_pages) {
@@ -185,12 +228,7 @@ class PipeAModelBackend {
         return 0U;
     }
     virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
-    [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
-    [[nodiscard]] virtual AudioCapabilities audio_capabilities() const noexcept { return {}; }
-    [[nodiscard]] virtual std::vector<std::pair<int32_t, int32_t>>
-    suffix_drafter_ignored_token_ranges() const {
-        return {};
-    }
+    [[nodiscard]] virtual BackendMediaInfo media_info() const noexcept { return {}; }
     // Encodes all uncached media spans for `request_id` before text prefill begins and accumulates
     // vision telemetry into `metrics_out`. Implementations must finish reading every span's
     // `host_bytes` before returning WARP_OK so the scheduler can immediately invoke

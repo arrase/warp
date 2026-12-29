@@ -11,8 +11,8 @@ use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
-use warp_ffi::{VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
+use tokio::sync::{Notify, oneshot};
+use warp_ffi::{AudioMode, VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
 use warp_security::SecurityConfig;
 use warp_server::{AppState, ModelLoadSpec, ServerRuntimeConfig, WarpRuntime, serve_with_shutdown};
 
@@ -57,6 +57,7 @@ impl LiveServer {
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
             vision_mode,
+            audio_mode: AudioMode::Auto,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(
@@ -1084,6 +1085,7 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
+            audio_mode: AudioMode::Auto,
         },
         ModelLoadSpec {
             path: classify_path,
@@ -1094,6 +1096,7 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
+            audio_mode: AudioMode::Auto,
         },
     ];
     let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
@@ -1709,4 +1712,916 @@ async fn gpu_e2e_10_disabled_vision_mode_rejects_audio_and_vision_zero_leaks() {
 
     wait_for_zero_leaks(srv.addr).await;
     srv.stop().await;
+}
+
+fn resolve_test_embed_model_path() -> PathBuf {
+    if let Ok(p) = std::env::var("WARP_TEST_EMBED_MODEL") {
+        let path = PathBuf::from(p);
+        assert!(
+            path.is_file(),
+            "WARP_TEST_EMBED_MODEL does not exist: {}",
+            path.display()
+        );
+        return path;
+    }
+    let default_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.warp_golden/embeddinggemma-2.warp");
+    assert!(
+        default_path.is_file(),
+        "set WARP_TEST_EMBED_MODEL or provide {}",
+        default_path.display()
+    );
+    default_path
+}
+
+fn resolve_test_moe26b_model_path() -> PathBuf {
+    if let Ok(p) = std::env::var("WARP_TEST_MOE26B_MODEL") {
+        let path = PathBuf::from(p);
+        assert!(
+            path.is_file(),
+            "WARP_TEST_MOE26B_MODEL does not exist: {}",
+            path.display()
+        );
+        return path;
+    }
+    let default_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.warp_golden/gemma4:26b-a4b-it-qat.warp");
+    assert!(
+        default_path.is_file(),
+        "set WARP_TEST_MOE26B_MODEL or provide {}",
+        default_path.display()
+    );
+    default_path
+}
+
+fn resolve_retrieval_fixture_path() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.warp_golden/embeddinggemma2/retrieval_fixture.json");
+    assert!(
+        path.is_file(),
+        "retrieval fixture not found at {}",
+        path.display()
+    );
+    path
+}
+
+fn decode_e2e_b64_f32_le(b64: &str) -> Vec<f32> {
+    let bytes = STANDARD.decode(b64).expect("valid base64 embedding");
+    assert!(bytes.len().is_multiple_of(4));
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    dot / (na * nb).sqrt()
+}
+
+fn compute_ndcg_at_k(ranked_indices: &[usize], qrel: &[u32], k: usize) -> f64 {
+    let dcg = |order: &[u32]| -> f64 {
+        order
+            .iter()
+            .take(k)
+            .enumerate()
+            .map(|(rank, &rel)| {
+                let gain = f64::from((1u32 << rel) - 1);
+                gain / ((rank as f64) + 2.0).log2()
+            })
+            .sum()
+    };
+    let actual_rels: Vec<u32> = ranked_indices.iter().map(|&idx| qrel[idx]).collect();
+    let mut ideal_rels = qrel.to_vec();
+    ideal_rels.sort_unstable_by(|a, b| b.cmp(a));
+    let idcg = dcg(&ideal_rels);
+    if idcg <= 0.0 {
+        return 1.0;
+    }
+    dcg(&actual_rels) / idcg
+}
+
+fn percentile_ms(samples: &mut [f64], pct: f64) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let idx = (((samples.len() - 1) as f64) * pct).round() as usize;
+    samples[idx.min(samples.len() - 1)]
+}
+
+struct MultiModelLiveServer {
+    addr: SocketAddr,
+    runtime: Option<Arc<WarpRuntime>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl MultiModelLiveServer {
+    async fn start(specs: Vec<ModelLoadSpec>, engine_flags: u32, max_concurrency: usize) -> Self {
+        let prober = prober_run(0, 0, true).expect("warp_prober_run");
+        let engine = WarpEngine::create(&WarpEngineOptions {
+            flags: engine_flags,
+            preprobed_result: Some(prober),
+            ..Default::default()
+        })
+        .expect("warp_engine_create");
+        let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
+        let runtime_cfg = ServerRuntimeConfig {
+            max_concurrency,
+            ..ServerRuntimeConfig::default()
+        };
+        let state = Arc::new(
+            AppState::from_runtime(Arc::clone(&runtime), prober, runtime_cfg)
+                .expect("AppState::from_runtime"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let security_cfg = Arc::new(SecurityConfig::default());
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = serve_with_shutdown(listener, state, security_cfg, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        Self {
+            addr,
+            runtime: Some(runtime),
+            shutdown_tx: Some(shutdown_tx),
+            handle: Some(handle),
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(rt) = &self.runtime {
+            let _ = rt.engine().cache_clear(None);
+        }
+        let _ = self.runtime.take();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.await.expect("server task join");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires sm_120 GPU and embeddinggemma-2 .warp model"]
+async fn gpu_e2e_11_trimodal_embeddings_mrl_base64_golden_and_red_controls() {
+    let embed_path = resolve_test_embed_model_path();
+    let fixture_path = resolve_retrieval_fixture_path();
+    let fixture: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture_path).expect("read fixture"))
+            .expect("parse retrieval_fixture.json");
+
+    let srv = MultiModelLiveServer::start(
+        vec![ModelLoadSpec {
+            path: embed_path,
+            model_id_override: None,
+            max_batch: 64,
+            max_context_tokens: 2048,
+            flags: sys::WARP_MODEL_FLAG_NONE,
+            speculative: sys::WARP_SPECULATIVE_AUTO,
+            moe_vram_budget_bytes: 0,
+            vision_mode: VisionMode::Auto,
+            audio_mode: AudioMode::Auto,
+        }],
+        sys::WARP_ENGINE_FLAG_NONE,
+        16,
+    )
+    .await;
+
+    let (st, models) = http_json(srv.addr, "GET", "/v1/models", None).await;
+    assert_eq!(st, 200);
+    let model_id = models["data"][0]["id"].as_str().unwrap().to_owned();
+
+    // 1. Validate text embeddings against clean-room PyTorch golden across all 4 MRL dims
+    //    (128, 256, 512, 768) in both float and base64 encoding formats.
+    let q0_text = fixture["text_retrieval"]["queries"][0]["raw_text"]
+        .as_str()
+        .unwrap();
+    let q0_task = fixture["text_retrieval"]["queries"][0]["task"]
+        .as_str()
+        .unwrap();
+
+    for dim in [128u32, 256, 512, 768] {
+        let golden_vec: Vec<f32> =
+            fixture["text_retrieval"]["by_dim"][dim.to_string()]["query_embeddings"][0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect();
+
+        let (st, val_f) = http_json(
+            srv.addr,
+            "POST",
+            "/v1/embeddings",
+            Some(&json!({
+                "model": model_id,
+                "input": q0_text,
+                "dimensions": dim,
+                "encoding_format": "float",
+                "task_prompt": q0_task
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "dim={dim}: {val_f}");
+        let got_f: Vec<f32> = val_f["data"][0]["embedding"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(got_f.len(), dim as usize);
+        let cos = cosine_f32(&got_f, &golden_vec);
+        assert!(cos >= 0.995, "dim={dim} golden cosine {cos:.6} below 0.995");
+
+        let (st, val_b) = http_json(
+            srv.addr,
+            "POST",
+            "/v1/embeddings",
+            Some(&json!({
+                "model": model_id,
+                "input": q0_text,
+                "dimensions": dim,
+                "encoding_format": "base64",
+                "task_prompt": q0_task
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "base64 dim={dim}: {val_b}");
+        let got_b = decode_e2e_b64_f32_le(val_b["data"][0]["embedding"].as_str().unwrap());
+        assert_eq!(got_b.len(), dim as usize);
+        let cos_fb = cosine_f32(&got_f, &got_b);
+        assert!(cos_fb >= 0.99999, "float vs base64 cosine {cos_fb}");
+    }
+
+    // 2. Trimodal POST /v1/embeddings: text + PNG + 48 kHz WAV + 44.1 kHz MP3
+    let img_uri = build_e2e_png_data_uri(192, 144);
+    let wav_48k = build_e2e_wav_b64(48_000, 2, 48_000, 440.0);
+    let mp3_44k1 = build_e2e_mp3_44k1_b64(16);
+
+    let (st, mm_val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/embeddings",
+        Some(&json!({
+            "model": model_id,
+            "dimensions": 768,
+            "input": [
+                {
+                    "content": [
+                        {"type": "text", "text": "Trimodal test clip with image and tone."},
+                        {"type": "image_url", "image_url": {"url": img_uri}},
+                        {"type": "input_audio", "input_audio": {"data": wav_48k, "format": "wav"}}
+                    ]
+                },
+                {
+                    "content": [
+                        {"type": "input_audio", "input_audio": {"data": mp3_44k1, "format": "mp3"}}
+                    ]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "trimodal embeddings failed: {mm_val}");
+    let mm_data = mm_val["data"].as_array().unwrap();
+    assert_eq!(mm_data.len(), 2);
+    for item in mm_data {
+        let vec: Vec<f32> = item["embedding"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap() as f32)
+            .collect();
+        assert_eq!(vec.len(), 768);
+        let norm: f64 = vec
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-2,
+            "expected L2-normalized embedding vector, got norm={norm}"
+        );
+    }
+
+    // 3. Red controls: invalid dimensions, SSRF, and Opus codec -> 400 with 0 leaks.
+    let (st, _) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/embeddings",
+        Some(&json!({"model": model_id, "input": "bad", "dimensions": 384})),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    let (st, val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/embeddings",
+        Some(&json!({
+            "model": model_id,
+            "input": [{"type": "image_url", "image_url": {"url": "http://127.0.0.1/x.png"}}]
+        })),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(val["error"]["code"], "unsupported_media_source");
+
+    let opus_b64 = build_e2e_ogg_opus_b64();
+    let (st, val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/embeddings",
+        Some(&json!({
+            "model": model_id,
+            "input": [{"type": "input_audio", "input_audio": {"data": opus_b64, "format": "ogg"}}]
+        })),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(val["error"]["code"], "unsupported_audio_codec");
+
+    let metrics = scrape_metrics(srv.addr).await;
+    assert!(
+        metrics
+            .get("warp_embed_requests_total")
+            .copied()
+            .unwrap_or(0.0)
+            >= 9.0
+    );
+    assert!(
+        metrics
+            .get("warp_embed_items_total")
+            .copied()
+            .unwrap_or(0.0)
+            >= 10.0
+    );
+    assert!(
+        metrics
+            .get("warp_engine_vision_images_total")
+            .copied()
+            .unwrap_or(0.0)
+            >= 1.0
+    );
+    assert!(
+        metrics
+            .get("warp_engine_audio_clips_total")
+            .copied()
+            .unwrap_or(0.0)
+            >= 2.0
+    );
+
+    wait_for_zero_leaks(srv.addr).await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires sm_120 GPU, embeddinggemma-2.warp, and pplx-decider:4b.warp"]
+async fn gpu_e2e_12_rerank_dense_cross_encoder_hybrid_and_gate_e3_ablation() {
+    let embed_path = resolve_test_embed_model_path();
+    let classify_path = resolve_test_pplx_model_path();
+    let fixture_path = resolve_retrieval_fixture_path();
+    let fixture: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture_path).expect("read fixture"))
+            .expect("parse retrieval_fixture.json");
+
+    let srv = MultiModelLiveServer::start(
+        vec![
+            ModelLoadSpec {
+                path: embed_path,
+                model_id_override: None,
+                max_batch: 64,
+                max_context_tokens: 2048,
+                flags: sys::WARP_MODEL_FLAG_NONE,
+                speculative: sys::WARP_SPECULATIVE_AUTO,
+                moe_vram_budget_bytes: 0,
+                vision_mode: VisionMode::Auto,
+                audio_mode: AudioMode::Auto,
+            },
+            ModelLoadSpec {
+                path: classify_path,
+                model_id_override: None,
+                max_batch: 1,
+                max_context_tokens: 32768,
+                flags: sys::WARP_MODEL_FLAG_NONE,
+                speculative: sys::WARP_SPECULATIVE_AUTO,
+                moe_vram_budget_bytes: 0,
+                vision_mode: VisionMode::Auto,
+                audio_mode: AudioMode::Auto,
+            },
+        ],
+        sys::WARP_ENGINE_FLAG_NONE,
+        16,
+    )
+    .await;
+
+    let (st, models) = http_json(srv.addr, "GET", "/v1/models", None).await;
+    assert_eq!(st, 200);
+    let ids: Vec<String> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    let classify_id = ids
+        .iter()
+        .find(|id| id.contains("pplx-decider"))
+        .expect("pplx-decider id")
+        .clone();
+    let embed_id = ids
+        .iter()
+        .find(|id| **id != classify_id)
+        .expect("embeddinggemma-2 id")
+        .clone();
+
+    let queries: Vec<&str> = fixture["text_retrieval"]["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["raw_text"].as_str().unwrap())
+        .collect();
+    let documents: Vec<&str> = fixture["text_retrieval"]["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["raw_text"].as_str().unwrap())
+        .collect();
+    let qrels: Vec<Vec<u32>> = fixture["text_retrieval"]["qrels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect()
+        })
+        .collect();
+
+    // 1. Smoke test all 3 modes + return_documents + raw_margin ordering.
+    for (mode, model, return_docs) in [
+        ("dense", embed_id.as_str(), false),
+        ("cross_encoder", classify_id.as_str(), true),
+        ("hybrid", embed_id.as_str(), true),
+    ] {
+        let (st, val) = http_json(
+            srv.addr,
+            "POST",
+            "/v1/rerank",
+            Some(&json!({
+                "model": model,
+                "query": queries[0],
+                "documents": documents,
+                "mode": mode,
+                "top_n": 5,
+                "return_documents": return_docs
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "mode={mode} failed: {val}");
+        assert_eq!(val["mode"], mode);
+        let results = val["results"].as_array().unwrap();
+        assert_eq!(results.len(), 5);
+        for (i, item) in results.iter().enumerate() {
+            assert_eq!(item.get("document").is_some(), return_docs);
+            if mode == "dense" {
+                assert!(item.get("raw_margin").is_none());
+            } else {
+                let margin = item["raw_margin"].as_f64().unwrap();
+                let score = item["relevance_score"].as_f64().unwrap();
+                assert!((0.0..=1.0).contains(&score));
+                if i > 0 {
+                    let prev_margin = results[i - 1]["raw_margin"].as_f64().unwrap();
+                    assert!(
+                        prev_margin >= margin,
+                        "mode={mode} raw_margin not descending: {prev_margin} < {margin}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Gate E3 ablation over retrieval_fixture.json (8 queries x 16 docs):
+    //    compare dense (128d, 256d, 768d) vs hybrid (128d/256d x 3x/4x/8x overfetch).
+    for dim in [128u32, 256, 768] {
+        let mut ndcg_sum = 0.0f64;
+        let t0 = Instant::now();
+        for (qi, &query) in queries.iter().enumerate() {
+            let (st, val) = http_json(
+                srv.addr,
+                "POST",
+                "/v1/rerank",
+                Some(&json!({
+                    "model": embed_id,
+                    "query": query,
+                    "documents": documents,
+                    "mode": "dense",
+                    "dimensions": dim,
+                    "top_n": 10
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "dense dim={dim}: {val}");
+            let ranked: Vec<usize> = val["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["index"].as_u64().unwrap() as usize)
+                .collect();
+            ndcg_sum += compute_ndcg_at_k(&ranked, &qrels[qi], 10);
+        }
+        let mean_ndcg = ndcg_sum / queries.len() as f64;
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / queries.len() as f64;
+        eprintln!("[Gate E3] dense {dim}d: mean nDCG@10={mean_ndcg:.4}, avg={avg_ms:.2} ms/query");
+        assert!(
+            mean_ndcg >= 0.85,
+            "dense {dim}d mean nDCG@10={mean_ndcg:.4} unexpectedly low"
+        );
+    }
+
+    for dim in [128u32, 256] {
+        for overfetch in [3usize, 4, 8] {
+            let top_n = 3usize;
+            let pre_filter_k = (top_n * overfetch).min(documents.len());
+            let mut ndcg_sum = 0.0f64;
+            let t0 = Instant::now();
+            for (qi, &query) in queries.iter().enumerate() {
+                let (st, val) = http_json(
+                    srv.addr,
+                    "POST",
+                    "/v1/rerank",
+                    Some(&json!({
+                        "model": embed_id,
+                        "query": query,
+                        "documents": documents,
+                        "mode": "hybrid",
+                        "dimensions": dim,
+                        "top_n": top_n,
+                        "pre_filter_k": pre_filter_k
+                    })),
+                )
+                .await;
+                assert_eq!(st, 200, "hybrid {dim}d {overfetch}x: {val}");
+                let ranked: Vec<usize> = val["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["index"].as_u64().unwrap() as usize)
+                    .collect();
+                ndcg_sum += compute_ndcg_at_k(&ranked, &qrels[qi], top_n);
+            }
+            let mean_ndcg = ndcg_sum / queries.len() as f64;
+            let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / queries.len() as f64;
+            eprintln!(
+                "[Gate E3] hybrid {dim}d overfetch={overfetch}x (K={pre_filter_k}): mean nDCG@{top_n}={mean_ndcg:.4}, avg={avg_ms:.2} ms/query"
+            );
+            assert!(
+                mean_ndcg >= 0.70,
+                "hybrid {dim}d {overfetch}x mean nDCG@{top_n}={mean_ndcg:.4} unexpectedly low"
+            );
+        }
+    }
+
+    wait_for_zero_leaks(srv.addr).await;
+    srv.stop().await;
+}
+
+async fn scrape_model_residencies(addr: SocketAddr) -> HashMap<String, f64> {
+    let resp = http_request(addr, "GET", "/metrics", None).await;
+    assert_eq!(resp.status, 200);
+    let text = String::from_utf8(resp.body).expect("utf8 metrics");
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("warp_model_residency{model=\"") else {
+            continue;
+        };
+        let Some((model_id, tail)) = rest.split_once("\"} ") else {
+            continue;
+        };
+        if let Ok(val) = tail.trim().parse::<f64>() {
+            map.insert(model_id.to_owned(), val);
+        }
+    }
+    map
+}
+
+struct KeepAliveHttpClient {
+    port: u16,
+    reader: BufReader<TcpStream>,
+}
+
+impl KeepAliveHttpClient {
+    async fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.expect("keep-alive connect");
+        let _ = stream.set_nodelay(true);
+        Self {
+            port: addr.port(),
+            reader: BufReader::new(stream),
+        }
+    }
+
+    async fn post_json(&mut self, path: &str, body: &Value) -> (u16, Value) {
+        let body_bytes = serde_json::to_vec(body).expect("serialize");
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.port,
+            body_bytes.len()
+        );
+        let stream = self.reader.get_mut();
+        stream.write_all(head.as_bytes()).await.expect("write head");
+        stream.write_all(&body_bytes).await.expect("write body");
+
+        let (status, headers) = read_http_head(&mut self.reader).await;
+        let resp_body = if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            read_chunked_body(&mut self.reader).await
+        } else if let Some(len) = headers.get("content-length") {
+            let n: usize = len.parse().expect("content-length");
+            let mut buf = vec![0u8; n];
+            self.reader
+                .read_exact(&mut buf)
+                .await
+                .expect("read exact body");
+            buf
+        } else {
+            panic!("keep-alive response missing content-length and transfer-encoding");
+        };
+        let val: Value = serde_json::from_slice(&resp_body).unwrap_or_else(|err| {
+            panic!(
+                "expected JSON from POST {path} (status {status}), got '{}': {err}",
+                String::from_utf8_lossy(&resp_body)
+            )
+        });
+        (status, val)
+    }
+}
+
+async fn run_streaming_chat_and_signal_first_chunk(
+    addr: SocketAddr,
+    body: &Value,
+    first_chunk_notify: Option<Arc<Notify>>,
+) -> u16 {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let _ = stream.set_nodelay(true);
+    let body_bytes = serde_json::to_vec(body).expect("serialize");
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        addr.port(),
+        body_bytes.len()
+    );
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    stream.write_all(&body_bytes).await.expect("write body");
+
+    let mut reader = BufReader::new(stream);
+    let (status, _) = read_http_head(&mut reader).await;
+    let mut signaled = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.expect("read sse line");
+        if n == 0 {
+            break;
+        }
+        if !signaled && line.starts_with("data:") {
+            signaled = true;
+            if let Some(ref notify) = first_chunk_notify {
+                notify.notify_waiters();
+            }
+        }
+    }
+    if !signaled && let Some(ref notify) = first_chunk_notify {
+        notify.notify_waiters();
+    }
+    status
+}
+
+async fn run_dual_pipeline_saturation_test(chat_path: PathBuf, label: &str) {
+    let embed_path = resolve_test_embed_model_path();
+    let srv = MultiModelLiveServer::start(
+        vec![
+            ModelLoadSpec {
+                path: chat_path,
+                model_id_override: None,
+                max_batch: 2,
+                max_context_tokens: 4096,
+                flags: sys::WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE,
+                speculative: sys::WARP_SPECULATIVE_AUTO,
+                moe_vram_budget_bytes: 0,
+                vision_mode: VisionMode::Disabled,
+                audio_mode: AudioMode::Disabled,
+            },
+            ModelLoadSpec {
+                path: embed_path,
+                model_id_override: None,
+                max_batch: 64,
+                max_context_tokens: 2048,
+                flags: sys::WARP_MODEL_FLAG_NONE,
+                speculative: sys::WARP_SPECULATIVE_AUTO,
+                moe_vram_budget_bytes: 0,
+                vision_mode: VisionMode::Auto,
+                audio_mode: AudioMode::Auto,
+            },
+        ],
+        sys::WARP_ENGINE_FLAG_ENABLE_GREEN_CTX,
+        2,
+    )
+    .await;
+
+    let (st, models) = http_json(srv.addr, "GET", "/v1/models", None).await;
+    assert_eq!(st, 200);
+    let ids: Vec<String> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    let embed_id = ids
+        .iter()
+        .find(|id| id.contains("embeddinggemma"))
+        .expect("embeddinggemma model id")
+        .clone();
+    let chat_id = ids
+        .iter()
+        .find(|id| **id != embed_id)
+        .expect("chat model id")
+        .clone();
+
+    // Warm up BOTH models (embeddinggemma-2 CUDA Graph + chat unpark/coexistence check) before timing.
+    let (st, _) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/embeddings",
+        Some(&json!({"model": embed_id, "input": "warmup", "dimensions": 768})),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": chat_id,
+            "messages": [{"role": "user", "content": "Say hi."}],
+            "temperature": 0.0,
+            "max_tokens": 1,
+            "stream": false,
+            "enable_thinking": false
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Verify BOTH models are simultaneously VRAM_ACTIVE (residency == 1) after warmup!
+    let res_before = scrape_model_residencies(srv.addr).await;
+    assert_eq!(
+        res_before.get(&chat_id).copied(),
+        Some(1.0),
+        "[{label}] expected {chat_id} VRAM_ACTIVE (1), got {res_before:?}"
+    );
+    assert_eq!(
+        res_before.get(&embed_id).copied(),
+        Some(1.0),
+        "[{label}] expected {embed_id} VRAM_ACTIVE (1) without parking, got {res_before:?}"
+    );
+
+    // Launch 2 streaming chat requests that completely saturate admission_pipe_a (capacity=2)
+    // and wait until the first SSE chunk arrives (confirming Pipeline A decode is actively running).
+    let first_chunk_notify = Arc::new(Notify::new());
+    let first_chunk_wait = first_chunk_notify.notified();
+    let mut chat_handles = Vec::with_capacity(2);
+    for slot in 0..2usize {
+        let addr = srv.addr;
+        let cid = chat_id.clone();
+        let notify = (slot == 0).then(|| Arc::clone(&first_chunk_notify));
+        chat_handles.push(tokio::spawn(async move {
+            let status = run_streaming_chat_and_signal_first_chunk(
+                addr,
+                &json!({
+                    "model": cid,
+                    "messages": [{"role": "user", "content": format!("Stream {slot}: explain GPU memory hierarchies and caches in thorough technical detail.")}],
+                    "temperature": 0.0,
+                    "max_tokens": 128,
+                    "stream": true,
+                    "enable_thinking": false
+                }),
+                notify,
+            )
+            .await;
+            assert_eq!(status, 200, "chat stream {slot} failed");
+        }));
+    }
+
+    first_chunk_wait.await;
+
+    // Fire 20 B=1 P0-Ultra float + 20 base64 /v1/embeddings requests over a persistent Keep-Alive
+    // HTTP/1.1 connection during active Pipeline A saturation.
+    let mut ka_client = KeepAliveHttpClient::connect(srv.addr).await;
+    let mut float_latencies_ms = Vec::with_capacity(20);
+    for idx in 0..20usize {
+        let t0 = Instant::now();
+        let (st, val) = ka_client
+            .post_json(
+                "/v1/embeddings",
+                &json!({
+                    "model": embed_id,
+                    "input": format!("Concurrent P0-Ultra query {idx} on Blackwell sm_120."),
+                    "dimensions": 768,
+                    "encoding_format": "float",
+                    "task_prompt": "Retrieval"
+                }),
+            )
+            .await;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            st, 200,
+            "[{label}] float /v1/embeddings must never 503 during Pipeline A saturation: {val}"
+        );
+        assert_eq!(val["data"][0]["embedding"].as_array().unwrap().len(), 768);
+        float_latencies_ms.push(elapsed_ms);
+    }
+
+    let mut base64_latencies_ms = Vec::with_capacity(20);
+    for idx in 0..20usize {
+        let t0 = Instant::now();
+        let (st, val) = ka_client
+            .post_json(
+                "/v1/embeddings",
+                &json!({
+                    "model": embed_id,
+                    "input": format!("Concurrent P0-Ultra base64 query {idx} on Blackwell sm_120."),
+                    "dimensions": 768,
+                    "encoding_format": "base64",
+                    "task_prompt": "Retrieval"
+                }),
+            )
+            .await;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            st, 200,
+            "[{label}] base64 /v1/embeddings must never 503 during Pipeline A saturation: {val}"
+        );
+        let decoded = decode_e2e_b64_f32_le(val["data"][0]["embedding"].as_str().unwrap());
+        assert_eq!(decoded.len(), 768);
+        base64_latencies_ms.push(elapsed_ms);
+    }
+
+    for h in chat_handles {
+        h.await.expect("chat stream join");
+    }
+
+    let float_p50 = percentile_ms(&mut float_latencies_ms, 0.50);
+    let float_p95 = percentile_ms(&mut float_latencies_ms, 0.95);
+    let base64_p50 = percentile_ms(&mut base64_latencies_ms, 0.50);
+    let base64_p95 = percentile_ms(&mut base64_latencies_ms, 0.95);
+    let m = scrape_metrics(srv.addr).await;
+    let res_after = scrape_model_residencies(srv.addr).await;
+    assert_eq!(res_after.get(&chat_id).copied(), Some(1.0));
+    assert_eq!(res_after.get(&embed_id).copied(), Some(1.0));
+    eprintln!(
+        "[{label}] Keep-Alive B=1 /v1/embeddings during Pipe A saturation: float p50={float_p50:.2} ms p95={float_p95:.2} ms | base64 p50={base64_p50:.2} ms p95={base64_p95:.2} ms | graph_launches={}, preempt_yields={}, green_ctx_active={}",
+        m.get("warp_embed_graph_launches_total")
+            .copied()
+            .unwrap_or(0.0),
+        m.get("warp_pipe_a_preempt_yields_total")
+            .copied()
+            .unwrap_or(0.0),
+        m.get("warp_green_ctx_active").copied().unwrap_or(0.0),
+    );
+    assert!(m.get("warp_embed_requests_total").copied().unwrap_or(0.0) >= 41.0);
+
+    wait_for_zero_leaks(srv.addr).await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires sm_120 GPU, gemma4:12b, and embeddinggemma-2 .warp models"]
+async fn gpu_e2e_13_dual_pipeline_12b_chat_saturation_and_p0_ultra_embeddings() {
+    run_dual_pipeline_saturation_test(resolve_test_model_path(), "12B VA_KV").await;
+}
+
+#[tokio::test]
+#[ignore = "requires sm_120 GPU, gemma4:26b-a4b, and embeddinggemma-2 .warp models"]
+async fn gpu_e2e_14_dual_pipeline_26b_moe_chat_saturation_and_p0_ultra_embeddings() {
+    run_dual_pipeline_saturation_test(resolve_test_moe26b_model_path(), "26B VA_MoE").await;
 }

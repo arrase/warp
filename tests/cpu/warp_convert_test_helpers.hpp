@@ -722,4 +722,318 @@ struct MockCpuQuantBackend {
     }
 };
 
+inline SyntheticTensor make_bf16_scalar_tensor(std::string name, float value) {
+    const uint16_t bits = f32_to_bf16(value);
+    SyntheticTensor t;
+    t.name = std::move(name);
+    t.dtype = DType::BF16;
+    t.shape = {1U};
+    t.raw_bytes.resize(sizeof(uint16_t));
+    std::memcpy(t.raw_bytes.data(), &bits, sizeof(bits));
+    t.expected_f64 = {bf16_to_f64(bits)};
+    return t;
+}
+
+inline void append_synthetic_audio_clipped_linear(std::vector<SyntheticTensor>& tensors,
+                                                  const std::string& base, uint64_t rows,
+                                                  uint64_t cols, uint64_t seed) {
+    tensors.push_back(make_bf16_tensor(base + ".linear.weight", {rows, cols}, seed));
+    tensors.push_back(make_bf16_scalar_tensor(base + ".input_min", -12.0F));
+    tensors.push_back(make_bf16_scalar_tensor(base + ".input_max", 12.0F));
+    tensors.push_back(make_bf16_scalar_tensor(base + ".output_min", -8.0F));
+    tensors.push_back(make_bf16_scalar_tensor(base + ".output_max", 8.0F));
+}
+
+inline std::vector<SyntheticTensor>
+build_synthetic_embedding_gemma2_tensors(std::string_view root_prefix = "",
+                                         bool include_vision = true, bool include_audio = true) {
+    constexpr uint64_t kVocab = 64U;
+    constexpr uint64_t kHidden = 128U;
+    constexpr uint64_t kPleDim = 128U;
+    constexpr uint64_t kInter = 256U;
+    constexpr uint64_t kEmbedDim = 768U;
+    constexpr uint64_t kTextLayers = 2U;
+
+    const std::string rp(root_prefix);
+    std::vector<SyntheticTensor> tensors;
+
+    // Text tower: embed_tokens, PLE, 2 layers (L0 sliding head_dim=64 kv=2, L1 global head_dim=128
+    // kv=1 via per_layer_config["01"]), norm, embedding_projection.
+    tensors.push_back(
+        make_bf16_tensor(rp + "language_model.embed_tokens.weight", {kVocab, kHidden}, 100U));
+    tensors.push_back(make_bf16_tensor(rp + "language_model.ple.per_layer_model_projection.weight",
+                                       {kTextLayers * kPleDim, kHidden}, 101U));
+    tensors.push_back(make_bf16_tensor(rp + "language_model.ple.per_layer_projection_norm.weight",
+                                       {kPleDim}, 102U));
+
+    for (uint64_t l = 0U; l < kTextLayers; ++l) {
+        const bool is_global = (l == 1U);
+        const uint64_t hd = is_global ? 128U : 64U;
+        const uint64_t q_dim = 4U * hd;
+        const uint64_t kv_dim = (is_global ? 1U : 2U) * hd;
+        const std::string p = std::format("{}language_model.layers.{}.", rp, l);
+        const uint64_t s = 120U + (l * 40U);
+
+        tensors.push_back(make_bf16_tensor(p + "input_layernorm.weight", {kHidden}, s));
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.q_proj.weight", {q_dim, kHidden}, s + 1U));
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.k_proj.weight", {kv_dim, kHidden}, s + 2U));
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.v_proj.weight", {kv_dim, kHidden}, s + 3U));
+        tensors.push_back(make_bf16_tensor(p + "self_attn.q_norm.weight", {hd}, s + 4U));
+        tensors.push_back(make_bf16_tensor(p + "self_attn.k_norm.weight", {hd}, s + 5U));
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.o_proj.weight", {kHidden, q_dim}, s + 6U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_attention_layernorm.weight", {kHidden}, s + 7U));
+        tensors.push_back(
+            make_bf16_tensor(p + "pre_feedforward_layernorm.weight", {kHidden}, s + 8U));
+        tensors.push_back(make_bf16_tensor(p + "mlp.gate_proj.weight", {kInter, kHidden}, s + 9U));
+        tensors.push_back(make_bf16_tensor(p + "mlp.up_proj.weight", {kInter, kHidden}, s + 10U));
+        tensors.push_back(make_bf16_tensor(p + "mlp.down_proj.weight", {kHidden, kInter}, s + 11U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_feedforward_layernorm.weight", {kHidden}, s + 12U));
+        tensors.push_back(make_bf16_tensor(p + "ple_block.per_layer_input_gate.weight",
+                                           {kPleDim, kHidden}, s + 13U));
+        tensors.push_back(make_bf16_tensor(p + "ple_block.per_layer_projection.weight",
+                                           {kHidden, kPleDim}, s + 14U));
+        tensors.push_back(
+            make_bf16_tensor(p + "ple_block.post_per_layer_input_norm.weight", {kHidden}, s + 15U));
+        tensors.push_back(make_bf16_scalar_tensor(p + "layer_scalar", 1.0F));
+    }
+
+    tensors.push_back(make_bf16_tensor(rp + "language_model.norm.weight", {kHidden}, 250U));
+    tensors.push_back(make_bf16_tensor(rp + "language_model.embedding_projection.weight",
+                                       {kEmbedDim, kHidden}, 251U));
+
+    if (include_vision) {
+        constexpr uint64_t kVisLayers = 2U;
+        constexpr uint64_t kVisHidden = 64U;
+        constexpr uint64_t kVisHeadDim = 16U;
+        constexpr uint64_t kVisInter = 128U;
+        constexpr uint64_t kVisPatchDim = 4U * 4U * 3U; // patch_size=4
+        constexpr uint64_t kVisPosSize = 128U;
+
+        tensors.push_back(make_bf16_tensor(rp + "vision_tower.patch_embedder.input_proj.weight",
+                                           {kVisHidden, kVisPatchDim}, 300U));
+        tensors.push_back(
+            make_bf16_tensor(rp + "vision_tower.patch_embedder.position_embedding_table",
+                             {2U, kVisPosSize, kVisHidden}, 301U));
+        tensors.push_back(make_bf16_tensor(rp + "embed_vision.embedding_projection.weight",
+                                           {kHidden, kVisHidden}, 302U));
+
+        for (uint64_t l = 0U; l < kVisLayers; ++l) {
+            const std::string p = std::format("{}vision_tower.encoder.layers.{}.", rp, l);
+            const uint64_t s = 320U + (l * 20U);
+            tensors.push_back(make_bf16_tensor(p + "input_layernorm.weight", {kVisHidden}, s));
+            tensors.push_back(make_bf16_tensor(p + "self_attn.q_proj.linear.weight",
+                                               {kVisHidden, kVisHidden}, s + 1U));
+            tensors.push_back(make_bf16_tensor(p + "self_attn.k_proj.linear.weight",
+                                               {kVisHidden, kVisHidden}, s + 2U));
+            tensors.push_back(make_bf16_tensor(p + "self_attn.v_proj.linear.weight",
+                                               {kVisHidden, kVisHidden}, s + 3U));
+            tensors.push_back(
+                make_bf16_tensor(p + "self_attn.q_norm.weight", {kVisHeadDim}, s + 4U));
+            tensors.push_back(
+                make_bf16_tensor(p + "self_attn.k_norm.weight", {kVisHeadDim}, s + 5U));
+            tensors.push_back(make_bf16_tensor(p + "self_attn.o_proj.linear.weight",
+                                               {kVisHidden, kVisHidden}, s + 6U));
+            tensors.push_back(
+                make_bf16_tensor(p + "post_attention_layernorm.weight", {kVisHidden}, s + 7U));
+            tensors.push_back(
+                make_bf16_tensor(p + "pre_feedforward_layernorm.weight", {kVisHidden}, s + 8U));
+            tensors.push_back(make_bf16_tensor(p + "mlp.gate_proj.linear.weight",
+                                               {kVisInter, kVisHidden}, s + 9U));
+            tensors.push_back(make_bf16_tensor(p + "mlp.up_proj.linear.weight",
+                                               {kVisInter, kVisHidden}, s + 10U));
+            tensors.push_back(make_bf16_tensor(p + "mlp.down_proj.linear.weight",
+                                               {kVisHidden, kVisInter}, s + 11U));
+            tensors.push_back(
+                make_bf16_tensor(p + "post_feedforward_layernorm.weight", {kVisHidden}, s + 12U));
+        }
+    }
+
+    if (include_audio) {
+        constexpr uint64_t kAudLayers = 2U;
+        constexpr uint64_t kAudHidden = 64U;
+        constexpr uint64_t kAudHeadDim = 16U;
+        constexpr uint64_t kAudInter = 128U;
+        constexpr uint64_t kAudOutProj = 96U;
+        constexpr uint64_t kAudConvK = 5U;
+        constexpr uint64_t kC0 = 8U;
+        constexpr uint64_t kC1 = 4U;
+        constexpr uint64_t kSscpIn = kC1 * 8U; // feature_size=32 -> 16 -> 8
+
+        const std::string sscp = rp + "audio_tower.subsample_conv_projection.";
+        tensors.push_back(make_bf16_tensor(sscp + "layer0.conv.weight", {kC0, 1U, 3U, 3U}, 500U));
+        tensors.push_back(make_bf16_tensor(sscp + "layer0.norm.weight", {kC0}, 501U));
+        tensors.push_back(make_bf16_tensor(sscp + "layer1.conv.weight", {kC1, kC0, 3U, 3U}, 502U));
+        tensors.push_back(make_bf16_tensor(sscp + "layer1.norm.weight", {kC1}, 503U));
+        tensors.push_back(
+            make_bf16_tensor(sscp + "input_proj_linear.weight", {kAudHidden, kSscpIn}, 504U));
+        tensors.push_back(make_bf16_tensor(rp + "audio_tower.output_proj.weight",
+                                           {kAudOutProj, kAudHidden}, 505U));
+        tensors.push_back(
+            make_bf16_tensor(rp + "audio_tower.output_proj.bias", {kAudOutProj}, 506U));
+        tensors.push_back(make_bf16_tensor(rp + "embed_audio.embedding_projection.weight",
+                                           {kHidden, kAudOutProj}, 507U));
+
+        for (uint64_t l = 0U; l < kAudLayers; ++l) {
+            const std::string p = std::format("{}audio_tower.layers.{}.", rp, l);
+            const uint64_t s = 520U + (l * 40U);
+
+            auto add_ffn = [&](std::string_view ff, uint64_t base_seed) {
+                const std::string fp = p + std::string(ff);
+                tensors.push_back(
+                    make_bf16_tensor(fp + ".pre_layer_norm.weight", {kAudHidden}, base_seed));
+                append_synthetic_audio_clipped_linear(tensors, fp + ".ffw_layer_1", kAudInter,
+                                                      kAudHidden, base_seed + 1U);
+                append_synthetic_audio_clipped_linear(tensors, fp + ".ffw_layer_2", kAudHidden,
+                                                      kAudInter, base_seed + 2U);
+                tensors.push_back(
+                    make_bf16_tensor(fp + ".post_layer_norm.weight", {kAudHidden}, base_seed + 3U));
+            };
+
+            add_ffn("feed_forward1", s);
+            tensors.push_back(make_bf16_tensor(p + "norm_pre_attn.weight", {kAudHidden}, s + 5U));
+            tensors.push_back(
+                make_bf16_tensor(p + "self_attn.per_dim_scale", {kAudHeadDim}, s + 6U));
+            append_synthetic_audio_clipped_linear(tensors, p + "self_attn.q_proj", kAudHidden,
+                                                  kAudHidden, s + 7U);
+            append_synthetic_audio_clipped_linear(tensors, p + "self_attn.k_proj", kAudHidden,
+                                                  kAudHidden, s + 8U);
+            append_synthetic_audio_clipped_linear(tensors, p + "self_attn.v_proj", kAudHidden,
+                                                  kAudHidden, s + 9U);
+            tensors.push_back(make_bf16_tensor(p + "self_attn.relative_k_proj.weight",
+                                               {kAudHidden, kAudHidden}, s + 10U));
+            append_synthetic_audio_clipped_linear(tensors, p + "self_attn.post", kAudHidden,
+                                                  kAudHidden, s + 11U);
+            tensors.push_back(make_bf16_tensor(p + "norm_post_attn.weight", {kAudHidden}, s + 12U));
+            tensors.push_back(
+                make_bf16_tensor(p + "lconv1d.pre_layer_norm.weight", {kAudHidden}, s + 13U));
+            append_synthetic_audio_clipped_linear(tensors, p + "lconv1d.linear_start",
+                                                  kAudHidden * 2U, kAudHidden, s + 14U);
+            tensors.push_back(make_bf16_tensor(p + "lconv1d.depthwise_conv1d.weight",
+                                               {kAudHidden, 1U, kAudConvK}, s + 15U));
+            tensors.push_back(
+                make_bf16_tensor(p + "lconv1d.conv_norm.weight", {kAudHidden}, s + 16U));
+            append_synthetic_audio_clipped_linear(tensors, p + "lconv1d.linear_end", kAudHidden,
+                                                  kAudHidden, s + 17U);
+            add_ffn("feed_forward2", s + 20U);
+            tensors.push_back(make_bf16_tensor(p + "norm_out.weight", {kAudHidden}, s + 25U));
+        }
+    }
+
+    return tensors;
+}
+
+inline void write_synthetic_embedding_gemma2_checkpoint(const std::filesystem::path& dir,
+                                                        std::span<const SyntheticTensor> tensors,
+                                                        bool include_vision = true,
+                                                        bool include_audio = true) {
+    std::filesystem::create_directories(dir / "1_Pooling");
+
+    nlohmann::json config{
+        {"model_type", "embedding_gemma2"},
+        {"architectures", nlohmann::json::array({"EmbeddingGemma2Model"})},
+        {"boi_token_id", 255999},
+        {"image_token_id", 258880},
+        {"eoi_token_id", 258882},
+        {"boa_token_id", 256000},
+        {"audio_token_id", 258881},
+        {"eoa_token_index", 258883},
+        {"vision_soft_tokens_per_image", 32},
+        {"text_config",
+         {
+             {"model_type", "embedding_gemma2_text"},
+             {"vocab_size", 64},
+             {"hidden_size", 128},
+             {"hidden_size_per_layer_input", 128},
+             {"intermediate_size", 256},
+             {"embedding_dim", 768},
+             {"num_hidden_layers", 2},
+             {"num_attention_heads", 4},
+             {"num_key_value_heads", 2},
+             {"head_dim", 64},
+             {"max_position_embeddings", 8192},
+             {"sliding_window", 512},
+             {"layer_types", nlohmann::json::array({"sliding_attention", "full_attention"})},
+             {"per_layer_config",
+              {
+                  {"01", {{"head_dim", 128}, {"num_key_value_heads", 1}}},
+              }},
+         }},
+    };
+    if (include_vision) {
+        config["vision_config"] = {
+            {"num_hidden_layers", 2},
+            {"hidden_size", 64},
+            {"num_attention_heads", 4},
+            {"num_key_value_heads", 4},
+            {"head_dim", 16},
+            {"intermediate_size", 128},
+            {"patch_size", 4},
+            {"pooling_kernel_size", 2},
+            {"position_embedding_size", 128},
+            {"default_output_length", 32},
+            {"rms_norm_eps", 1.0e-6},
+            {"standardize", false},
+            {"use_clipped_linears", false},
+            {"rope_parameters", {{"rope_type", "default"}, {"rope_theta", 100.0}}},
+        };
+    }
+    if (include_audio) {
+        config["audio_config"] = {
+            {"num_hidden_layers", 2},
+            {"hidden_size", 64},
+            {"num_attention_heads", 4},
+            {"intermediate_size", 128},
+            {"output_proj_dims", 96},
+            {"conv_kernel_size", 5},
+            {"subsampling_conv_channels", nlohmann::json::array({8, 4})},
+            {"attention_chunk_size", 12},
+            {"attention_context_left", 13},
+            {"attention_context_right", 0},
+            {"attention_logit_cap", 50.0},
+            {"attention_invalid_logits_value", -1.0e9},
+            {"gradient_clipping", 1.0e10},
+            {"residual_weight", 0.5},
+            {"rms_norm_eps", 1.0e-6},
+            {"use_clipped_linears", true},
+        };
+    }
+    write_text_file(dir / "config.json", config.dump(2));
+
+    const nlohmann::json proc_cfg{
+        {"audio_ms_per_token", 40},
+        {"feature_extractor",
+         {
+             {"sampling_rate", 16000},
+             {"feature_size", 32},
+             {"frame_length", 320},
+             {"hop_length", 160},
+             {"fft_length", 512},
+         }},
+    };
+    write_text_file(dir / "processor_config.json", proc_cfg.dump(2));
+
+    const nlohmann::json st_cfg{
+        {"prompts",
+         {
+             {"query", "task: search result | query: "},
+             {"document", "title: none | text: "},
+         }},
+    };
+    write_text_file(dir / "config_sentence_transformers.json", st_cfg.dump(2));
+    write_text_file(dir / "1_Pooling" / "config.json",
+                    nlohmann::json({{"pooling_mode", "mean"}, {"include_prompt", true}}).dump(2));
+
+    write_text_file(
+        dir / "tokenizer.json",
+        R"({"version":"1.0","model":{"type":"BPE","vocab":{"<pad>":0,"<eos>":1,"<bos>":2,"▁hello":3}},"added_tokens":[{"id":0,"content":"<pad>","special":true},{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<bos>","special":true}]})");
+    write_text_file(dir / "tokenizer_config.json", R"({"bos_token":"<bos>","eos_token":"<eos>"})");
+    write_safetensors_file(dir / "model.safetensors", tensors);
+}
+
 } // namespace warp

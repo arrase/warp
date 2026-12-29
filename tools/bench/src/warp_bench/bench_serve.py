@@ -111,6 +111,26 @@ L3_PPLX_VALID_CASES = (
 L3_PPLX_COEXIST_CASE = "coexist_12b_pplx"
 L3_PPLX_ALL_CASES = (*L3_PPLX_VALID_CASES, L3_PPLX_COEXIST_CASE)
 
+EMBEDDING_GEMMA2_MODEL_ID = "embeddinggemma-2:latest"
+L3_EMBGEMMA2_VALID_CASES = (
+    "embed_text_b1_s32_float",
+    "embed_text_b1_s32_b64",
+    "embed_text_b64_s64",
+    "embed_image_single",
+    "embed_audio_30s",
+    "embed_trimodal",
+    "rerank_dense_16",
+)
+L3_EMBGEMMA2_COEXIST_12B_CASE = "coexist_12b_embgemma2"
+L3_EMBGEMMA2_COEXIST_26B_CASE = "coexist_26b_embgemma2"
+L3_EMBGEMMA2_HYBRID_RERANK_CASE = "rerank_hybrid_16"
+L3_EMBGEMMA2_EXTRA_CASES = (
+    L3_EMBGEMMA2_COEXIST_12B_CASE,
+    L3_EMBGEMMA2_COEXIST_26B_CASE,
+    L3_EMBGEMMA2_HYBRID_RERANK_CASE,
+)
+L3_EMBGEMMA2_ALL_CASES = (*L3_EMBGEMMA2_VALID_CASES, *L3_EMBGEMMA2_EXTRA_CASES)
+
 L3_DECODE_OVERHEAD_LIMIT_PCT = 2.0
 L3_TTFT_OVERHEAD_LIMIT_MS = 1.5
 
@@ -162,6 +182,84 @@ _BYTE_SIZE_RE = re.compile(r"^\d+(?:[kmg]ib)?$", re.IGNORECASE)
 _UNIT_TOK_S = "tok/s"
 _UNIT_REQ_S = "req/s"
 _UNIT_Q_S = "q/s"
+_UNIT_EMB_S = "emb/s"
+_EMBGEMMA2_P0_ULTRA_SLA_MS = 2.5
+_EMBGEMMA2_DEFAULT_DIM = 768
+_EMBGEMMA2_RERANK_DIM = 256
+_EMBGEMMA2_B64_BATCH = 64
+_EMBGEMMA2_SHORT_WORDS = 16
+_EMBGEMMA2_BATCH_WORDS = 48
+_EMBGEMMA2_TRIMODAL_AUDIO_S = 1.0
+_EMBGEMMA2_RERANK_DOC_COUNT = 16
+_EMBGEMMA2_HYBRID_TOP_N = 3
+_EMBGEMMA2_HYBRID_OVERFETCH_FACTOR = 3
+_RERANK_QUERY = "How do GPU green contexts and intra-layer preemption isolate P0-Ultra embedding latency from chat?"
+_RERANK_DOCUMENTS: tuple[str, ...] = (
+    (
+        "NVIDIA CUDA Green Contexts partition GPU streaming multiprocessors into isolated execution pools so "
+        "low-latency Pipeline B embeddings run without head-of-line blocking from Pipeline A autoregressive decoding."
+    ),
+    (
+        "On GPUs with fewer than 64 streaming multiprocessors, intra-layer cooperative preemption yields Pipeline A "
+        "between segmented decode graphlets so P0-Ultra B=1 embedding requests complete under 2 ms."
+    ),
+    (
+        "Matryoshka Representation Learning slices 768-dimensional embeddings to 256 dimensions followed by L2 "
+        "re-normalization for fast dense pre-filtering before cross-encoder reranking."
+    ),
+    (
+        "Two-stage hybrid reranking runs Pipeline B dense cosine retrieval with 3x overfetch and rescores the top "
+        "candidates on Pipeline A using a non-saturating cross-encoder logit margin."
+    ),
+    (
+        "CUDA Graphs capture fixed-shape B=1 embedding forward passes after cuBLASLt workspace preparation to remove "
+        "per-kernel host launch overhead."
+    ),
+    (
+        "UsmConformerAudio processes 128-bin mel spectrograms through two stride-2 convolutions and twelve Macaron "
+        "Conformer blocks with causal-left 12x24 local attention."
+    ),
+    (
+        "Per-layer embeddings project input representations into every transformer layer and gate residual updates "
+        "with GeGLU activations scaled by a learnable layer scalar."
+    ),
+    (
+        "Two-level CUDA Virtual Memory Management reserves contiguous virtual arenas and dynamically maps 2 MiB "
+        "physical pages from a shared reservoir without fragmentation."
+    ),
+    (
+        "Sourdough bread fermentation develops complex organic acids when levain is retarded overnight at four "
+        "degrees Celsius before baking in a preheated cast-iron Dutch oven."
+    ),
+    (
+        "Botanical pruning of dormant apple orchards during late winter opens the canopy to sunlight and improves "
+        "air circulation across fruiting spurs."
+    ),
+    (
+        "Medieval maritime charts known as portolans used networks of rhumb lines radiating from compass roses to "
+        "guide Mediterranean coastal navigation."
+    ),
+    (
+        "Baroque harpsichord tuning systems such as Werckmeister III tempered fifths unevenly so each musical key "
+        "retained a distinct harmonic color."
+    ),
+    (
+        "Alpine glaciers carve U-shaped valleys and deposit unsorted terminal moraines as ice advances and retreats "
+        "across bedrock ridges."
+    ),
+    (
+        "Traditional indigo vat dyeing reduces insoluble blue pigment in an alkaline bath before atmospheric oxygen "
+        "oxidizes the dye onto cotton fibers."
+    ),
+    (
+        "Origami tessellations fold periodic geometric crease patterns from a single uncut sheet of paper using "
+        "alternating mountain and valley folds."
+    ),
+    (
+        "Tidal salt marshes buffer coastal storm surges and provide nursery habitats for juvenile crustaceans and "
+        "migratory shorebirds."
+    ),
+)
 _PPLX_SHORT_SLA_32G_MS = 3.0
 _PPLX_SHORT_SLA_HIGH_BW_MS = 9.0
 _PPLX_SHORT_SLA_5060TI_MS = 12.0
@@ -529,11 +627,37 @@ class Phase16CaseMetrics:
 
 
 @dataclass(frozen=True)
+class PipeBMetricsSnapshot:
+    embed_requests_total: float = 0.0
+    embed_items_total: float = 0.0
+    embed_graph_launches_total: float = 0.0
+    embed_eager_launches_total: float = 0.0
+    pipe_a_preempt_yields_total: float = 0.0
+    green_ctx_active: int = 0
+    green_ctx_p0_sms: int = 0
+    green_ctx_backfill_sms: int = 0
+    pinned_ram_peak_bytes: float = 0.0
+
+
+@dataclass(frozen=True)
+class PipeBCaseMetrics:
+    embed_requests: int = 0
+    embed_items: int = 0
+    embed_graph_launches: int = 0
+    embed_eager_launches: int = 0
+    pipe_a_preempt_yields: int = 0
+    green_ctx_active: int = 0
+    green_ctx_p0_sms: int = 0
+    green_ctx_backfill_sms: int = 0
+
+
+@dataclass(frozen=True)
 class ServeBenchConfig:
     url: str | None = None
     warp_bin: Path | None = None
     model_path: Path | None = None
     extra_model_paths: tuple[Path, ...] = ()
+    coexist_model_id: str | None = None
     bind: str = "127.0.0.1"
     port: int = 8080
     api_key: str | None = None
@@ -577,6 +701,9 @@ class _RunContext:
     vram_usable_mib: float = 0.0
     sm_count: int = 0
     coexist_chat_model_id: str = DEFAULT_L2_MODEL_ID
+    coexist_classify_model_id: str = PPLX_DECIDER_MODEL_ID
+    coexist_model_override: str | None = None
+    coexist_models: tuple[str, ...] = ()
     nonce_counter: int = 1
     extra_body: dict[str, Any] = field(default_factory=dict)
 
@@ -612,14 +739,45 @@ def compute_stats(samples: list[float]) -> BenchStats:
     )
 
 
+def is_embedding_gemma2_model(model_id: str | None) -> bool:
+    """Return True if model_id refers to embeddinggemma-2 (normalized)."""
+    if not model_id:
+        return False
+    normalized = model_id.strip().lower()
+    return normalized in (EMBEDDING_GEMMA2_MODEL_ID, "embeddinggemma-2") or normalized.startswith("embeddinggemma-2:")
+
+
+def _default_embgemma2_cases(
+    *,
+    has_extra_models: bool,
+    coexist_models: tuple[str, ...],
+) -> tuple[str, ...]:
+    cases = list(L3_EMBGEMMA2_VALID_CASES)
+    if coexist_models:
+        if any(mid == DEFAULT_L2_MODEL_ID for mid in coexist_models):
+            cases.append(L3_EMBGEMMA2_COEXIST_12B_CASE)
+        if any(mid == GEMMA4_26B_MODEL_ID for mid in coexist_models):
+            cases.append(L3_EMBGEMMA2_COEXIST_26B_CASE)
+        if any(mid == PPLX_DECIDER_MODEL_ID for mid in coexist_models):
+            cases.append(L3_EMBGEMMA2_HYBRID_RERANK_CASE)
+        if len(cases) == len(L3_EMBGEMMA2_VALID_CASES) and has_extra_models:
+            cases.append(L3_EMBGEMMA2_COEXIST_12B_CASE)
+    elif has_extra_models:
+        cases.append(L3_EMBGEMMA2_COEXIST_12B_CASE)
+    return tuple(cases)
+
+
 def default_l3_cases(
     model_id: str | None,
     *,
     has_extra_models: bool = False,
+    coexist_models: tuple[str, ...] = (),
     speculative: str | None = None,
     include_vision: bool = True,
 ) -> tuple[str, ...]:
     """Return the default L3 case list for a target model."""
+    if is_embedding_gemma2_model(model_id):
+        return _default_embgemma2_cases(has_extra_models=has_extra_models, coexist_models=coexist_models)
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES if has_extra_models else L3_PPLX_VALID_CASES
     if model_id == GEMMA4_26B_MODEL_ID:
@@ -636,6 +794,8 @@ def default_l3_cases(
 
 
 def _valid_cases_for_model(model_id: str | None) -> tuple[str, ...]:
+    if is_embedding_gemma2_model(model_id):
+        return L3_EMBGEMMA2_ALL_CASES
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES
     if model_id == GEMMA4_26B_MODEL_ID:
@@ -1294,6 +1454,71 @@ def build_phase16_case_extras(
 async def scrape_phase16_metrics(client: KeepAliveHttpClient, *, model_id: str | None = None) -> Phase16MetricsSnapshot:
     """Fetch GET /metrics and parse Phase 16 speculative and MoE counters/gauges."""
     return parse_phase16_metrics(await scrape_prometheus_text(client), model_id=model_id)
+
+
+def parse_pipe_b_metrics(prom_text: str) -> PipeBMetricsSnapshot:
+    """Parse all 8 Phase 20 Pipeline B and Green Context Prometheus metrics from GET /metrics."""
+    if not prom_text:
+        return PipeBMetricsSnapshot()
+    prom = parse_prometheus_metrics(prom_text)
+    return PipeBMetricsSnapshot(
+        embed_requests_total=prom.get("warp_embed_requests_total", 0.0),
+        embed_items_total=prom.get("warp_embed_items_total", 0.0),
+        embed_graph_launches_total=prom.get("warp_embed_graph_launches_total", 0.0),
+        embed_eager_launches_total=prom.get("warp_embed_eager_launches_total", 0.0),
+        pipe_a_preempt_yields_total=prom.get("warp_pipe_a_preempt_yields_total", 0.0),
+        green_ctx_active=round(prom.get("warp_green_ctx_active", 0.0)),
+        green_ctx_p0_sms=round(prom.get("warp_green_ctx_p0_sms", 0.0)),
+        green_ctx_backfill_sms=round(prom.get("warp_green_ctx_backfill_sms", 0.0)),
+        pinned_ram_peak_bytes=_extract_metric_by_suffix(prom, "pinned_ram_peak_bytes"),
+    )
+
+
+def compute_pipe_b_metrics_delta(
+    before: PipeBMetricsSnapshot,
+    after: PipeBMetricsSnapshot,
+) -> PipeBCaseMetrics:
+    """Compute per-case Pipeline B counter deltas and Green Context gauge snapshot."""
+    return PipeBCaseMetrics(
+        embed_requests=max(0, round(after.embed_requests_total - before.embed_requests_total)),
+        embed_items=max(0, round(after.embed_items_total - before.embed_items_total)),
+        embed_graph_launches=max(0, round(after.embed_graph_launches_total - before.embed_graph_launches_total)),
+        embed_eager_launches=max(0, round(after.embed_eager_launches_total - before.embed_eager_launches_total)),
+        pipe_a_preempt_yields=max(0, round(after.pipe_a_preempt_yields_total - before.pipe_a_preempt_yields_total)),
+        green_ctx_active=after.green_ctx_active,
+        green_ctx_p0_sms=after.green_ctx_p0_sms,
+        green_ctx_backfill_sms=after.green_ctx_backfill_sms,
+    )
+
+
+def build_pipe_b_case_extras(
+    delta: PipeBCaseMetrics,
+    *,
+    vram_peak_mib: float,
+    rss_peak_mib: float,
+    vm_lck_peak_mib: float = 0.0,
+    pipe_a_decode_tok_s: float | None = None,
+) -> dict[str, int | float]:
+    """Build L3 case 'extras' dictionary for Pipeline B embedding, rerank, and coexistence cases."""
+    extras: dict[str, int | float] = {
+        "embed_eager_launches": delta.embed_eager_launches,
+        "embed_graph_launches": delta.embed_graph_launches,
+        "embed_items": delta.embed_items,
+        "embed_requests": delta.embed_requests,
+        "green_ctx_active": delta.green_ctx_active,
+        "pipe_a_preempt_yields": delta.pipe_a_preempt_yields,
+        "rss_peak_mib": rss_peak_mib,
+        "vram_peak_mib": vram_peak_mib,
+    }
+    if delta.green_ctx_p0_sms > 0:
+        extras["green_ctx_p0_sms"] = delta.green_ctx_p0_sms
+    if delta.green_ctx_backfill_sms > 0:
+        extras["green_ctx_backfill_sms"] = delta.green_ctx_backfill_sms
+    if vm_lck_peak_mib > 0.0:
+        extras["vm_lck_peak_mib"] = vm_lck_peak_mib
+    if pipe_a_decode_tok_s is not None:
+        extras["pipe_a_decode_tok_s"] = pipe_a_decode_tok_s
+    return extras
 
 
 def read_warp_header_sha256(warp_path: Path) -> str | None:
@@ -2270,6 +2495,23 @@ def _build_multimodal_payload(
     )
 
 
+_MULTIMODAL_MODEL_MIB_METRICS: tuple[tuple[str, str], ...] = (
+    ("warp_model_vram_vision_bytes", "vram_vision_mib"),
+    ("warp_model_pinned_vision_bytes", "pinned_vision_mib"),
+    ("warp_model_vram_audio_bytes", "vram_audio_mib"),
+    ("warp_model_pinned_audio_bytes", "pinned_audio_mib"),
+)
+
+
+def _collect_multimodal_model_mib(prom_text: str, model_id: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for prom_metric, field_name in _MULTIMODAL_MODEL_MIB_METRICS:
+        value = parse_prometheus_model_metric(prom_text, prom_metric, model_id)
+        if value is not None and value > 0.0:
+            out[field_name] = value / _BYTES_PER_MIB
+    return out
+
+
 def _merge_multimodal_telemetry_extras(
     extras: dict[str, int | float] | None,
     prom_before_text: str,
@@ -2315,14 +2557,7 @@ def _merge_multimodal_telemetry_extras(
     if borrow_us_d > 0.0:
         merged["encoder_borrow_ms"] = borrow_us_d / 1000.0
 
-    vram_vis = parse_prometheus_model_metric(prom_after_text, "warp_model_vram_vision_bytes", model_id)
-    if vram_vis is not None and vram_vis > 0.0:
-        merged["vram_vision_mib"] = vram_vis / _BYTES_PER_MIB
-
-    pinned_vis = parse_prometheus_model_metric(prom_after_text, "warp_model_pinned_vision_bytes", model_id)
-    if pinned_vis is not None and pinned_vis > 0.0:
-        merged["pinned_vision_mib"] = pinned_vis / _BYTES_PER_MIB
-
+    merged.update(_collect_multimodal_model_mib(prom_after_text, model_id))
     return merged or None
 
 
@@ -2460,6 +2695,14 @@ def _evaluate_overhead_row(
     return row, violation
 
 
+_L3_TO_L2_OVERHEAD_ALIASES: dict[str, str] = {
+    "l3_embed_text_b1_s32_float_ms": "l2_embed_text_b1_s32_ms",
+    "l3_embed_text_b1_s32_b64_ms": "l2_embed_text_b1_s32_ms",
+    "l3_embed_image_single_ms": "l2_embed_image_1img_ms",
+    "l3_embed_trimodal_ms": "l2_embed_trimodal_e2e_ms",
+}
+
+
 def render_l3_vs_l2_overhead(l2_doc: dict[str, Any], l3_doc: dict[str, Any]) -> tuple[str, list[str]]:
     """Compare L3 serving results against L2 C-ABI baseline and check Rust host overhead gates."""
     l2_by_id = {c["id"]: c for c in l2_doc.get("cases", ()) if isinstance(c, dict) and isinstance(c.get("id"), str)}
@@ -2476,7 +2719,8 @@ def render_l3_vs_l2_overhead(l2_doc: dict[str, Any], l3_doc: dict[str, Any]) -> 
             continue
         l3_id = str(l3_case["id"])
         suffix = l3_id.removeprefix("l3_")
-        l2_case = l2_by_id.get(f"l2_{suffix}")
+        l2_key = _L3_TO_L2_OVERHEAD_ALIASES.get(l3_id, f"l2_{suffix}")
+        l2_case = l2_by_id.get(l2_key)
         if l2_case is None:
             continue
         row, violation = _evaluate_overhead_row(l3_id, suffix, l2_case, l3_case)
@@ -2493,6 +2737,19 @@ def render_l3_vs_l2_overhead(l2_doc: dict[str, Any], l3_doc: dict[str, Any]) -> 
     return "\n".join(rows), violations
 
 
+def _validate_serve_cases(config: ServeBenchConfig) -> None:
+    if config.cases is None:
+        return
+    if not config.cases or any(not tok.strip() for tok in config.cases):
+        raise ValueError("--cases must not contain empty entries")
+    if config.warp_bin is None or config.extra_model_paths:
+        return
+    coexist_requiring_extra = (L3_PPLX_COEXIST_CASE, *L3_EMBGEMMA2_EXTRA_CASES)
+    for case_name in config.cases:
+        if case_name in coexist_requiring_extra:
+            raise ValueError(f"--cases {case_name!r} with --warp-bin requires --extra-model-path")
+
+
 def _validate_serve_flags(config: ServeBenchConfig) -> None:
     if config.speculative is not None and config.speculative not in SPECULATIVE_MODES:
         valid = ", ".join(SPECULATIVE_MODES)
@@ -2501,11 +2758,7 @@ def _validate_serve_flags(config: ServeBenchConfig) -> None:
         raise ValueError(
             f"invalid --moe-vram-budget {config.moe_vram_budget!r} (expected integer bytes or KiB/MiB/GiB)"
         )
-    if config.cases is not None:
-        if not config.cases or any(not tok.strip() for tok in config.cases):
-            raise ValueError("--cases must not contain empty entries")
-        if config.warp_bin is not None and L3_PPLX_COEXIST_CASE in config.cases and not config.extra_model_paths:
-            raise ValueError(f"--cases {L3_PPLX_COEXIST_CASE!r} with --warp-bin requires --extra-model-path")
+    _validate_serve_cases(config)
 
 
 def _validate_serve_config(config: ServeBenchConfig) -> None:
@@ -2522,7 +2775,8 @@ def _validate_serve_config(config: ServeBenchConfig) -> None:
     _validate_serve_flags(config)
 
 
-def _build_classify_short_noul_payload(model_id: str) -> dict[str, Any]:
+def build_classify_short_noul_payload(model_id: str) -> dict[str, Any]:
+    """Build a short P0-System1 /v1/classify noul request payload."""
     return {
         "model": model_id,
         "mode": "separate",
@@ -2534,6 +2788,10 @@ def _build_classify_short_noul_payload(model_id: str) -> dict[str, Any]:
             }
         },
     }
+
+
+def _build_classify_short_noul_payload(model_id: str) -> dict[str, Any]:
+    return build_classify_short_noul_payload(model_id)
 
 
 def _build_classify_choice_4_payload(model_id: str) -> dict[str, Any]:
@@ -2938,9 +3196,650 @@ async def _execute_pplx_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -
     return cases_out
 
 
+def _make_embed_text(*, words_count: int, nonce: int, item_idx: int = 0) -> str:
+    n_words = len(_PROMPT_WORDS)
+    stride = 5 + ((nonce + item_idx) % 7)
+    offset = (nonce * 11 + item_idx * 17) % n_words
+    body = " ".join(_PROMPT_WORDS[(offset + i * stride) % n_words] for i in range(words_count))
+    return f"Embed item {nonce:06d}-{item_idx:02d}: {body}."
+
+
+def build_embed_short_text_payload(
+    model_id: str,
+    *,
+    encoding_format: str = "base64",
+    dimensions: int = _EMBGEMMA2_DEFAULT_DIM,
+    nonce: int = 1,
+) -> dict[str, Any]:
+    """Build a B=1 ~32-token POST /v1/embeddings payload."""
+    return {
+        "model": model_id,
+        "input": _make_embed_text(words_count=_EMBGEMMA2_SHORT_WORDS, nonce=nonce),
+        "encoding_format": encoding_format,
+        "dimensions": dimensions,
+    }
+
+
+def build_embed_batch_text_payload(
+    model_id: str,
+    *,
+    batch_size: int = _EMBGEMMA2_B64_BATCH,
+    encoding_format: str = "base64",
+    dimensions: int = _EMBGEMMA2_DEFAULT_DIM,
+    nonce: int = 1,
+) -> dict[str, Any]:
+    """Build a batched ~64-token-per-item POST /v1/embeddings payload."""
+    return {
+        "model": model_id,
+        "input": [
+            _make_embed_text(words_count=_EMBGEMMA2_BATCH_WORDS, nonce=nonce, item_idx=idx) for idx in range(batch_size)
+        ],
+        "encoding_format": encoding_format,
+        "dimensions": dimensions,
+    }
+
+
+def build_embed_image_payload(
+    model_id: str,
+    *,
+    image_size: int = _VISION_IMAGE_SIZE,
+    encoding_format: str = "base64",
+    dimensions: int = _EMBGEMMA2_DEFAULT_DIM,
+    seed: int = 1,
+) -> dict[str, Any]:
+    """Build a single-image multimodal POST /v1/embeddings payload."""
+    return {
+        "model": model_id,
+        "input": {
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": make_deterministic_png_data_uri(image_size, image_size, seed=seed)},
+                }
+            ]
+        },
+        "encoding_format": encoding_format,
+        "dimensions": dimensions,
+    }
+
+
+def build_embed_audio_payload(
+    model_id: str,
+    *,
+    duration_s: float = _WAV_DEFAULT_DURATION_S,
+    encoding_format: str = "base64",
+    dimensions: int = _EMBGEMMA2_DEFAULT_DIM,
+    seed: int = 1,
+) -> dict[str, Any]:
+    """Build a single-audio multimodal POST /v1/embeddings payload."""
+    return {
+        "model": model_id,
+        "input": {
+            "content": [
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": make_deterministic_wav_base64(duration_s, sample_rate=_WAV_SAMPLE_RATE, seed=seed),
+                        "format": "wav",
+                    },
+                }
+            ]
+        },
+        "encoding_format": encoding_format,
+        "dimensions": dimensions,
+    }
+
+
+def build_embed_trimodal_payload(
+    model_id: str,
+    *,
+    audio_duration_s: float = _EMBGEMMA2_TRIMODAL_AUDIO_S,
+    encoding_format: str = "base64",
+    dimensions: int = _EMBGEMMA2_DEFAULT_DIM,
+    seed: int = 1,
+) -> dict[str, Any]:
+    """Build an interleaved text + PNG + WAV trimodal POST /v1/embeddings payload."""
+    return {
+        "model": model_id,
+        "input": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        f"Trimodal embedding query #{seed:06d}: describe visual scene geometry and acoustic tone."
+                    ),
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": make_deterministic_png_data_uri(_VISION_IMAGE_SIZE, _VISION_IMAGE_SIZE, seed=seed)
+                    },
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": make_deterministic_wav_base64(
+                            audio_duration_s, sample_rate=_WAV_SAMPLE_RATE, seed=seed
+                        ),
+                        "format": "wav",
+                    },
+                },
+            ]
+        },
+        "encoding_format": encoding_format,
+        "dimensions": dimensions,
+    }
+
+
+def build_rerank_payload(
+    model_id: str,
+    *,
+    mode: str,
+    dimensions: int = _EMBGEMMA2_RERANK_DIM,
+    top_n: int | None = None,
+    cross_encoder_model: str | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic 16-document POST /v1/rerank request payload."""
+    docs = [_RERANK_DOCUMENTS[idx % len(_RERANK_DOCUMENTS)] for idx in range(_EMBGEMMA2_RERANK_DOC_COUNT)]
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "query": _RERANK_QUERY,
+        "documents": docs,
+        "mode": mode,
+        "dimensions": dimensions,
+        "return_documents": False,
+    }
+    if top_n is not None:
+        payload["top_n"] = top_n
+        if mode == "hybrid":
+            payload["pre_filter_k"] = min(_EMBGEMMA2_RERANK_DOC_COUNT, top_n * _EMBGEMMA2_HYBRID_OVERFETCH_FACTOR)
+    if cross_encoder_model is not None:
+        payload["cross_encoder_model"] = cross_encoder_model
+    return payload
+
+
+async def _send_embeddings(
+    client: KeepAliveHttpClient,
+    payload: dict[str, Any],
+    *,
+    expected_count: int,
+) -> float:
+    elapsed_ms, status_code, body = await client.post_json("/v1/embeddings", payload)
+    if status_code != _HTTP_OK:
+        detail = body if isinstance(body, str) else json.dumps(body)
+        raise HttpStatusError(status_code, detail)
+    if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+        raise ValueError("/v1/embeddings response must be a JSON object with a 'data' list")
+    if len(body["data"]) != expected_count:
+        raise ValueError(f"/v1/embeddings returned {len(body['data'])} items, expected {expected_count}")
+    return elapsed_ms
+
+
+async def _send_rerank(client: KeepAliveHttpClient, payload: dict[str, Any]) -> float:
+    elapsed_ms, status_code, body = await client.post_json("/v1/rerank", payload)
+    if status_code != _HTTP_OK:
+        detail = body if isinstance(body, str) else json.dumps(body)
+        raise HttpStatusError(status_code, detail)
+    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+        raise ValueError("/v1/rerank response must be a JSON object with a 'results' list")
+    return elapsed_ms
+
+
+def _compute_slot_decode_tok_s(slot_metrics: list[StreamMetrics]) -> float:
+    total_dec_toks = 0.0
+    total_dec_sec = 0.0
+    for item in slot_metrics:
+        toks = _effective_completion_tokens(item)
+        if toks >= _MIN_DECODE_TOKENS and item.first_token_ns > 0 and item.last_token_ns > item.first_token_ns:
+            total_dec_toks += float(toks - 1)
+            total_dec_sec += (item.last_token_ns - item.first_token_ns) / 1e9
+    if total_dec_toks > 0.0 and total_dec_sec > 0.0:
+        return total_dec_toks / total_dec_sec
+    if not slot_metrics:
+        return 0.0
+    rates = [compute_batch_decode_tok_s([item]) for item in slot_metrics]
+    return sum(rates) / float(len(rates))
+
+
+def compute_saturation_decode_tok_s(slot_results: list[list[StreamMetrics]]) -> float:
+    """Compute aggregate Pipeline A decode tok/s across B concurrent sequential saturation workers."""
+    return sum(_compute_slot_decode_tok_s(slot_metrics) for slot_metrics in slot_results)
+
+
+@dataclass(frozen=True)
+class _EmbedLatencySpec:
+    case_id: str
+    metric: str
+    make_payload: Callable[[int], dict[str, Any]]
+    sla_limit: float | None = None
+    is_short: bool = False
+
+
+async def _run_embed_latency_case(ctx: _RunContext, spec: _EmbedLatencySpec) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    effective_passes = (
+        max(ctx.passes, _PPLX_MIN_SHORT_PASSES)
+        if spec.is_short and ctx.passes >= _PPLX_DEFAULT_PASSES_THRESHOLD
+        else ctx.passes
+    )
+    for _ in range(ctx.warmup):
+        await _send_embeddings(ctx.client, spec.make_payload(ctx.next_nonce()), expected_count=1)
+
+    pass_payloads = [spec.make_payload(ctx.next_nonce()) for _ in range(effective_passes)]
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    pb_before = parse_pipe_b_metrics(prom_before_text)
+
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        lat_samples = [await _send_embeddings(ctx.client, payload, expected_count=1) for payload in pass_payloads]
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    pb_after = parse_pipe_b_metrics(prom_after_text)
+    delta = compute_pipe_b_metrics_delta(pb_before, pb_after)
+    pinned_mib = pb_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    extras = build_pipe_b_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+    )
+    merged_extras = _merge_multimodal_telemetry_extras(
+        extras,
+        prom_before_text,
+        prom_after_text,
+        model_id=ctx.model_id,
+        passes=effective_passes,
+    )
+    return [
+        _make_l3_case(
+            case_id=spec.case_id,
+            metric=spec.metric,
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(lat_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            sla_limit=spec.sla_limit,
+            extras=merged_extras,
+        )
+    ]
+
+
+async def _run_embed_batch_throughput_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    for _ in range(ctx.warmup):
+        warmup_payload = build_embed_batch_text_payload(ctx.model_id, nonce=ctx.next_nonce())
+        await _send_embeddings(ctx.client, warmup_payload, expected_count=_EMBGEMMA2_B64_BATCH)
+
+    pass_payloads = [build_embed_batch_text_payload(ctx.model_id, nonce=ctx.next_nonce()) for _ in range(ctx.passes)]
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    pb_before = parse_pipe_b_metrics(prom_before_text)
+
+    emb_s_samples: list[float] = []
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for payload in pass_payloads:
+            elapsed_ms = await _send_embeddings(ctx.client, payload, expected_count=_EMBGEMMA2_B64_BATCH)
+            emb_s_samples.append((float(_EMBGEMMA2_B64_BATCH) * 1000.0) / max(elapsed_ms, _MIN_OVERHEAD_BASE))
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    pb_after = parse_pipe_b_metrics(prom_after_text)
+    delta = compute_pipe_b_metrics_delta(pb_before, pb_after)
+    pinned_mib = pb_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    extras = build_pipe_b_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+    )
+    return [
+        _make_l3_case(
+            case_id="l3_embed_text_b64_s64_emb_s",
+            metric="embed_throughput",
+            unit=_UNIT_EMB_S,
+            direction="higher_is_better",
+            stats=compute_stats(emb_s_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
+        )
+    ]
+
+
+async def _run_rerank_case(ctx: _RunContext, *, hybrid: bool) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    if hybrid:
+        case_id = "l3_rerank_hybrid_16_ms"
+        metric = "rerank_hybrid_latency"
+        payload = build_rerank_payload(
+            ctx.model_id,
+            mode="hybrid",
+            dimensions=_EMBGEMMA2_RERANK_DIM,
+            top_n=_EMBGEMMA2_HYBRID_TOP_N,
+            cross_encoder_model=ctx.coexist_classify_model_id,
+        )
+    else:
+        case_id = "l3_rerank_dense_16_ms"
+        metric = "rerank_dense_latency"
+        payload = build_rerank_payload(
+            ctx.model_id,
+            mode="dense",
+            dimensions=_EMBGEMMA2_RERANK_DIM,
+        )
+
+    for _ in range(ctx.warmup):
+        await _send_rerank(ctx.client, payload)
+
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    pb_before = parse_pipe_b_metrics(prom_before_text)
+
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        lat_samples = [await _send_rerank(ctx.client, payload) for _ in range(ctx.passes)]
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    pb_after = parse_pipe_b_metrics(prom_after_text)
+    delta = compute_pipe_b_metrics_delta(pb_before, pb_after)
+    pinned_mib = pb_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    lat_stats = compute_stats(lat_samples)
+    extras = build_pipe_b_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+    )
+    extras["rerank_docs_s"] = (float(_EMBGEMMA2_RERANK_DOC_COUNT) * 1000.0) / max(lat_stats.p50, _MIN_OVERHEAD_BASE)
+    return [
+        _make_l3_case(
+            case_id=case_id,
+            metric=metric,
+            unit="ms",
+            direction="lower_is_better",
+            stats=lat_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
+        )
+    ]
+
+
+async def _run_background_chat_saturation(
+    ctx: _RunContext,
+    *,
+    chat_model_id: str,
+    first_token_event: asyncio.Event,
+    stop_event: asyncio.Event,
+) -> list[StreamMetrics]:
+    completed: list[StreamMetrics] = []
+    while not stop_event.is_set():
+        payload: dict[str, Any] = {
+            "model": chat_model_id,
+            "messages": [{"role": "user", "content": make_decode_prompt(nonce=ctx.next_nonce(), slot=0)}],
+            "max_tokens": ctx.max_tokens,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        metrics = await ctx.client.stream_chat_completion(
+            payload,
+            first_token_event=first_token_event if not first_token_event.is_set() else None,
+        )
+        completed.append(metrics)
+        if not first_token_event.is_set():
+            first_token_event.set()
+        await asyncio.sleep(0)
+    return completed
+
+
+async def _await_first_token_or_worker_failure(
+    chat_task: asyncio.Task[list[StreamMetrics]],
+    first_token_event: asyncio.Event,
+) -> None:
+    waiter = asyncio.create_task(first_token_event.wait())
+    try:
+        await asyncio.wait((chat_task, waiter), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
+    if chat_task.done():
+        await chat_task
+
+
+async def _run_coexist_embgemma2_case(
+    ctx: _RunContext,
+    *,
+    case_id: str,
+    chat_model_id: str,
+) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(2)
+    effective_passes = (
+        max(ctx.passes, _PPLX_MIN_SHORT_PASSES) if ctx.passes >= _PPLX_DEFAULT_PASSES_THRESHOLD else ctx.passes
+    )
+    for _ in range(ctx.warmup):
+        warmup_payload = build_embed_short_text_payload(ctx.model_id, encoding_format="base64", nonce=ctx.next_nonce())
+        await _send_embeddings(ctx.client, warmup_payload, expected_count=1)
+
+    pass_payloads = [
+        build_embed_short_text_payload(ctx.model_id, encoding_format="base64", nonce=ctx.next_nonce())
+        for _ in range(effective_passes)
+    ]
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    pb_before = parse_pipe_b_metrics(prom_before_text)
+
+    first_token_event = asyncio.Event()
+    stop_event = asyncio.Event()
+    chat_task = asyncio.create_task(
+        _run_background_chat_saturation(
+            ctx,
+            chat_model_id=chat_model_id,
+            first_token_event=first_token_event,
+            stop_event=stop_event,
+        )
+    )
+
+    lat_samples: list[float] = []
+    try:
+        await _await_first_token_or_worker_failure(chat_task, first_token_event)
+        with (
+            VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+            HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+        ):
+            for payload in pass_payloads:
+                if chat_task.done():
+                    await chat_task
+                lat_samples.append(await _send_embeddings(ctx.client, payload, expected_count=1))
+            poll = poller.stop()
+            ram_poll = ram_poller.stop()
+        stop_event.set()
+        chat_metrics = await chat_task
+    except BaseException:
+        stop_event.set()
+        chat_task.cancel()
+        with contextlib.suppress(BaseException):
+            await chat_task
+        raise
+
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    pb_after = parse_pipe_b_metrics(prom_after_text)
+    delta = compute_pipe_b_metrics_delta(pb_before, pb_after)
+    pinned_mib = pb_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    pipe_a_decode_tok_s = compute_saturation_decode_tok_s([chat_metrics])
+    extras = build_pipe_b_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        pipe_a_decode_tok_s=pipe_a_decode_tok_s,
+    )
+    return [
+        _make_l3_case(
+            case_id=case_id,
+            metric="embed_coexist_latency",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(lat_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            sla_limit=_EMBGEMMA2_P0_ULTRA_SLA_MS,
+            extras=extras,
+        )
+    ]
+
+
+def _matches_chat_family(model_id: str, default_chat_model: str) -> bool:
+    lower = model_id.lower()
+    if "26b" in default_chat_model.lower():
+        return "26b" in lower
+    if "12b" in default_chat_model.lower():
+        return "12b" in lower
+    return model_id == default_chat_model
+
+
+def _resolve_embgemma2_coexist_chat_id(
+    ctx: _RunContext,
+    *,
+    default_chat_model: str,
+    both_chat_coexist: bool = False,
+) -> str:
+    override = ctx.coexist_model_override
+    if (
+        override
+        and override != ctx.coexist_classify_model_id
+        and not is_embedding_gemma2_model(override)
+        and (not both_chat_coexist or _matches_chat_family(override, default_chat_model))
+    ):
+        return override
+    if default_chat_model in ctx.coexist_models:
+        return default_chat_model
+    chat_candidates = [
+        mid
+        for mid in ctx.coexist_models
+        if not is_embedding_gemma2_model(mid) and mid != ctx.coexist_classify_model_id and "pplx" not in mid.lower()
+    ]
+    for mid in chat_candidates:
+        if _matches_chat_family(mid, default_chat_model):
+            return mid
+    if not both_chat_coexist and chat_candidates:
+        return chat_candidates[0]
+    return default_chat_model
+
+
+def _resolve_coexist_classify_model_id(
+    config: ServeBenchConfig,
+    effective_cases: tuple[str, ...],
+    coexist_models: tuple[str, ...],
+) -> str:
+    override = config.coexist_model_id
+    has_chat_coexist = any(
+        case in effective_cases
+        for case in (L3_PPLX_COEXIST_CASE, L3_EMBGEMMA2_COEXIST_12B_CASE, L3_EMBGEMMA2_COEXIST_26B_CASE)
+    )
+    if (
+        override
+        and not is_embedding_gemma2_model(override)
+        and (
+            "pplx" in override.lower() or (L3_EMBGEMMA2_HYBRID_RERANK_CASE in effective_cases and not has_chat_coexist)
+        )
+    ):
+        return override
+    for mid in coexist_models:
+        if "pplx" in mid.lower():
+            return mid
+    if L3_EMBGEMMA2_HYBRID_RERANK_CASE in effective_cases and not has_chat_coexist:
+        for mid in coexist_models:
+            if not is_embedding_gemma2_model(mid):
+                return mid
+    return PPLX_DECIDER_MODEL_ID
+
+
+async def _execute_embgemma2_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    latency_specs: dict[str, _EmbedLatencySpec] = {
+        "embed_text_b1_s32_float": _EmbedLatencySpec(
+            case_id="l3_embed_text_b1_s32_float_ms",
+            metric="embed_latency",
+            make_payload=lambda n: build_embed_short_text_payload(ctx.model_id, encoding_format="float", nonce=n),
+            sla_limit=_EMBGEMMA2_P0_ULTRA_SLA_MS,
+            is_short=True,
+        ),
+        "embed_text_b1_s32_b64": _EmbedLatencySpec(
+            case_id="l3_embed_text_b1_s32_b64_ms",
+            metric="embed_latency",
+            make_payload=lambda n: build_embed_short_text_payload(ctx.model_id, encoding_format="base64", nonce=n),
+            sla_limit=_EMBGEMMA2_P0_ULTRA_SLA_MS,
+            is_short=True,
+        ),
+        "embed_image_single": _EmbedLatencySpec(
+            case_id="l3_embed_image_single_ms",
+            metric="embed_image_latency",
+            make_payload=lambda n: build_embed_image_payload(ctx.model_id, seed=n),
+        ),
+        "embed_audio_30s": _EmbedLatencySpec(
+            case_id="l3_embed_audio_30s_ms",
+            metric="embed_audio_latency",
+            make_payload=lambda n: build_embed_audio_payload(ctx.model_id, seed=n),
+        ),
+        "embed_trimodal": _EmbedLatencySpec(
+            case_id="l3_embed_trimodal_ms",
+            metric="embed_trimodal_latency",
+            make_payload=lambda n: build_embed_trimodal_payload(ctx.model_id, seed=n),
+        ),
+    }
+    both_chat_coexist = L3_EMBGEMMA2_COEXIST_12B_CASE in case_keys and L3_EMBGEMMA2_COEXIST_26B_CASE in case_keys
+    cases_out: list[dict[str, Any]] = []
+    for case_key in case_keys:
+        if case_key in latency_specs:
+            cases_out.extend(await _run_embed_latency_case(ctx, latency_specs[case_key]))
+        elif case_key == "embed_text_b64_s64":
+            cases_out.extend(await _run_embed_batch_throughput_case(ctx))
+        elif case_key == "rerank_dense_16":
+            cases_out.extend(await _run_rerank_case(ctx, hybrid=False))
+        elif case_key == L3_EMBGEMMA2_HYBRID_RERANK_CASE:
+            cases_out.extend(await _run_rerank_case(ctx, hybrid=True))
+        elif case_key == L3_EMBGEMMA2_COEXIST_12B_CASE:
+            chat_id = _resolve_embgemma2_coexist_chat_id(
+                ctx, default_chat_model=DEFAULT_L2_MODEL_ID, both_chat_coexist=both_chat_coexist
+            )
+            cases_out.extend(
+                await _run_coexist_embgemma2_case(ctx, case_id="l3_coexist_12b_embgemma2_ms", chat_model_id=chat_id)
+            )
+        elif case_key == L3_EMBGEMMA2_COEXIST_26B_CASE:
+            chat_id = _resolve_embgemma2_coexist_chat_id(
+                ctx, default_chat_model=GEMMA4_26B_MODEL_ID, both_chat_coexist=both_chat_coexist
+            )
+            cases_out.extend(
+                await _run_coexist_embgemma2_case(ctx, case_id="l3_coexist_26b_embgemma2_ms", chat_model_id=chat_id)
+            )
+    return cases_out
+
+
 async def _execute_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
     if ctx.model_id == PPLX_DECIDER_MODEL_ID:
         return await _execute_pplx_l3_cases(ctx, case_keys)
+    if is_embedding_gemma2_model(ctx.model_id):
+        return await _execute_embgemma2_l3_cases(ctx, case_keys)
     cases_out: list[dict[str, Any]] = []
     for case_key in case_keys:
         if case_key in _CHAT_PREFILL_CASES:
@@ -3022,16 +3921,63 @@ def _open_l3_monitor(config: ServeBenchConfig, meta: dict[str, Any]) -> NvmlMoni
     return NvmlMonitor.try_open(device_index=config.device_index, pci_bus_id=meta.get("pci_bus_id"))
 
 
+def _read_extra_model_id(extra_path: Path) -> str | None:
+    if not extra_path.is_file():
+        return None
+    try:
+        return read_warp_model_id(extra_path)
+    except (OSError, ValueError):
+        return None
+
+
+def _append_unique_coexist_id(found: list[str], candidate: str | None, primary_model_id: str) -> None:
+    if candidate and candidate != primary_model_id and candidate not in found:
+        found.append(candidate)
+
+
+async def _detect_coexist_models(
+    client: KeepAliveHttpClient,
+    config: ServeBenchConfig,
+    primary_model_id: str,
+) -> tuple[str, ...]:
+    found: list[str] = []
+    _append_unique_coexist_id(found, config.coexist_model_id, primary_model_id)
+    for extra_path in config.extra_model_paths:
+        _append_unique_coexist_id(found, _read_extra_model_id(extra_path), primary_model_id)
+    if not found and (config.extra_model_paths or config.coexist_model_id):
+        for mid in await _detect_model_ids_from_server(client):
+            _append_unique_coexist_id(found, mid, primary_model_id)
+    return tuple(found)
+
+
+async def _detect_primary_model_id(
+    client: KeepAliveHttpClient,
+    config: ServeBenchConfig,
+    meta_model_id: str | None,
+) -> str:
+    if meta_model_id and not is_embedding_gemma2_model(meta_model_id):
+        return meta_model_id
+    ids = await _detect_model_ids_from_server(client)
+    embed_match = next((mid for mid in ids if is_embedding_gemma2_model(mid)), None)
+    if meta_model_id:
+        return meta_model_id if meta_model_id in ids else (embed_match or meta_model_id)
+    if config.cases and all(case in L3_EMBGEMMA2_ALL_CASES for case in config.cases) and embed_match is not None:
+        return embed_match
+    return ids[0] if ids else DEFAULT_L2_MODEL_ID
+
+
 async def _resolve_effective_l3_cases(
     client: KeepAliveHttpClient,
     config: ServeBenchConfig,
     resolved_model: str,
+    coexist_models: tuple[str, ...],
 ) -> tuple[str, ...]:
+    has_extra = bool(config.extra_model_paths) or bool(config.coexist_model_id)
     if config.cases is not None:
         return parse_l3_case_filter(
             ",".join(config.cases),
             model_id=resolved_model,
-            has_extra_models=bool(config.extra_model_paths),
+            has_extra_models=has_extra,
             speculative=config.speculative,
         )
 
@@ -3046,7 +3992,8 @@ async def _resolve_effective_l3_cases(
 
     return default_l3_cases(
         resolved_model,
-        has_extra_models=bool(config.extra_model_paths),
+        has_extra_models=has_extra,
+        coexist_models=coexist_models,
         speculative=config.speculative,
         include_vision=include_vision,
     )
@@ -3065,7 +4012,7 @@ async def run_l3_bench_async(
         parse_l3_case_filter(
             ",".join(config.cases),
             model_id=meta["model_id"],
-            has_extra_models=bool(config.extra_model_paths),
+            has_extra_models=bool(config.extra_model_paths) or bool(config.coexist_model_id),
             speculative=config.speculative,
         )
 
@@ -3094,16 +4041,18 @@ async def run_l3_bench_async(
                 raise ValueError("specify either --url or --warp-bin + --model-path")
 
             async with KeepAliveHttpClient(base_url, api_key=config.api_key, timeout_s=config.timeout_s) as client:
-                resolved_model = meta["model_id"] or await _detect_model_id_from_server(client) or DEFAULT_L2_MODEL_ID
+                resolved_model = await _detect_primary_model_id(client, config, meta["model_id"])
                 meta["model_id"] = resolved_model
-                effective_cases = await _resolve_effective_l3_cases(client, config, resolved_model)
+                coexist_models = await _detect_coexist_models(client, config, resolved_model)
+                effective_cases = await _resolve_effective_l3_cases(client, config, resolved_model, coexist_models)
                 coexist_chat_model = DEFAULT_L2_MODEL_ID
                 if L3_PPLX_COEXIST_CASE in effective_cases:
-                    coexist_chat_model = await _resolve_coexist_chat_model_id(
+                    coexist_chat_model = config.coexist_model_id or await _resolve_coexist_chat_model_id(
                         client,
                         config.extra_model_paths,
                         resolved_model,
                     )
+                coexist_classify_model = _resolve_coexist_classify_model_id(config, effective_cases, coexist_models)
                 ctx = _RunContext(
                     client=client,
                     monitor=monitor,
@@ -3119,6 +4068,9 @@ async def run_l3_bench_async(
                     vram_usable_mib=float(meta["vram_usable_mib"]),
                     sm_count=int(meta["sm_count"]),
                     coexist_chat_model_id=coexist_chat_model,
+                    coexist_classify_model_id=coexist_classify_model,
+                    coexist_model_override=config.coexist_model_id,
+                    coexist_models=coexist_models,
                 )
                 cases_out = await _execute_l3_cases(ctx, effective_cases)
 
@@ -3134,13 +4086,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Benchmark Warp OpenAI /v1/chat/completions SSE serving (L3).")
     parser.add_argument("--url", type=str, default=None, help="Base URL of an already-running server.")
     parser.add_argument("--warp-bin", type=Path, default=None, help="Path to warp binary to auto-launch 'warp serve'.")
-    parser.add_argument("--model-path", type=Path, default=None, help="Path to primary .warp model file or directory.")
+    parser.add_argument(
+        "--model-path",
+        "--warp-file",
+        dest="model_path",
+        type=Path,
+        default=None,
+        help="Path to primary .warp model file or directory.",
+    )
     parser.add_argument(
         "--extra-model-path",
+        "--coexist-file",
+        dest="extra_model_path",
         action="append",
         type=Path,
         default=[],
         help="Additional model path passed via repeatable --model to 'warp serve' for multi-model coexistence.",
+    )
+    parser.add_argument(
+        "--coexist-model",
+        type=str,
+        default=None,
+        help="Explicit co-loaded model ID for coexistence or hybrid rerank cases.",
     )
     parser.add_argument("--bind", type=str, default="127.0.0.1", help="Bind address when launching --warp-bin.")
     parser.add_argument("--port", type=int, default=8080, help="Port when launching --warp-bin.")
@@ -3166,7 +4133,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="MoE VRAM budget forwarded to 'warp serve' (bytes or KiB/MiB/GiB, e.g. 8GiB).",
     )
     parser.add_argument("--startup-timeout", type=float, default=180.0, help="Seconds to wait for /health.")
-    parser.add_argument("--model", type=str, default=None, help="Model ID sent in OpenAI/classify requests.")
+    parser.add_argument("--model", type=str, default=None, help="Model ID sent in OpenAI/classify/embed requests.")
     parser.add_argument(
         "--cases",
         type=str,
@@ -3174,7 +4141,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             f"Comma-separated subset of cases (gemma4:12b: {', '.join(L3_GEMMA4_12B_ALL_CASES)}; "
             f"gemma4:26b: {', '.join(L3_GEMMA4_26B_VALID_CASES)}; "
-            f"pplx-decider:4b: {', '.join(L3_PPLX_ALL_CASES)})."
+            f"pplx-decider:4b: {', '.join(L3_PPLX_ALL_CASES)}; "
+            f"embeddinggemma-2:latest: {', '.join(L3_EMBGEMMA2_ALL_CASES)})."
         ),
     )
     parser.add_argument(
@@ -3226,6 +4194,7 @@ def main(argv: list[str] | None = None) -> int:
             warp_bin=args.warp_bin,
             model_path=args.model_path,
             extra_model_paths=tuple(args.extra_model_path),
+            coexist_model_id=args.coexist_model,
             bind=args.bind,
             port=args.port,
             api_key=args.api_key,

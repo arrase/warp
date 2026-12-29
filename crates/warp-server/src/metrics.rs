@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -33,7 +34,7 @@ impl ServerMetrics {
     }
 
     pub fn record_request(&self, route: &'static str, status: u16) {
-        let status_label = status.to_string();
+        let status_label = status_code_label(status);
         metrics::with_local_recorder(&self.recorder, || {
             metrics::counter!(
                 "warp_http_requests_total",
@@ -98,6 +99,26 @@ impl ServerMetrics {
         append_engine_metrics(&mut out, engine);
         append_model_metrics(&mut out, models);
         out
+    }
+}
+
+fn status_code_label(status: u16) -> Cow<'static, str> {
+    match status {
+        200 => Cow::Borrowed("200"),
+        400 => Cow::Borrowed("400"),
+        401 => Cow::Borrowed("401"),
+        403 => Cow::Borrowed("403"),
+        404 => Cow::Borrowed("404"),
+        405 => Cow::Borrowed("405"),
+        408 => Cow::Borrowed("408"),
+        413 => Cow::Borrowed("413"),
+        415 => Cow::Borrowed("415"),
+        422 => Cow::Borrowed("422"),
+        429 => Cow::Borrowed("429"),
+        499 => Cow::Borrowed("499"),
+        500 => Cow::Borrowed("500"),
+        503 => Cow::Borrowed("503"),
+        other => Cow::Owned(other.to_string()),
     }
 }
 
@@ -393,6 +414,44 @@ fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
         "counter",
         m.audio_encode_time_us,
     );
+    write_metric_u64(
+        out,
+        "warp_embed_requests_total",
+        "counter",
+        m.embed_requests_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_embed_items_total",
+        "counter",
+        m.embed_items_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_embed_graph_launches_total",
+        "counter",
+        m.embed_graph_launches,
+    );
+    write_metric_u64(
+        out,
+        "warp_embed_eager_launches_total",
+        "counter",
+        m.embed_eager_launches,
+    );
+    write_metric_u64(
+        out,
+        "warp_pipe_a_preempt_yields_total",
+        "counter",
+        m.pipe_a_preempt_yields_total,
+    );
+    write_metric_u64(out, "warp_green_ctx_active", "gauge", m.green_ctx_active);
+    write_metric_u64(out, "warp_green_ctx_p0_sms", "gauge", m.green_ctx_p0_sms);
+    write_metric_u64(
+        out,
+        "warp_green_ctx_backfill_sms",
+        "gauge",
+        m.green_ctx_backfill_sms,
+    );
 }
 
 fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
@@ -607,6 +666,56 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
             out,
             "warp_model_pinned_vision_bytes{{model=\"{label}\"}} {}",
             model.pinned_vision_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_audio_mode gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_audio_mode{{model=\"{label}\"}} {}",
+            model.audio_mode
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vram_audio_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_audio_bytes{{model=\"{label}\"}} {}",
+            model.vram_audio_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_pinned_audio_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_pinned_audio_bytes{{model=\"{label}\"}} {}",
+            model.pinned_audio_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_pipeline gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_pipeline{{model=\"{label}\"}} {}",
+            model.pipeline
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_embedding_dim gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_embedding_dim{{model=\"{label}\"}} {}",
+            model.embedding_dim
         );
     }
 }

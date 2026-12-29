@@ -996,3 +996,122 @@ pub struct ClassifyResponse {
     pub results: serde_json::Map<String, serde_json::Value>,
     pub usage: ClassifyUsageDto,
 }
+
+// --- Embeddings DTOs (/v1/embeddings) ---
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingRequest {
+    pub model: String,
+    pub input: serde_json::Value,
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+    #[serde(default)]
+    pub dimensions: Option<u32>,
+    #[serde(default)]
+    pub task_prompt: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum EmbeddingVectorDto {
+    Float(Vec<f32>),
+    Base64(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingDataDto {
+    pub object: &'static str,
+    pub index: usize,
+    pub embedding: EmbeddingVectorDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingUsageDto {
+    pub prompt_tokens: u32,
+    pub total_tokens: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingResponse {
+    pub object: &'static str,
+    pub data: Vec<EmbeddingDataDto>,
+    pub model: String,
+    pub usage: EmbeddingUsageDto,
+}
+
+// --- Rerank DTOs (/v1/rerank) ---
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RerankDocumentInput {
+    Text(String),
+    Object { text: String },
+}
+
+impl RerankDocumentInput {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Text(s) | Self::Object { text: s } => s.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Text(s) | Self::Object { text: s } => s,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RerankRequest {
+    pub model: String,
+    pub query: String,
+    pub documents: Vec<RerankDocumentInput>,
+    #[serde(default)]
+    pub top_n: Option<usize>,
+    #[serde(default)]
+    pub return_documents: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub dimensions: Option<u32>,
+    #[serde(default)]
+    pub pre_filter_k: Option<usize>,
+    #[serde(default)]
+    pub cross_encoder_model: Option<String>,
+    #[serde(default)]
+    pub embed_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RerankDocumentDto {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RerankResultDto {
+    pub index: usize,
+    pub relevance_score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_margin: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<RerankDocumentDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RerankUsageDto {
+    pub total_tokens: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RerankResponse {
+    pub id: String,
+    pub model: String,
+    pub mode: &'static str,
+    pub results: Vec<RerankResultDto>,
+    pub usage: RerankUsageDto,
+}

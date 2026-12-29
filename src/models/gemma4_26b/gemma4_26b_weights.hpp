@@ -217,6 +217,8 @@ class Gemma4_26bWeights {
         kernels::RopeTab swa_rope_tab{};
         kernels::RopeTab global_rope_tab{};
         CublasLtAlgoKey lm_head_key{};
+        CublasLtAlgoKey lm_head_slice_key{};
+        int lm_head_vocab_slices = 1;
         CublasLtAlgoKey router_decode_key{};
         CublasLtAlgoKey router_prefill_key{};
         attn::AttnLayerConfig swa_attn_cfg{};

@@ -17,6 +17,7 @@ namespace warp::core {
 namespace {
 
 constexpr uint32_t kDefaultMaxContextTokens = 32768U;
+constexpr uint32_t kDefaultPipeBMaxContextTokens = 2048U;
 constexpr uint32_t kDefaultMaxChunkTokens = 512U;
 constexpr uint32_t kDefaultEvalLmHeadMicroBatch = 64U;
 
@@ -64,6 +65,7 @@ infeasible_reason_to_status(uint32_t infeasible_reason) noexcept {
         return WARP_ERR_INVALID_ARG;
     case WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE:
     case WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE:
+    case WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE:
         return WARP_ERR_UNSUPPORTED;
     case WARP_INFEASIBLE_VRAM_BUDGET:
     case WARP_INFEASIBLE_HOST_PINNED_BUDGET:
@@ -162,6 +164,7 @@ struct BorrowOrderKey {
     case WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC:
     case WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE:
     case WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE:
+    case WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE:
     case WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE:
     case WARP_INFEASIBLE_PERSISTENT_SCRATCH:
         return true;
@@ -314,6 +317,12 @@ merge_reconfig_defaults(const warp_model_config_t& req_cfg,
     if (eff.vision_mode == static_cast<uint32_t>(WARP_VISION_MODE_AUTO)) {
         eff.vision_mode = static_cast<uint32_t>(cur.vision_mode);
     }
+    if (const bool coupled_vision_toggled =
+            (existing.spec.audio.bytes == 0ULL) && existing.spec.vision.has_audio &&
+            (eff.vision_mode != static_cast<uint32_t>(cur.vision_mode));
+        eff.audio_mode == static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO) && !coupled_vision_toggled) {
+        eff.audio_mode = static_cast<uint32_t>(cur.audio_mode);
+    }
     return eff;
 }
 
@@ -331,8 +340,11 @@ build_resolved_model_config(const ModelFootprintSpec& spec, const warp_model_con
     ResolvedModelConfig resolved{};
     resolved.flags = eff.flags;
     resolved.max_batch = value_or_default(eff.max_batch, default_batch);
+    const uint32_t default_ctx_cap = (spec.pipeline_kind == WARP_PIPELINE_B)
+                                         ? kDefaultPipeBMaxContextTokens
+                                         : kDefaultMaxContextTokens;
     resolved.max_context_tokens =
-        value_or_default(eff.max_context_tokens, std::min(kDefaultMaxContextTokens, native_ctx));
+        value_or_default(eff.max_context_tokens, std::min(default_ctx_cap, native_ctx));
     resolved.max_chunk_tokens = value_or_default(eff.max_chunk_tokens, kDefaultMaxChunkTokens);
     resolved.eval_lm_head_micro_batch =
         value_or_default(eff.eval_lm_head_micro_batch, kDefaultEvalLmHeadMicroBatch);
@@ -351,6 +363,15 @@ build_resolved_model_config(const ModelFootprintSpec& spec, const warp_model_con
         resolved.vision_mode = static_cast<warp_vision_mode_t>(eff.vision_mode);
     } else {
         resolved.vision_mode = WARP_VISION_MODE_DISABLED;
+    }
+    if (feas.recommended_audio_mode != static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO) &&
+        feas.recommended_audio_mode <= static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED)) {
+        resolved.audio_mode = static_cast<warp_audio_mode_t>(feas.recommended_audio_mode);
+    } else if (eff.audio_mode != static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO) &&
+               eff.audio_mode <= static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED)) {
+        resolved.audio_mode = static_cast<warp_audio_mode_t>(eff.audio_mode);
+    } else {
+        resolved.audio_mode = WARP_AUDIO_MODE_DISABLED;
     }
     resolved.moe_vram_budget_bytes = eff.moe_vram_budget_bytes;
     resolved.prefix_cache_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
@@ -431,6 +452,11 @@ void apply_eviction_plan_outcome(LoadPlanOutcome& outcome, const EvictionDeficit
             outcome.feasibility.recommended_vision_mode =
                 static_cast<uint32_t>(outcome.resolved.vision_mode);
         }
+        if (outcome.feasibility.recommended_audio_mode ==
+            static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO)) {
+            outcome.feasibility.recommended_audio_mode =
+                static_cast<uint32_t>(outcome.resolved.audio_mode);
+        }
         outcome.feasibility.max_achievable_context_tokens =
             std::max(outcome.feasibility.max_achievable_context_tokens, eval_ctx);
     }
@@ -451,6 +477,9 @@ void finalize_load_plan_status(LoadPlanOutcome& outcome, const Result<warp_kv_co
     } else if (outcome.feasibility.infeasible_reason ==
                static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE)) {
         outcome.error = "requested vision_mode is unsupported by this model";
+    } else if (outcome.feasibility.infeasible_reason ==
+               static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE)) {
+        outcome.error = "requested audio_mode is unsupported by this model";
     } else {
         outcome.error = "model configuration failed feasibility check";
     }
@@ -464,6 +493,7 @@ struct LedgerTotals {
     uint64_t vram_kv_mapped = 0ULL;
     uint64_t vram_gdn = 0ULL;
     uint64_t vram_vision = 0ULL;
+    uint64_t vram_audio = 0ULL;
     uint64_t vram_graphs = 0ULL;
     uint64_t persistent_used = 0ULL;
     uint64_t pinned_ram = 0ULL;
@@ -493,7 +523,8 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
 
     const uint64_t moe_committed = std::max(ledger.vram_moe_budget, vram_moe_mapped);
     const uint64_t arena_committed = ledger.vram_weights + moe_committed + ledger.vram_kv_budget +
-                                     ledger.vram_gdn + ledger.vram_vision + vram_mmu;
+                                     ledger.vram_gdn + ledger.vram_vision + ledger.vram_audio +
+                                     vram_mmu;
     const uint64_t total_committed = base.vram_reserved_runtime_overhead_bytes + arena_committed;
     const uint64_t headroom = (base.vram_usable_bytes > 0ULL)
                                   ? sat_sub_u64(base.vram_usable_bytes, total_committed)
@@ -522,6 +553,7 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
             },
         .vram_gdn_bytes = ledger.vram_gdn,
         .vram_vision_bytes = ledger.vram_vision,
+        .vram_audio_bytes = ledger.vram_audio,
         .vram_graphs_reserved_bytes = graphs_reserved,
         .vram_mmu_overhead_bytes = vram_mmu,
         .vram_total_committed_bytes = total_committed,
@@ -531,11 +563,14 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
                 .used_bytes = ledger.persistent_used,
                 .capacity_bytes = base.persistent_scratch_capacity_bytes,
             },
-        .pinned_ram_bytes = pinned_ram,
-        .pinned_driver_ram_overhead_bytes = driver_ram,
-        .host_parked_bytes = host_parked,
-        .host_mlocked_bytes = host_mlocked,
-        .host_ram_bytes = ledger.host_ram,
+        .host =
+            HostAccountingSnapshot{
+                .pinned_ram_bytes = pinned_ram,
+                .pinned_driver_ram_overhead_bytes = driver_ram,
+                .parked_bytes = host_parked,
+                .mlocked_bytes = host_mlocked,
+                .ram_bytes = ledger.host_ram,
+            },
         .recommended_reservoir_max_pages = recommended_pages,
     };
 }
@@ -543,9 +578,11 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
 } // namespace
 
 struct MemoryGovernorOps {
-    [[nodiscard]] static BudgetSnapshot current_budget_locked(const MemoryGovernorCore& gov,
-                                                              std::string_view exclude_model_id) {
-        BudgetSnapshot snap = gov.base_budget_;
+    [[nodiscard]] static BudgetSnapshot
+    current_budget_locked(const MemoryGovernorCore& gov, std::string_view exclude_model_id,
+                          const BudgetSnapshot* base_budget_override = nullptr) {
+        BudgetSnapshot snap =
+            (base_budget_override != nullptr) ? *base_budget_override : gov.base_budget_;
         snap.vram_occupied_by_other_models_bytes = 0ULL;
         snap.vram_reclaimable_by_parking_bytes = 0ULL;
         snap.host.pinned_used_bytes = 0ULL;
@@ -558,19 +595,19 @@ struct MemoryGovernorOps {
                 rec.state == ModelLifecycleState::Unloaded) {
                 continue;
             }
-            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
-            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
+            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.host.pinned_ram_bytes);
+            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.host.pinned_ram_bytes);
 
-            snap.host.pinned_used_bytes += rec.pinned_ram_bytes + driver_ram;
+            snap.host.pinned_used_bytes += rec.host.pinned_ram_bytes + driver_ram;
             snap.host.ram_used_by_models_bytes +=
-                rec.pinned_ram_bytes + driver_ram + rec.host_parked_bytes + rec.host_ram_bytes;
-            mlocked_used += rec.host_mlocked_bytes;
+                rec.host.pinned_ram_bytes + driver_ram + rec.host.parked_bytes + rec.host.ram_bytes;
+            mlocked_used += rec.host.mlocked_bytes;
             snap.persistent_scratch_used_bytes += rec.persistent_scratch_bytes;
 
             if (is_vram_resident_state(rec.state)) {
                 const uint64_t arena_vram = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
                                             rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
-                                            rec.vision.vram_bytes;
+                                            rec.vision.vram_bytes + rec.audio.vram_bytes;
                 snap.vram_occupied_by_other_models_bytes += arena_vram + vram_mmu;
                 if (rec.state == ModelLifecycleState::VramActive && rec.parkable &&
                     rec.in_flight_requests == 0U) {
@@ -621,10 +658,10 @@ struct MemoryGovernorOps {
                 rec.state == ModelLifecycleState::Unloaded) {
                 continue;
             }
-            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
-            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
-            const uint64_t pinned_total = rec.pinned_ram_bytes + driver_ram;
-            current_host_ram_used += pinned_total + rec.host_parked_bytes + rec.host_ram_bytes;
+            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.host.pinned_ram_bytes);
+            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.host.pinned_ram_bytes);
+            const uint64_t pinned_total = rec.host.pinned_ram_bytes + driver_ram;
+            current_host_ram_used += pinned_total + rec.host.parked_bytes + rec.host.ram_bytes;
 
             if (rec.in_flight_requests != 0U) {
                 continue;
@@ -635,9 +672,9 @@ struct MemoryGovernorOps {
                 // any VRAM-resident vision weights).
                 const uint64_t park_ram_cost =
                     (rec.active_config.profile == WARP_PROFILE_HYBRID_ELASTIC)
-                        ? (rec.vram_weights_bytes + rec.vision.vram_bytes)
+                        ? (rec.vram_weights_bytes + rec.vision.vram_bytes + rec.audio.vram_bytes)
                         : (rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
-                           rec.vision.vram_bytes);
+                           rec.vision.vram_bytes + rec.audio.vram_bytes);
                 active_victims.push_back(VictimCandidate{
                     .model_id = id,
                     .rank = eviction_rank(rec.active_config.priority),
@@ -646,8 +683,8 @@ struct MemoryGovernorOps {
                     .parking_ram_cost_bytes = park_ram_cost,
                     .vram_freed_bytes = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
                                         rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
-                                        rec.vision.vram_bytes,
-                    .ram_freed_bytes = pinned_total + rec.host_ram_bytes,
+                                        rec.vision.vram_bytes + rec.audio.vram_bytes,
+                    .ram_freed_bytes = pinned_total + rec.host.ram_bytes,
                     .pinned_freed_bytes = pinned_total,
                     .mmu_freed_bytes = vram_mmu,
                 });
@@ -657,7 +694,7 @@ struct MemoryGovernorOps {
                     .rank = eviction_rank(rec.active_config.priority),
                     .parkable = false,
                     .last_active_ns = rec.last_active_ns,
-                    .ram_freed_bytes = rec.host_parked_bytes + pinned_total + rec.host_ram_bytes,
+                    .ram_freed_bytes = rec.host.parked_bytes + pinned_total + rec.host.ram_bytes,
                     .pinned_freed_bytes = pinned_total,
                     .mmu_freed_bytes = vram_mmu,
                 });
@@ -1153,7 +1190,8 @@ ParkingPlan MemoryGovernorCore::plan_evictions(uint64_t vram_needed_bytes,
 
 LoadPlanOutcome
 MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
-                                          const warp_model_config_t& req_cfg) const {
+                                          const warp_model_config_t& req_cfg,
+                                          const BudgetSnapshot* base_budget_override) const {
     LoadPlanOutcome outcome{};
     const std::scoped_lock lock(mu_);
 
@@ -1170,9 +1208,10 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
 
     if (req_cfg.target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED) ||
         req_cfg.priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2) ||
-        req_cfg.vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED)) {
+        req_cfg.vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED) ||
+        req_cfg.audio_mode > static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED)) {
         outcome.status = WARP_ERR_INVALID_ARG;
-        outcome.error = "invalid target_residency, priority, or vision_mode enum value";
+        outcome.error = "invalid target_residency, priority, vision_mode, or audio_mode enum value";
         return outcome;
     }
 
@@ -1190,13 +1229,16 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
     const warp_model_config_t eff =
         (existing != nullptr) ? merge_reconfig_defaults(req_cfg, *existing) : req_cfg;
     const std::string_view exclude_id = (existing != nullptr) ? model_id : std::string_view{};
-    const BudgetSnapshot budget = MemoryGovernorOps::current_budget_locked(*this, exclude_id);
+    const BudgetSnapshot budget =
+        MemoryGovernorOps::current_budget_locked(*this, exclude_id, base_budget_override);
 
     outcome.feasibility = evaluate_feasibility(spec, budget, &eff, &outcome.planned_swa_kv_pages,
                                                &outcome.planned_global_kv_pages);
     outcome.planned_moe_pages = outcome.feasibility.vram_moe_budget_bytes / kVmmPageBytes;
     outcome.planned_vram_vision_bytes = outcome.feasibility.vram_vision_bytes;
     outcome.planned_pinned_vision_bytes = outcome.feasibility.pinned_vision_bytes;
+    outcome.planned_vram_audio_bytes = outcome.feasibility.vram_audio_bytes;
+    outcome.planned_pinned_audio_bytes = outcome.feasibility.pinned_audio_bytes;
 
     const auto codec_res = validate_kv_codec(spec, eff.kv_codec);
     const auto spec_res = validate_speculative(spec, eff.speculative);
@@ -1283,13 +1325,14 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
                 ledger.vram_kv_mapped += rec.vram_kv_mapped_bytes;
                 ledger.vram_gdn += rec.vram_gdn_bytes;
                 ledger.vram_vision += rec.vision.vram_bytes;
+                ledger.vram_audio += rec.audio.vram_bytes;
                 ledger.vram_graphs += rec.vram_graphs_bytes;
             }
             ledger.persistent_used += rec.persistent_scratch_bytes;
-            ledger.pinned_ram += rec.pinned_ram_bytes;
-            ledger.host_parked += rec.host_parked_bytes;
-            ledger.host_mlocked += rec.host_mlocked_bytes;
-            ledger.host_ram += rec.host_ram_bytes;
+            ledger.pinned_ram += rec.host.pinned_ram_bytes;
+            ledger.host_parked += rec.host.parked_bytes;
+            ledger.host_mlocked += rec.host.mlocked_bytes;
+            ledger.host_ram += rec.host.ram_bytes;
         }
         queries.reserve(arenas_.size());
         for (const auto& [id, entry] : arenas_) {

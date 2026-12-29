@@ -441,24 +441,33 @@ Result<bool> stream_mxfp8_tensor(WarpWriter& writer, const SafetensorsCheckpoint
                                  uint64_t& dense_written) {
     const uint64_t total_rows = pt.desc.shape[0];
     const uint64_t cols = pt.desc.shape[1];
-    const std::string& src_name = pt.src_names[0];
-
-    auto bytes_res = ckpt.tensor_bytes(src_name);
+    std::vector<std::byte> fused_src_scratch;
+    DType src_dtype = DType::BF16;
+    auto bytes_res = load_planned_tensor_source(ckpt, pt, fused_src_scratch, src_dtype);
     if (!bytes_res.ok()) {
+        advise_dontneed_planned_sources(ckpt, pt);
         return Result<bool>::failure(std::move(bytes_res.error));
+    }
+    if (src_dtype != DType::BF16) {
+        advise_dontneed_planned_sources(ckpt, pt);
+        return Result<bool>::failure("MXFP8 tensor '" + pt.desc.name + "' requires BF16 source");
     }
     const std::span<const std::byte> src_data = *bytes_res.value;
     if (uint64_t expected_src_bytes = 0;
         !checked_mul_u64(pt.desc.data_size, sizeof(uint16_t), expected_src_bytes) ||
         src_data.size() != expected_src_bytes) {
+        advise_dontneed_planned_sources(ckpt, pt);
         return Result<bool>::failure("source byte size mismatch for MXFP8 tensor '" + pt.desc.name +
                                      "'");
     }
+    const bool single_src = (pt.src_names.size() == 1U);
+    const std::string_view single_src_name = single_src ? std::string_view(pt.src_names[0]) : "";
 
     std::vector<uint8_t> scales_buf(static_cast<size_t>(pt.desc.scales_size));
 
     uint64_t bytes_per_tile = 0;
     if (!checked_mul_u64(kWarpMxfp8ScaleTileRows, cols, bytes_per_tile) || bytes_per_tile == 0ULL) {
+        advise_dontneed_planned_sources(ckpt, pt);
         return Result<bool>::failure("tile size overflow for MXFP8 tensor '" + pt.desc.name + "'");
     }
     const uint64_t tiles_per_chunk =
@@ -489,20 +498,22 @@ Result<bool> stream_mxfp8_tensor(WarpWriter& writer, const SafetensorsCheckpoint
             .tensor_name = pt.desc.name,
         };
         if (auto q_res = quantize_mxfp8_chunk_tiles(job, active_threads); !q_res.ok()) {
-            ckpt.advise_dontneed(src_name);
+            advise_dontneed_planned_sources(ckpt, pt);
             return q_res;
         }
 
         auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint8_t>(codes_chunk)));
-        ckpt.advise_dontneed_subrange(src_name, chunk_row0 * cols * sizeof(uint16_t),
-                                      chunk_rows * cols * sizeof(uint16_t));
+        if (single_src) {
+            ckpt.advise_dontneed_subrange(single_src_name, chunk_row0 * cols * sizeof(uint16_t),
+                                          chunk_rows * cols * sizeof(uint16_t));
+        }
         if (!w.ok()) {
-            ckpt.advise_dontneed(src_name);
+            advise_dontneed_planned_sources(ckpt, pt);
             return w;
         }
         dense_written += codes_chunk.size();
     }
-    ckpt.advise_dontneed(src_name);
+    advise_dontneed_planned_sources(ckpt, pt);
 
     if (pt.desc.scales_offset > dense_written) {
         if (auto z = writer.write_zeros(pt.desc.scales_offset - dense_written); !z.ok()) {
@@ -1180,6 +1191,7 @@ struct PlannedSectionSizes {
     uint64_t experts = 0;
     uint64_t drafter_mtp = 0;
     uint64_t vision = 0;
+    uint64_t audio = 0;
 };
 
 uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexcept {
@@ -1199,6 +1211,7 @@ uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexce
         {sizes.experts, kWarpAlign2M},
         {sizes.drafter_mtp, kWarpAlign2M},
         {sizes.vision, kWarpAlign2M},
+        {sizes.audio, kWarpAlign2M},
     });
     for (const auto& [sz, align] : sections) {
         if (sz == 0ULL) {
@@ -1235,6 +1248,9 @@ PlannedSectionSizes build_planned_section_sizes(const StreamMetaSections& meta_s
     if (layout.vision_plan.has_value()) {
         sizes.vision = layout.vision_plan->section_size;
     }
+    if (layout.audio_plan.has_value()) {
+        sizes.audio = layout.audio_plan->section_size;
+    }
     if (layout.unified_plan.has_value()) {
         sizes.gemma4_unified = layout.unified_plan->section_size;
     }
@@ -1264,11 +1280,13 @@ Result<bool> write_moe_metadata_sections(WarpWriter& writer, const MoePlan& moe)
 }
 
 Result<bool> stream_embeddings_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                       const PlannedTensor& embed_plan) {
+                                       const PlannedTensor& embed_plan, bool validate_finite_bf16) {
     if (auto b = writer.begin_section("embeddings", kWarpAlign2M); !b.ok()) {
         return Result<bool>::failure(std::move(b.error));
     }
-    if (auto w = stream_passthrough_tensor(writer, ckpt, embed_plan.src_names[0]); !w.ok()) {
+    if (auto w =
+            stream_passthrough_tensor(writer, ckpt, embed_plan.src_names[0], validate_finite_bf16);
+        !w.ok()) {
         return Result<bool>::failure(std::move(w.error));
     }
     if (auto e = writer.end_section(); !e.ok()) {
@@ -1316,6 +1334,19 @@ Result<bool> stream_optional_trailing_sections(WarpWriter& writer,
                                              options, nullptr);
             !vis.ok()) {
             return Result<bool>::failure(std::move(vis.error));
+        }
+    }
+    if (layout.audio_plan.has_value()) {
+        if (auto aud = stream_tensor_section(writer, ckpt,
+                                             TensorSectionDesc{
+                                                 .name = kSectionAudio,
+                                                 .plan = layout.audio_plan->tensors,
+                                                 .expected_bytes = layout.audio_plan->section_size,
+                                                 .validate_finite_bf16 = true,
+                                             },
+                                             options, nullptr);
+            !aud.ok()) {
+            return Result<bool>::failure(std::move(aud.error));
         }
     }
     return Result<bool>::success(true);
@@ -1379,7 +1410,9 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
             return Result<WarpWriteSummary>::failure(std::move(uni.error));
         }
     }
-    if (auto emb = stream_embeddings_section(writer, ckpt, layout.embed_plan); !emb.ok()) {
+    const bool strict_bf16 = (arch_id == WarpArchId::EMBEDDING_GEMMA2);
+    if (auto emb = stream_embeddings_section(writer, ckpt, layout.embed_plan, strict_bf16);
+        !emb.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(emb.error));
     }
     if (auto d = stream_tensor_section(writer, ckpt,
@@ -1387,6 +1420,7 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
                                            .name = "dense",
                                            .plan = layout.dense_plan,
                                            .expected_bytes = layout.dense_size,
+                                           .validate_finite_bf16 = strict_bf16,
                                        },
                                        options, quant_backend);
         !d.ok()) {

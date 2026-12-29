@@ -242,6 +242,7 @@ struct ParsedFlagUsage {
     bool saw_threads = false;
     bool saw_warmup = false;
     bool saw_iters = false;
+    bool saw_cases = false;
     bool saw_l2_knob = false;
 };
 
@@ -310,6 +311,33 @@ constexpr auto kL2PplxValidCases = std::to_array<std::string_view>({
     "coexist_12b_pplx",
 });
 
+constexpr auto kL1Embgemma2ValidCases = std::to_array<std::string_view>({
+    "vit_embed2_vram_1img",
+    "vit_embed2_enc_region_1img",
+    "conformer_audio_vram_1s",
+    "conformer_audio_vram_10s",
+    "conformer_audio_vram_30s",
+    "conformer_audio_enc_region_30s",
+    "conformer_attn_12x24_30s",
+    "attn_nonpaged_swa512_hd256_b1_s512",
+    "attn_nonpaged_splitd_hd512_b1_s512",
+});
+
+constexpr auto kL2Embgemma2ValidCases = std::to_array<std::string_view>({
+    "embed_text_b1_s32",
+    "embed_text_b1_s128",
+    "embed_text_b1_s512",
+    "embed_text_b8_s64",
+    "embed_text_b32_s64",
+    "embed_text_b64_s64",
+    "embed_image_1img",
+    "embed_audio_1s",
+    "embed_audio_10s",
+    "embed_audio_30s",
+    "embed_trimodal_e2e",
+    "coexist_p0_ultra_b1_s32",
+});
+
 constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
     {
         .name = "--level",
@@ -350,6 +378,11 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .name = "--cases",
         .target = &BenchCliOptions::case_filter,
         .error_msg = "--cases requires a non-empty comma-separated list",
+    },
+    {
+        .name = "--case-filter",
+        .target = &BenchCliOptions::case_filter,
+        .error_msg = "--case-filter requires a non-empty comma-separated list",
     },
 });
 
@@ -407,7 +440,11 @@ bool consume_int_value(std::span<const std::string_view> args, size_t& index,
 }
 
 bool is_l2_string_knob(std::string_view arg) noexcept {
-    return arg == "--coexist-file" || arg == "--cases";
+    return arg == "--coexist-file";
+}
+
+bool is_case_filter_flag(std::string_view arg) noexcept {
+    return arg == "--cases" || arg == "--case-filter";
 }
 
 void normalize_level_value(std::string& level) {
@@ -473,6 +510,8 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
         }
         if (arg == "--level") {
             normalize_level_value(result.options.level);
+        } else if (is_case_filter_flag(arg)) {
+            usage.saw_cases = true;
         } else if (is_l2_string_knob(arg)) {
             usage.saw_l2_knob = true;
         }
@@ -497,7 +536,7 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
 std::string validate_l1_suite(const BenchCliOptions& options) {
     if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4" ||
         options.suite == "gemm_sm120a" || options.suite == "vision" ||
-        options.suite == "unified_embedder") {
+        options.suite == "unified_embedder" || options.suite == "embgemma2_encoders") {
         if (options.file_path.empty()) {
             return std::format("--file <path.warp> is required for --level l1 --suite {}",
                                options.suite);
@@ -513,7 +552,8 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
     }
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
                        "'gemm_ref', 'gemm_int4', 'gemm_sm120a', 'vmm', 'attn', 'gdn', "
-                       "'moe_gpu', 'moe_cpu', 'vision', or 'unified_embedder')",
+                       "'moe_gpu', 'moe_cpu', 'vision', 'unified_embedder', or "
+                       "'embgemma2_encoders')",
                        options.suite);
 }
 
@@ -525,17 +565,20 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     if (options.model_id.empty()) {
         return "--model <id> is required for --level l2";
     }
+    const bool is_embg2 = is_embeddinggemma2_model_id(options.model_id);
     if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "gemma4:26b-a4b-it-qat" &&
-        options.model_id != "pplx-decider:4b") {
+        options.model_id != "pplx-decider:4b" && !is_embg2) {
         return std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat', "
-                           "'gemma4:26b-a4b-it-qat', or 'pplx-decider:4b')",
+                           "'gemma4:26b-a4b-it-qat', 'pplx-decider:4b', 'embeddinggemma-2', or "
+                           "'embeddinggemma-2:latest')",
                            options.model_id);
     }
     if (options.file_path.empty()) {
         return "--file <path.warp> is required for --level l2";
     }
-    if (!options.coexist_file_path.empty() && options.model_id != "pplx-decider:4b") {
-        return "--coexist-file is only accepted for --level l2 --model pplx-decider:4b";
+    if (!options.coexist_file_path.empty() && options.model_id != "pplx-decider:4b" && !is_embg2) {
+        return "--coexist-file is only accepted for --level l2 --model pplx-decider:4b or "
+               "embeddinggemma-2";
     }
     if (usage.saw_io_mib || usage.saw_threads || !options.reference_path.empty()) {
         return "--io-mib, --threads, and --reference are not accepted for --level l2";
@@ -544,9 +587,15 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     if (!parsed_cases.ok()) {
         return parsed_cases.error;
     }
-    if (options.coexist_file_path.empty() &&
-        std::ranges::find(*parsed_cases.value, "coexist_12b_pplx") != parsed_cases.value->end()) {
-        return "--cases 'coexist_12b_pplx' requires --coexist-file <path.warp>";
+    if (options.coexist_file_path.empty()) {
+        if (std::ranges::find(*parsed_cases.value, "coexist_12b_pplx") !=
+            parsed_cases.value->end()) {
+            return "--cases 'coexist_12b_pplx' requires --coexist-file <path.warp>";
+        }
+        if (std::ranges::find(*parsed_cases.value, "coexist_p0_ultra_b1_s32") !=
+            parsed_cases.value->end()) {
+            return "--cases 'coexist_p0_ultra_b1_s32' requires --coexist-file <path.warp>";
+        }
     }
     return {};
 }
@@ -555,7 +604,7 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     const bool has_l2_flags = !options.model_id.empty() || usage.saw_l2_knob;
     const bool has_suite_flags = !options.level.empty() || !options.suite.empty() ||
                                  !options.file_path.empty() || !options.reference_path.empty() ||
-                                 has_l2_flags;
+                                 usage.saw_cases || has_l2_flags;
     if (options.self_test) {
         if (has_suite_flags || usage.saw_io_mib || usage.saw_threads) {
             return "--self-test cannot be combined with --level, --suite, --model, --file, "
@@ -566,7 +615,8 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test, --level l1 --suite "
                "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu|vision|"
-               "unified_embedder>, or --level l2 --model <id> --file <path.warp> (see --help)";
+               "unified_embedder|embgemma2_encoders>, or --level l2 --model <id> --file "
+               "<path.warp> (see --help)";
     }
     if (options.level.empty()) {
         return "--level must be specified";
@@ -585,6 +635,15 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     }
     if (std::string err = validate_l1_suite(options); !err.empty()) {
         return err;
+    }
+    if (usage.saw_cases) {
+        if (options.suite != "embgemma2_encoders") {
+            return "--cases / --case-filter is only accepted for --level l2 or --level l1 "
+                   "--suite embgemma2_encoders";
+        }
+        if (const auto parsed = parse_l1_embgemma2_case_filter(options.case_filter); !parsed.ok()) {
+            return parsed.error;
+        }
     }
     if (options.suite != "io" && (usage.saw_io_mib || usage.saw_threads)) {
         return "--io-mib and --threads are only accepted for --level l1 --suite io";
@@ -906,35 +965,15 @@ double compute_pplx_short_classify_sla_ms(uint32_t tier, double gddr7_bw_gbs,
     return is_m32 ? 10.0 : 12.0;
 }
 
-Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
-                                                      std::string_view model_id) {
-    std::span<const std::string_view> valid_cases;
-    std::string_view allowed_desc;
-    if (model_id == "gemma4:12b-it-qat") {
-        valid_cases = kL2GemmaValidCases;
-        allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, tg128_b4, "
-                       "tg512_b1, tg512_b2, tg512_b4, tg128_b1_llg_json, tg128_b1_llg_tools, "
-                       "hot_reconfig, pp_image, pp_audio_30s, pp_trimodal, tg256_b1_prose_off, "
-                       "tg256_b1_prose_mtp, tg256_b1_code_off, tg256_b1_code_mtp, "
-                       "tg128_b1_llg_json_mtp";
-    } else if (model_id == "gemma4:26b-a4b-it-qat") {
-        valid_cases = kL2Gemma26bValidCases;
-        allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, "
-                       "tg256_b1_prose_off, tg256_b1_prose_mtp, tg256_b1_code_off, "
-                       "tg256_b1_code_mtp, tg256_b2_code_mtp, tg128_b1_llg_json_off, "
-                       "tg128_b1_llg_json_mtp";
-    } else if (model_id == "pplx-decider:4b") {
-        valid_cases = kL2PplxValidCases;
-        allowed_desc = "classify_short_m32, classify_short_noul, classify_choice_4, "
-                       "classify_opts_255, classify_multi_sep, classify_multi_iso, "
-                       "classify_ctx_4096, ram_parking, coexist_12b_pplx";
-    } else {
-        return Result<std::vector<std::string>>::failure(
-            std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat', "
-                        "'gemma4:26b-a4b-it-qat', or 'pplx-decider:4b')",
-                        model_id));
-    }
+bool is_embeddinggemma2_model_id(std::string_view model_id) noexcept {
+    return model_id == "embeddinggemma-2" || model_id == "embeddinggemma-2:latest";
+}
 
+namespace {
+
+Result<std::vector<std::string>>
+parse_csv_case_filter(std::string_view csv, std::span<const std::string_view> valid_cases,
+                      std::string_view allowed_desc) {
     std::vector<std::string> selected;
     if (csv.empty()) {
         return Result<std::vector<std::string>>::success(std::move(selected));
@@ -968,6 +1007,56 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
         }
     }
     return Result<std::vector<std::string>>::success(std::move(selected));
+}
+
+} // namespace
+
+Result<std::vector<std::string>> parse_l1_embgemma2_case_filter(std::string_view csv) {
+    constexpr std::string_view kAllowed =
+        "vit_embed2_vram_1img, vit_embed2_enc_region_1img, conformer_audio_vram_1s, "
+        "conformer_audio_vram_10s, conformer_audio_vram_30s, conformer_audio_enc_region_30s, "
+        "conformer_attn_12x24_30s, attn_nonpaged_swa512_hd256_b1_s512, "
+        "attn_nonpaged_splitd_hd512_b1_s512";
+    return parse_csv_case_filter(csv, kL1Embgemma2ValidCases, kAllowed);
+}
+
+Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
+                                                      std::string_view model_id) {
+    std::span<const std::string_view> valid_cases;
+    std::string_view allowed_desc;
+    if (model_id == "gemma4:12b-it-qat") {
+        valid_cases = kL2GemmaValidCases;
+        allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, tg128_b4, "
+                       "tg512_b1, tg512_b2, tg512_b4, tg128_b1_llg_json, tg128_b1_llg_tools, "
+                       "hot_reconfig, pp_image, pp_audio_30s, pp_trimodal, tg256_b1_prose_off, "
+                       "tg256_b1_prose_mtp, tg256_b1_code_off, tg256_b1_code_mtp, "
+                       "tg128_b1_llg_json_mtp";
+    } else if (model_id == "gemma4:26b-a4b-it-qat") {
+        valid_cases = kL2Gemma26bValidCases;
+        allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, "
+                       "tg256_b1_prose_off, tg256_b1_prose_mtp, tg256_b1_code_off, "
+                       "tg256_b1_code_mtp, tg256_b2_code_mtp, tg128_b1_llg_json_off, "
+                       "tg128_b1_llg_json_mtp";
+    } else if (model_id == "pplx-decider:4b") {
+        valid_cases = kL2PplxValidCases;
+        allowed_desc = "classify_short_m32, classify_short_noul, classify_choice_4, "
+                       "classify_opts_255, classify_multi_sep, classify_multi_iso, "
+                       "classify_ctx_4096, ram_parking, coexist_12b_pplx";
+    } else if (is_embeddinggemma2_model_id(model_id)) {
+        valid_cases = kL2Embgemma2ValidCases;
+        allowed_desc = "embed_text_b1_s32, embed_text_b1_s128, embed_text_b1_s512, "
+                       "embed_text_b8_s64, embed_text_b32_s64, embed_text_b64_s64, "
+                       "embed_image_1img, embed_audio_1s, embed_audio_10s, embed_audio_30s, "
+                       "embed_trimodal_e2e, coexist_p0_ultra_b1_s32";
+    } else {
+        return Result<std::vector<std::string>>::failure(
+            std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat', "
+                        "'gemma4:26b-a4b-it-qat', 'pplx-decider:4b', 'embeddinggemma-2', or "
+                        "'embeddinggemma-2:latest')",
+                        model_id));
+    }
+
+    return parse_csv_case_filter(csv, valid_cases, allowed_desc);
 }
 
 std::optional<warp_speculative_mode_t>
@@ -1026,6 +1115,8 @@ std::string_view bench_cli_usage() noexcept {
            "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l1 --suite unified_embedder --file <path.warp> [--device <id>]\n"
            "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite embgemma2_encoders --file <path.warp> [--device <id>]\n"
+           "             [--cases <csv>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
            "             [--device <id>] [--tied-bf16-lm-head] [--speculative <mode>]\n"
            "             [--moe-vram-budget <bytes>] [--cases <csv>] [--output <path>]\n"
@@ -1036,13 +1127,14 @@ std::string_view bench_cli_usage() noexcept {
            "bench_result.v1.json\n"
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
-           "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision, unified_embedder; l2: engine)\n"
+           "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision, unified_embedder, "
+           "embgemma2_encoders; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
-           "gemma4:26b-a4b-it-qat, pplx-decider:4b)\n"
+           "gemma4:26b-a4b-it-qat, pplx-decider:4b, embeddinggemma-2, embeddinggemma-2:latest)\n"
            "  --file <path>           Input .warp file path (required for l1 "
-           "io/gemm_ref/gemm_int4/gemm_sm120a/vision/unified_embedder and l2)\n"
-           "  --coexist-file <path>   Optional secondary .warp file (gemma4:12b-it-qat) for L2 "
-           "pplx-decider:4b coexistence\n"
+           "io/gemm_ref/gemm_int4/gemm_sm120a/vision/unified_embedder/embgemma2_encoders and l2)\n"
+           "  --coexist-file <path>   Optional secondary chat .warp file for L2 pplx-decider:4b "
+           "or embeddinggemma-2 coexistence\n"
            "  --reference <path>      Optional l1_gemm_ref_<model>.json path for "
            "gemm_int4/gemm_sm120a speedup ratios\n"
            "  --device <id>           CUDA device index (default: 0)\n"
@@ -1054,10 +1146,13 @@ std::string_view bench_cli_usage() noexcept {
            "disabled)\n"
            "  --moe-vram-budget <B>   Elastic MoE VRAM cap for L2 in bytes or KiB/MiB/GiB (0 = "
            "auto)\n"
-           "  --cases <csv>           Optional L2 workload filter (gemma4:12b: "
-           "pp512..hot_reconfig,pp_image..pp_trimodal,tg256_b1_prose_off..tg128_b1_llg_json_mtp; "
+           "  --cases <csv>           Optional workload filter (alias: --case-filter; "
+           "l1 embgemma2_encoders: vit_embed2_vram_1img..attn_nonpaged_splitd_hd512_b1_s512; "
+           "gemma4:12b: pp512..hot_reconfig,pp_image..pp_trimodal,"
+           "tg256_b1_prose_off..tg128_b1_llg_json_mtp; "
            "gemma4:26b: pp512..tg128_b1_llg_json_mtp; "
-           "pplx-decider:4b: classify_short_m32..coexist_12b_pplx)\n"
+           "pplx-decider:4b: classify_short_m32..coexist_12b_pplx; "
+           "embeddinggemma-2: embed_text_b1_s32..coexist_p0_ultra_b1_s32)\n"
            "  --output <path>         Write JSON output to file instead of stdout\n"
            "  --warmup <N>            Warmup iterations (default: 10 for l1, 2 for l2; minimum: "
            "1)\n"

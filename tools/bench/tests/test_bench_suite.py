@@ -2460,3 +2460,321 @@ def test_unified_embedder_suite_gemma4_12b_and_no_collision_with_26b_vision(
     assert rc_skip == 0
     assert "[bench_suite] SKIP l1_unified_embedder" in capsys.readouterr().out
     assert not (tmp_path / "benchmarks_text_only" / "baselines" / "rtx5060ti_16g" / "l1_unified_embedder.json").exists()
+
+
+def test_embeddinggemma2_standalone_l1_l2_l3_update_and_check(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert gemm_ref_filename("embeddinggemma-2:latest") == "l1_gemm_ref_embeddinggemma_2.json"
+    assert l2_baseline_filename("embeddinggemma-2:latest") == "l2_embeddinggemma_2.json"
+    assert bench_suite.l3_baseline_filename("embeddinggemma-2:latest") == "l3_embeddinggemma_2.json"
+    assert parse_suites_filter("embgemma2_encoders,vision,unified_embedder") == {
+        "embgemma2_encoders",
+        "vision",
+        "unified_embedder",
+    }
+
+    embg2_warp = write_fake_warp(
+        tmp_path / "embeddinggemma-2.warp",
+        b'{"model_id":"embeddinggemma-2:latest"}',
+        extra_sections=[("vision", b"vit16"), ("audio", b"conformer12")],
+    )
+    warp_bin = tmp_path / "warp"
+    warp_bin.write_bytes(b"")
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+
+    recorded_upd: list[list[str]] = []
+    base_upd = _make_fake_subprocess(recorded_cmds=recorded_upd)
+
+    def fake_with_l3(cmd: list[str], **kwargs: Any) -> Any:
+        if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py":
+            recorded_upd.append(cmd)
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            out_path.write_text(
+                json.dumps(make_bench_doc(model_id="embeddinggemma-2:latest")),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return base_upd(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_with_l3)
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(embg2_warp),
+            "--warp-bin",
+            str(warp_bin),
+            "--suites",
+            "embgemma2_encoders,l2,l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    assert (baselines_dir / "l1_embgemma2_encoders.json").is_file()
+    assert (baselines_dir / "l2_embeddinggemma_2.json").is_file()
+    assert (baselines_dir / "l3_embeddinggemma_2.json").is_file()
+    assert not (baselines_dir / "l1_vision.json").exists()
+    assert not (baselines_dir / "l1_unified_embedder.json").exists()
+
+    bench_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    l1_cmds = [cmd for cmd in bench_cmds if cmd[cmd.index("--level") + 1] == "l1"]
+    l2_cmds = [cmd for cmd in bench_cmds if cmd[cmd.index("--level") + 1] == "l2"]
+    serve_cmds = [cmd for cmd in recorded_upd if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py"]
+
+    assert len(l1_cmds) == 1
+    assert l1_cmds[0][l1_cmds[0].index("--suite") + 1] == "embgemma2_encoders"
+    assert l1_cmds[0][l1_cmds[0].index("--file") + 1] == str(embg2_warp)
+    assert Path(l1_cmds[0][l1_cmds[0].index("--output") + 1]).name == "l1_embgemma2_encoders.json"
+
+    assert len(l2_cmds) == 1
+    assert l2_cmds[0][l2_cmds[0].index("--model") + 1] == "embeddinggemma-2:latest"
+    assert l2_cmds[0][l2_cmds[0].index("--file") + 1] == str(embg2_warp)
+    assert Path(l2_cmds[0][l2_cmds[0].index("--output") + 1]).name == "l2_embeddinggemma_2.json"
+
+    assert len(serve_cmds) == 1
+    assert serve_cmds[0][serve_cmds[0].index("--model") + 1] == "embeddinggemma-2:latest"
+    assert serve_cmds[0][serve_cmds[0].index("--model-path") + 1] == str(embg2_warp)
+    assert Path(serve_cmds[0][serve_cmds[0].index("--output") + 1]).name == "l3_embeddinggemma_2.json"
+
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(embg2_warp),
+            "--l3-url",
+            "http://127.0.0.1:18080",
+            "--suites",
+            "embgemma2_encoders,l2,l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    out = capsys.readouterr().out
+    assert "RUN l1_embgemma2_encoders" in out
+    assert "RUN l2_embeddinggemma_2" in out
+    assert "RUN l3_embeddinggemma_2" in out
+
+
+def test_embeddinggemma2_zero_collision_with_vision_and_unified(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    embg2_warp = write_fake_warp(
+        tmp_path / "embeddinggemma-2.warp",
+        b'{"model_id":"embeddinggemma-2:latest"}',
+        extra_sections=[("vision", b"vit16"), ("audio", b"conformer12")],
+    )
+    embg2_text_only = write_fake_warp(
+        tmp_path / "embeddinggemma-2-text.warp",
+        b'{"model_id":"embeddinggemma-2:latest"}',
+    )
+    gemma4_12b_mm = write_fake_warp(
+        tmp_path / "gemma4_12b_mm.warp",
+        b'{"model_id":"gemma4:12b-it-qat"}',
+        extra_sections=[("gemma4_unified", b"unified")],
+    )
+    gemma4_26b_mm = write_fake_warp(
+        tmp_path / "gemma4_26b_mm.warp",
+        b'{"model_id":"gemma4:26b-a4b-it-qat"}',
+        extra_sections=[("vision", b"vit27")],
+    )
+    multi_dir = tmp_path / "benchmarks_multi"
+    multi_base = multi_dir / "baselines" / "rtx5060ti_16g"
+
+    recorded_multi: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_multi))
+    rc_multi = main(
+        [
+            "update",
+            "--warp-file",
+            str(gemma4_12b_mm),
+            "--warp-file",
+            str(gemma4_26b_mm),
+            "--warp-file",
+            str(embg2_warp),
+            "--suites",
+            "unified_embedder,vision,embgemma2_encoders",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(multi_dir),
+        ]
+    )
+    assert rc_multi == 0
+    assert (multi_base / "l1_unified_embedder.json").is_file()
+    assert (multi_base / "l1_vision.json").is_file()
+    assert (multi_base / "l1_embgemma2_encoders.json").is_file()
+    multi_bench = [cmd for cmd in recorded_multi if Path(cmd[0]).name == "warp-bench"]
+    assert {cmd[cmd.index("--suite") + 1]: cmd[cmd.index("--file") + 1] for cmd in multi_bench} == {
+        "unified_embedder": str(gemma4_12b_mm),
+        "vision": str(gemma4_26b_mm),
+        "embgemma2_encoders": str(embg2_warp),
+    }
+
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(gemma4_12b_mm),
+            "--warp-file",
+            str(gemma4_26b_mm),
+            "--warp-file",
+            str(embg2_warp),
+            "--suites",
+            "unified_embedder,vision,embgemma2_encoders",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(multi_dir),
+        ]
+    )
+    assert rc_chk == 0
+    out = capsys.readouterr().out
+    assert "RUN l1_unified_embedder" in out
+    assert "RUN l1_vision" in out
+    assert "RUN l1_embgemma2_encoders" in out
+
+    for bad_warp in (gemma4_26b_mm, embg2_text_only):
+        recorded_bad: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_bad))
+        rc_bad = main(
+            [
+                "check",
+                "--warp-file",
+                str(bad_warp),
+                "--suites",
+                "embgemma2_encoders",
+                "--build",
+                str(tmp_path / "build"),
+                "--benchmarks-dir",
+                str(multi_dir),
+            ]
+        )
+        assert rc_bad == 1
+        assert "matched no provided --warp-file with a 'vision' section" in capsys.readouterr().err
+        assert not [cmd for cmd in recorded_bad if Path(cmd[0]).name == "warp-bench"]
+
+    recorded_skip: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_skip))
+    rc_skip = main(
+        [
+            "update",
+            "--warp-file",
+            str(embg2_text_only),
+            "--skip-l2",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(tmp_path / "benchmarks_embg2_text_only"),
+        ]
+    )
+    assert rc_skip == 0
+    assert "[bench_suite] SKIP l1_embgemma2_encoders" in capsys.readouterr().out
+    assert not (
+        tmp_path / "benchmarks_embg2_text_only" / "baselines" / "rtx5060ti_16g" / "l1_embgemma2_encoders.json"
+    ).exists()
+
+
+def test_embeddinggemma2_short_alias_and_default_skips_gemm_ref(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    assert gemm_ref_filename("embeddinggemma-2") == "l1_gemm_ref_embeddinggemma_2.json"
+    assert l2_baseline_filename("embeddinggemma-2") == "l2_embeddinggemma_2.json"
+    assert bench_suite.l3_baseline_filename("embeddinggemma-2") == "l3_embeddinggemma_2.json"
+
+    embg2_warp = write_fake_warp(
+        tmp_path / "embeddinggemma-2.warp",
+        b'{"model_id":"embeddinggemma-2:latest"}',
+        extra_sections=[("vision", b"vit16"), ("audio", b"conformer12")],
+    )
+    benchmarks_dir = tmp_path / "benchmarks"
+    reference_dir = benchmarks_dir / "reference" / "rtx5060ti_16g"
+
+    # Default update (suites=None) with --model-id embeddinggemma-2 normalizes alias and skips gemm_ref.
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(embg2_warp),
+            "--model-id",
+            "embeddinggemma-2",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    assert not (reference_dir / "l1_gemm_ref_embeddinggemma_2.json").exists()
+    l1_suites_upd = [
+        cmd[cmd.index("--suite") + 1]
+        for cmd in recorded_upd
+        if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
+    ]
+    assert "gemm_ref" not in l1_suites_upd
+    assert "embgemma2_encoders" in l1_suites_upd
+
+    # Default check (suites=None) also skips gemm_ref automatically when ref does not exist.
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(embg2_warp),
+            "--model-id",
+            "embeddinggemma-2",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    l1_suites_chk = [
+        cmd[cmd.index("--suite") + 1]
+        for cmd in recorded_chk
+        if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
+    ]
+    assert "gemm_ref" not in l1_suites_chk
+    assert "embgemma2_encoders" in l1_suites_chk
+
+    # Explicit --suites gemm_ref still runs gemm_ref on demand.
+    recorded_ref: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_ref))
+    rc_ref = main(
+        [
+            "update",
+            "--warp-file",
+            str(embg2_warp),
+            "--suites",
+            "gemm_ref",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_ref == 0
+    assert (reference_dir / "l1_gemm_ref_embeddinggemma_2.json").is_file()
+    assert [
+        cmd[cmd.index("--suite") + 1]
+        for cmd in recorded_ref
+        if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
+    ] == ["gemm_ref"]

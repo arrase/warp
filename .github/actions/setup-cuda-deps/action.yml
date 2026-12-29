@@ -15,6 +15,7 @@ runs:
         rm -f "${keyring_deb}"
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
+          ccache \
           ninja-build \
           libssl-dev \
           libgtest-dev \

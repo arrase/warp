@@ -1948,16 +1948,29 @@ int main(void) {
         const int fl = fcntl(efd, F_GETFL, 0);
         failures += check_cond("event_fd_nonblock", fl >= 0 && (fl & O_NONBLOCK) != 0);
     }
-    failures +=
-        check_status("event_fd_pipe_b_unsupported",
-                     warp_engine_event_fd(eng, WARP_PIPELINE_B, &bad_fd), WARP_ERR_UNSUPPORTED);
+    failures += check_status("event_fd_pipe_b", warp_engine_event_fd(eng, WARP_PIPELINE_B, &bad_fd),
+                             WARP_OK);
+    failures += check_cond("event_fd_pipe_b_valid", bad_fd >= 0 && bad_fd != efd);
+    if (bad_fd >= 0) {
+        const int fl_b = fcntl(bad_fd, F_GETFL, 0);
+        failures += check_cond("event_fd_pipe_b_nonblock", fl_b >= 0 && (fl_b & O_NONBLOCK) != 0);
+    }
+    {
+        int invalid_fd = -1;
+        failures += check_status("event_fd_invalid_pipeline",
+                                 warp_engine_event_fd(eng, (warp_pipeline_t)99, &invalid_fd),
+                                 WARP_ERR_INVALID_ARG);
+    }
     {
         warp_event_t ev;
         uint32_t got = 0U;
         (void)memset(&ev, 0, sizeof(ev));
-        failures += check_status("drain_pipe_b_unsupported",
-                                 warp_drain_events(eng, WARP_PIPELINE_B, &ev, 1U, &got),
-                                 WARP_ERR_UNSUPPORTED);
+        failures += check_status("drain_pipe_b_empty",
+                                 warp_drain_events(eng, WARP_PIPELINE_B, &ev, 1U, &got), WARP_OK);
+        failures += check_cond("drain_pipe_b_zero", got == 0U);
+        failures += check_status("drain_invalid_pipeline",
+                                 warp_drain_events(eng, (warp_pipeline_t)99, &ev, 1U, &got),
+                                 WARP_ERR_INVALID_ARG);
     }
 
     {

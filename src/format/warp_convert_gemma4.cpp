@@ -72,40 +72,6 @@ struct Gemma4UnifiedConfig {
     uint32_t eoa_token_id = 0U;
 };
 
-bool read_pos_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out) {
-    const auto it = obj.find(key);
-    uint64_t raw = 0ULL;
-    if (it == obj.end() || !parse_u64(*it, raw) || raw == 0ULL ||
-        raw > std::numeric_limits<uint32_t>::max()) {
-        return false;
-    }
-    out = static_cast<uint32_t>(raw);
-    return true;
-}
-
-bool read_non_neg_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out) {
-    const auto it = obj.find(key);
-    uint64_t raw = 0ULL;
-    if (it == obj.end() || !parse_u64(*it, raw) || raw > std::numeric_limits<uint32_t>::max()) {
-        return false;
-    }
-    out = static_cast<uint32_t>(raw);
-    return true;
-}
-
-bool read_pos_f64(const nlohmann::json& obj, std::string_view key, double& out) {
-    const auto it = obj.find(key);
-    if (it == obj.end() || it->is_boolean() || !it->is_number()) {
-        return false;
-    }
-    const double val = it->get<double>();
-    if (!std::isfinite(val) || val <= 0.0) {
-        return false;
-    }
-    out = val;
-    return true;
-}
-
 Result<bool> detect_gemma4_unified_tensors(const SafetensorsCheckpoint& ckpt) {
     size_t present_count = 0U;
     std::string_view first_missing;
@@ -126,27 +92,6 @@ Result<bool> detect_gemma4_unified_tensors(const SafetensorsCheckpoint& ckpt) {
             present_count, kGemma4UnifiedTensorNames.size(), first_missing));
     }
     return Result<bool>::success(true);
-}
-
-Result<uint32_t> parse_eoa_token_id(const nlohmann::json& hf_config) {
-    if (const auto it = hf_config.find("eoa_token_index");
-        it != hf_config.end() && !it->is_null()) {
-        uint32_t val = 0U;
-        if (!read_non_neg_u32(hf_config, "eoa_token_index", val)) {
-            return Result<uint32_t>::failure(
-                "config.json eoa_token_index must be a non-negative integer");
-        }
-        return Result<uint32_t>::success(val);
-    }
-    if (const auto it = hf_config.find("eoa_token_id"); it != hf_config.end() && !it->is_null()) {
-        uint32_t val = 0U;
-        if (!read_non_neg_u32(hf_config, "eoa_token_id", val)) {
-            return Result<uint32_t>::failure(
-                "config.json eoa_token_id must be a non-negative integer");
-        }
-        return Result<uint32_t>::success(val);
-    }
-    return Result<uint32_t>::failure("config.json missing required eoa_token_index / eoa_token_id");
 }
 
 Result<bool> parse_gemma4_unified_processor_fields(const nlohmann::json& processor_config,

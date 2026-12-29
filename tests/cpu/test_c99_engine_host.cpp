@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -388,7 +389,10 @@ TEST(C99EngineHostTest, FullLifecycleModelQueryResidencyCacheAndMetrics) {
     int efd = -1;
     ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
     ASSERT_GE(efd, 0);
-    EXPECT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd), WARP_ERR_UNSUPPORTED);
+    int efd_b = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd_b), WARP_OK);
+    ASSERT_GE(efd_b, 0);
+    EXPECT_NE(efd_b, efd);
 
     // Initially 0 models loaded.
     uint32_t count = 99U;
@@ -2776,7 +2780,7 @@ TEST(C99EngineHostTest, FailedParkDuringReconfigRollsBackAndPreservesKvCapacity)
         spec.kv.global_kv_heads = 2U;
         spec.kv.global_head_dim = 64U;
         spec.default_max_batch = 4U;
-        spec.vram_weights_bytes = kChatArenaBytes;
+        spec.weights.vram_bytes = kChatArenaBytes;
         return Result<ModelFootprintSpec>::success(spec);
     };
     hooks.model_loader = [&res_env, counters,
@@ -3276,8 +3280,8 @@ TEST(C99EngineHostTest, MoeVaAndSpeculativeLifecycleReconfigAndMetrics) {
     moe_spec.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
     moe_spec.hidden_size = 2816U;
     moe_spec.default_max_batch = 2U;
-    moe_spec.vram_weights_bytes = MockMoeSpecFacade::kDenseBytes;
-    moe_spec.vram_drafter_bytes = MockMoeSpecFacade::kDrafterBytes;
+    moe_spec.weights.vram_bytes = MockMoeSpecFacade::kDenseBytes;
+    moe_spec.weights.vram_drafter_bytes = MockMoeSpecFacade::kDrafterBytes;
     moe_spec.moe.vram_experts_bytes = MockMoeSpecFacade::kFullMoePages * kVmmPageBytes;
     moe_spec.moe.layers = MockMoeSpecFacade::kMoeLayers;
     moe_spec.moe.num_experts = MockMoeSpecFacade::kMoeExpertsPerLayer;
@@ -3529,8 +3533,8 @@ TEST(C99EngineHostTest, RamParkedToVramActiveReconfigOrdersBeforeUnparkAndRollsB
     moe_spec.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
     moe_spec.hidden_size = 2816U;
     moe_spec.default_max_batch = 2U;
-    moe_spec.vram_weights_bytes = MockMoeSpecFacade::kDenseBytes;
-    moe_spec.vram_drafter_bytes = MockMoeSpecFacade::kDrafterBytes;
+    moe_spec.weights.vram_bytes = MockMoeSpecFacade::kDenseBytes;
+    moe_spec.weights.vram_drafter_bytes = MockMoeSpecFacade::kDrafterBytes;
     moe_spec.moe.vram_experts_bytes = MockMoeSpecFacade::kFullMoePages * kVmmPageBytes;
     moe_spec.moe.layers = MockMoeSpecFacade::kMoeLayers;
     moe_spec.moe.num_experts = MockMoeSpecFacade::kMoeExpertsPerLayer;
@@ -3699,6 +3703,10 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
                           std::shared_ptr<Counters> counters, bool audio_enabled = false,
                           int32_t hidden_size = 2816)
         : vision_enabled_(vision_enabled), audio_enabled_(audio_enabled),
+          has_coupled_audio_(audio_enabled),
+          vision_mode_(audio_enabled ? WARP_VISION_MODE_VRAM
+                                     : (vision_enabled ? WARP_VISION_MODE_ENCODER_REGION
+                                                       : WARP_VISION_MODE_DISABLED)),
           counters_(std::move(counters)) {
         info_.model_id = std::move(model_id);
         info_.vocab_size = kFakeVocabSize;
@@ -3871,14 +3879,22 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
     }
     const scheduler::EngineModelInfo& model_info() const override { return info_; }
     const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+    warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg, size_t, size_t) override {
+        vision_mode_ = new_cfg.vision_mode;
+        vision_enabled_ = (new_cfg.vision_mode != WARP_VISION_MODE_DISABLED);
+        if (has_coupled_audio_) {
+            audio_enabled_ = vision_enabled_;
+        }
+        return WARP_OK;
+    }
+
     scheduler::MediaCapabilities media_capabilities() const noexcept override {
         return scheduler::MediaCapabilities{
             .vision =
                 scheduler::VisionCapabilities{
                     .supported = vision_enabled_,
                     .has_weights = vision_enabled_,
-                    .active_mode = vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION
-                                                   : WARP_VISION_MODE_DISABLED,
+                    .active_mode = vision_mode_,
                 },
             .audio =
                 scheduler::AudioCapabilities{
@@ -3907,6 +3923,8 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
 
     bool vision_enabled_ = false;
     bool audio_enabled_ = false;
+    bool has_coupled_audio_ = false;
+    warp_vision_mode_t vision_mode_ = WARP_VISION_MODE_DISABLED;
     std::shared_ptr<Counters> counters_;
     scheduler::EngineModelInfo info_{};
     sampling::ReasoningDialect dialect_{};
@@ -4593,21 +4611,27 @@ TEST(C99EngineHostTest, TrimodalAudioPcm16kAdmissionTailsAnd32MiBCeiling) {
         bool saw_vis = false;
         bool saw_txt = false;
         for (uint32_t i = 0U; i < count; ++i) {
-            EXPECT_EQ(infos[i].reserved_v19, 0U);
+            EXPECT_EQ(infos[i].vram_audio_bytes, 0ULL);
+            EXPECT_EQ(infos[i].pinned_audio_bytes, 0ULL);
+            EXPECT_EQ(infos[i].pipeline, static_cast<uint32_t>(WARP_PIPELINE_A));
+            EXPECT_EQ(infos[i].embedding_dim, 0U);
             const std::string_view mid(infos[i].model_id);
             if (mid == "trimodal-12b") {
                 saw_tri = true;
                 EXPECT_EQ(infos[i].has_vision, 1U);
                 EXPECT_EQ(infos[i].has_audio, 1U);
+                EXPECT_EQ(infos[i].audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_VRAM));
                 EXPECT_EQ(infos[i].hidden_size, 3840U);
             } else if (mid == "vision-only-26b") {
                 saw_vis = true;
                 EXPECT_EQ(infos[i].has_vision, 1U);
                 EXPECT_EQ(infos[i].has_audio, 0U);
+                EXPECT_EQ(infos[i].audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED));
             } else if (mid == "text-only") {
                 saw_txt = true;
                 EXPECT_EQ(infos[i].has_vision, 0U);
                 EXPECT_EQ(infos[i].has_audio, 0U);
+                EXPECT_EQ(infos[i].audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED));
             }
         }
         EXPECT_TRUE(saw_tri && saw_vis && saw_txt);
@@ -4888,7 +4912,7 @@ TEST(C99EngineHostTest, AlwaysResidentUnifiedDisabledClearsCapabilitiesAndReject
         spec.vocab_size = kFakeVocabSize;
         spec.hidden_size = 3840U;
         spec.default_max_batch = 4U;
-        spec.vram_weights_bytes = 2ULL * kGiB;
+        spec.weights.vram_bytes = 2ULL * kGiB;
         spec.vision.bytes = 100ULL * kMiB;
         spec.vision.always_resident = true;
         spec.vision.has_audio = true;
@@ -4961,6 +4985,1641 @@ TEST(C99EngineHostTest, AlwaysResidentUnifiedDisabledClearsCapabilitiesAndReject
                                                    WARP_TASK_GENERATE);
     EXPECT_EQ(warp_submit(eng.get(), &r_dis), WARP_ERR_UNSUPPORTED);
     EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+}
+
+TEST(C99EngineHostTest, EmbedRequestValidationAndAudioModePropagation) {
+    auto counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.footprint_inspector = [](const warp_model_config_t& cfg) {
+        ModelFootprintSpec spec{};
+        spec.pipeline_kind = WARP_PIPELINE_A;
+        spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+        spec.native_context_tokens = 262144U;
+        spec.vocab_size = kFakeVocabSize;
+        spec.hidden_size = 3840U;
+        spec.default_max_batch = 4U;
+        spec.weights.vram_bytes = 2ULL * kGiB;
+        if (std::string_view(cfg.model_id).starts_with("unified")) {
+            spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+            spec.vision.bytes = 100ULL * kMiB;
+            spec.vision.always_resident = true;
+            spec.vision.has_audio = true;
+        } else {
+            spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4);
+        }
+        return Result<ModelFootprintSpec>::success(spec);
+    };
+    hooks.model_loader = [counters](const warp_model_config_t& cfg,
+                                    const scheduler::SchedulerConfig& scfg,
+                                    const warp_prober_result_t&) {
+        const bool is_unified = std::string_view(cfg.model_id).starts_with("unified");
+        const bool media_on = is_unified && (scfg.vision_mode != WARP_VISION_MODE_DISABLED);
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakeVisionPipeAFacade>(cfg.model_id, media_on, counters,
+                                                              /*audio_enabled=*/media_on,
+                                                              /*hidden_size=*/3840),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    // 1. audio_mode must propagate through ModelLoadPayload into feasibility (not silently AUTO).
+    warp_model_config_t base_cfg{};
+    base_cfg.struct_size = sizeof(base_cfg);
+    base_cfg.model_path = "/synthetic/model.warp";
+    base_cfg.max_batch = 2U;
+    base_cfg.max_context_tokens = 8192U;
+
+    {
+        warp_model_config_t txt_enc = base_cfg;
+        txt_enc.model_id = "text-only-enc";
+        txt_enc.audio_mode = WARP_AUDIO_MODE_ENCODER_REGION;
+        warp_model_load_result_t res{};
+        res.struct_size = sizeof(res);
+        EXPECT_EQ(warp_model_load(eng.get(), &txt_enc, &res), WARP_ERR_UNSUPPORTED);
+        EXPECT_EQ(res.feasibility.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+
+        warp_model_config_t txt_vram = base_cfg;
+        txt_vram.model_id = "text-only-vram";
+        txt_vram.audio_mode = WARP_AUDIO_MODE_VRAM;
+        res = {};
+        res.struct_size = sizeof(res);
+        EXPECT_EQ(warp_model_load(eng.get(), &txt_vram, &res), WARP_ERR_UNSUPPORTED);
+        EXPECT_EQ(res.feasibility.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+    }
+    {
+        warp_model_config_t uni_enc = base_cfg;
+        uni_enc.model_id = "unified-enc";
+        uni_enc.audio_mode = WARP_AUDIO_MODE_ENCODER_REGION;
+        warp_model_load_result_t res{};
+        res.struct_size = sizeof(res);
+        EXPECT_EQ(warp_model_load(eng.get(), &uni_enc, &res), WARP_ERR_UNSUPPORTED);
+        EXPECT_EQ(res.feasibility.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+
+        warp_model_config_t uni_conflict = base_cfg;
+        uni_conflict.model_id = "unified-conflict";
+        uni_conflict.vision_mode = WARP_VISION_MODE_DISABLED;
+        uni_conflict.audio_mode = WARP_AUDIO_MODE_VRAM;
+        res = {};
+        res.struct_size = sizeof(res);
+        EXPECT_EQ(warp_model_load(eng.get(), &uni_conflict, &res), WARP_ERR_UNSUPPORTED);
+        EXPECT_EQ(res.feasibility.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+    }
+
+    // Load a model cleanly for non-null WARP_TASK_EMBED submission validation.
+    warp_model_config_t ok_cfg = base_cfg;
+    ok_cfg.model_id = "unified-ok";
+    ASSERT_EQ(warp_model_load(eng.get(), &ok_cfg, nullptr), WARP_OK);
+
+    // Coupled hot reconfig: VRAM -> DISABLED -> VRAM with audio_mode = AUTO succeeds cleanly.
+    {
+        warp_model_config_t reconf_dis = ok_cfg;
+        reconf_dis.model_path = nullptr;
+        reconf_dis.vision_mode = WARP_VISION_MODE_DISABLED;
+        warp_model_load_result_t dis_res{};
+        dis_res.struct_size = sizeof(dis_res);
+        ASSERT_EQ(warp_model_load(eng.get(), &reconf_dis, &dis_res), WARP_OK);
+        EXPECT_EQ(dis_res.vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_DISABLED));
+        EXPECT_EQ(dis_res.audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED));
+
+        warp_model_config_t reconf_vram = ok_cfg;
+        reconf_vram.model_path = nullptr;
+        reconf_vram.vision_mode = WARP_VISION_MODE_VRAM;
+        warp_model_load_result_t en_res{};
+        en_res.struct_size = sizeof(en_res);
+        ASSERT_EQ(warp_model_load(eng.get(), &reconf_vram, &en_res), WARP_OK);
+        EXPECT_EQ(en_res.vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+        EXPECT_EQ(en_res.audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_VRAM));
+    }
+
+    // 2. Non-null engine WARP_TASK_EMBED validation: invalid requests -> WARP_ERR_INVALID_ARG;
+    //    well-formed requests reach admission/submit and return WARP_ERR_UNSUPPORTED.
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 4096ULL, &lease), WARP_OK);
+
+    const std::array<int32_t, 2> dummy_prompt = {1, 2};
+    warp_request_t emb{};
+    emb.struct_size = sizeof(emb);
+    emb.task_kind = WARP_TASK_EMBED;
+    emb.request_id = 8100ULL;
+    emb.model_id = "unified-ok";
+    emb.staging_lease_handle = lease.handle;
+    emb.priority = WARP_PRIORITY_P0_ULTRA;
+
+    {
+        warp_request_t bad = emb;
+        bad.staging_lease_handle = 0ULL;
+        EXPECT_EQ(warp_submit(eng.get(), &bad), WARP_ERR_INVALID_ARG);
+
+        bad = emb;
+        bad.prompt_tokens = dummy_prompt.data();
+        EXPECT_EQ(warp_submit(eng.get(), &bad), WARP_ERR_INVALID_ARG);
+
+        bad = emb;
+        bad.prompt_tokens = dummy_prompt.data();
+        bad.prompt_token_count = 2U;
+        EXPECT_EQ(warp_submit(eng.get(), &bad), WARP_ERR_INVALID_ARG);
+
+        bad = emb;
+        bad.prompt_token_count = 2U;
+        EXPECT_EQ(warp_submit(eng.get(), &bad), WARP_ERR_INVALID_ARG);
+
+        for (const uint32_t bad_flag :
+             {WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, WARP_REQ_FLAG_USE_PREFIX_CACHE,
+              WARP_REQ_FLAG_ENABLE_THINKING}) {
+            bad = emb;
+            bad.flags = bad_flag;
+            EXPECT_EQ(warp_submit(eng.get(), &bad), WARP_ERR_INVALID_ARG);
+        }
+
+        bad = emb;
+        bad.embed_dimensions = 192U;
+        EXPECT_EQ(warp_submit(eng.get(), &bad), WARP_ERR_INVALID_ARG);
+    }
+
+    for (const uint32_t dim : {0U, 128U, 256U, 512U, 768U}) {
+        warp_request_t ok_emb = emb;
+        ok_emb.embed_dimensions = dim;
+        EXPECT_EQ(warp_submit(eng.get(), &ok_emb), WARP_ERR_UNSUPPORTED);
+    }
+
+    // Rejected/unsupported submits preserve caller lease ownership.
+    EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+}
+
+// ============================================================================
+// Phase 20: Dual-Pipeline Concurrency (TSan), Embed Payloads, & Safe-Point Reclaim
+// ============================================================================
+
+class FakeEmbedFacade final : public EmbedModelFacade {
+  public:
+    struct Counters {
+        std::atomic<uint64_t> run_calls{0ULL};
+        std::atomic<uint64_t> multimodal_calls{0ULL};
+        std::atomic<uint64_t> encoder_borrows{0ULL};
+        std::atomic<uint64_t> reconfig_calls{0ULL};
+    };
+
+    FakeEmbedFacade(EmbedModelSpec spec, std::shared_ptr<Counters> counters,
+                    ScratchArena* borrow_scratch = nullptr, size_t borrow_pages = 0U)
+        : spec_(spec), counters_(std::move(counters)), borrow_scratch_(borrow_scratch),
+          borrow_pages_(borrow_pages) {}
+
+    [[nodiscard]] EmbedModelSpec spec() const noexcept override { return spec_; }
+
+    [[nodiscard]] warp_status_t reconfigure(uint32_t max_context_tokens, uint32_t max_batch,
+                                            bool enable_cuda_graphs) override {
+        spec_.max_context_tokens = max_context_tokens;
+        spec_.max_batch = max_batch;
+        graphs_enabled_ = enable_cuda_graphs;
+        if (counters_) {
+            counters_->reconfig_calls.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        return WARP_OK;
+    }
+
+    [[nodiscard]] bool cuda_graphs_enabled() const noexcept override { return graphs_enabled_; }
+
+    [[nodiscard]] warp_status_t run_embed(const EmbedRunInput& input,
+                                          std::vector<float>& out_embeddings,
+                                          EmbedRunTelemetry* out_telemetry) noexcept override {
+        try {
+            if (counters_) {
+                counters_->run_calls.fetch_add(1ULL, std::memory_order_relaxed);
+                if (!input.media_spans.empty()) {
+                    counters_->multimodal_calls.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+            }
+
+            ScopedEncoderBorrow borrow;
+            uint64_t borrowed_count = 0ULL;
+            if (!input.media_spans.empty() && borrow_scratch_ != nullptr && borrow_pages_ > 0U) {
+                auto b_res = ScopedEncoderBorrow::acquire_auto(*borrow_scratch_, borrow_pages_);
+                if (!b_res.ok()) {
+                    return b_res.status;
+                }
+                borrow = std::move(*b_res.value);
+                borrowed_count = 1ULL;
+                if (counters_) {
+                    counters_->encoder_borrows.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+            }
+
+            const size_t batch_size =
+                (input.seq_offsets.size() >= 2U) ? (input.seq_offsets.size() - 1U) : 0U;
+            const uint32_t dim = (input.dimensions > 0U) ? input.dimensions : spec_.embedding_dim;
+            out_embeddings.assign(batch_size * static_cast<size_t>(dim), 0.0F);
+            for (size_t b = 0U; b < batch_size; ++b) {
+                const uint32_t beg = input.seq_offsets[b];
+                const uint32_t end = input.seq_offsets[b + 1U];
+                uint64_t seed = 17ULL + (b * 31ULL);
+                for (uint32_t t = beg; t < end; ++t) {
+                    seed = (seed * 131ULL) + static_cast<uint64_t>(input.tokens[t] + 1);
+                }
+                float norm_sq = 0.0F;
+                for (uint32_t d = 0U; d < dim; ++d) {
+                    const float val = static_cast<float>((seed + d) % 97U) + 1.0F;
+                    out_embeddings[(b * static_cast<size_t>(dim)) + d] = val;
+                    norm_sq += val * val;
+                }
+                const float inv_norm = 1.0F / std::sqrt(norm_sq);
+                for (uint32_t d = 0U; d < dim; ++d) {
+                    out_embeddings[(b * static_cast<size_t>(dim)) + d] *= inv_norm;
+                }
+            }
+
+            if (out_telemetry != nullptr) {
+                out_telemetry->graph_launches =
+                    (batch_size == 1U && input.media_spans.empty()) ? 1ULL : 0ULL;
+                out_telemetry->eager_launches =
+                    (batch_size == 1U && input.media_spans.empty()) ? 0ULL : 1ULL;
+                for (const EmbedMediaSpan& sp : input.media_spans) {
+                    if (sp.kind == WARP_MEDIA_IMAGE_RGB8) {
+                        out_telemetry->vision_images += 1ULL;
+                        out_telemetry->vision_encode_time_us += 10ULL;
+                    } else if (sp.kind == WARP_MEDIA_AUDIO_MEL128) {
+                        out_telemetry->audio_clips += 1ULL;
+                        out_telemetry->audio_encode_time_us += 12ULL;
+                    }
+                }
+                out_telemetry->encoder_borrow_count = borrowed_count;
+                out_telemetry->encoder_borrow_time_us = borrowed_count * 5ULL;
+            }
+            return WARP_OK;
+        } catch (...) {
+            return WARP_ERR_INTERNAL;
+        }
+    }
+
+  private:
+    EmbedModelSpec spec_{};
+    std::shared_ptr<Counters> counters_;
+    ScratchArena* borrow_scratch_ = nullptr;
+    size_t borrow_pages_ = 0U;
+    bool graphs_enabled_ = true;
+};
+
+struct PackedEmbedPayload {
+    warp_embed_payload_header_t hdr{};
+};
+
+[[nodiscard]] PackedEmbedPayload
+pack_test_embed_lease(void* lease_data, uint64_t capacity_bytes, std::span<const int32_t> tokens,
+                      std::span<const uint32_t> seq_offsets,
+                      std::span<const warp_media_item_desc_t> raw_items = {},
+                      std::span<const uint32_t> item_seq_indices = {}) {
+    auto* base = static_cast<std::byte*>(lease_data);
+    std::memset(base, 0, static_cast<size_t>(capacity_bytes));
+
+    const uint32_t batch_size =
+        (seq_offsets.size() >= 2U) ? static_cast<uint32_t>(seq_offsets.size() - 1U) : 0U;
+    uint64_t cursor = sizeof(warp_embed_payload_header_t);
+
+    const uint32_t tokens_off = static_cast<uint32_t>(cursor);
+    if (!tokens.empty()) {
+        std::memcpy(base + cursor, tokens.data(), tokens.size() * sizeof(int32_t));
+        cursor += tokens.size() * sizeof(int32_t);
+    }
+
+    const uint32_t offsets_off = static_cast<uint32_t>(cursor);
+    if (!seq_offsets.empty()) {
+        std::memcpy(base + cursor, seq_offsets.data(), seq_offsets.size() * sizeof(uint32_t));
+        cursor += seq_offsets.size() * sizeof(uint32_t);
+    }
+
+    uint32_t items_off = 0U;
+    uint32_t seq_idx_off = 0U;
+    if (!raw_items.empty()) {
+        cursor = round_up_u64(cursor, alignof(warp_media_item_desc_t));
+        items_off = static_cast<uint32_t>(cursor);
+        cursor += raw_items.size() * sizeof(warp_media_item_desc_t);
+
+        cursor = round_up_u64(cursor, alignof(uint32_t));
+        seq_idx_off = static_cast<uint32_t>(cursor);
+        std::memcpy(base + cursor, item_seq_indices.data(),
+                    item_seq_indices.size() * sizeof(uint32_t));
+        cursor += item_seq_indices.size() * sizeof(uint32_t);
+
+        for (size_t i = 0U; i < raw_items.size(); ++i) {
+            cursor = round_up_u64(cursor, 64ULL);
+            warp_media_item_desc_t desc = raw_items[i];
+            desc.byte_offset = cursor;
+            std::memset(base + cursor, static_cast<int>(0x2A + i),
+                        static_cast<size_t>(desc.byte_length));
+            cursor += desc.byte_length;
+            std::memcpy(base + items_off + (i * sizeof(warp_media_item_desc_t)), &desc,
+                        sizeof(desc));
+        }
+    }
+
+    warp_embed_payload_header_t hdr{};
+    hdr.struct_size = sizeof(warp_embed_payload_header_t);
+    hdr.magic = WARP_EMBED_PAYLOAD_MAGIC;
+    hdr.batch_size = batch_size;
+    hdr.total_tokens = static_cast<uint32_t>(tokens.size());
+    hdr.item_count = static_cast<uint32_t>(raw_items.size());
+    hdr.tokens_byte_offset = tokens_off;
+    hdr.seq_offsets_byte_offset = offsets_off;
+    hdr.items_byte_offset = items_off;
+    hdr.item_seq_indices_byte_offset = seq_idx_off;
+    hdr.total_payload_bytes = cursor;
+    std::memcpy(base, &hdr, sizeof(hdr));
+    return PackedEmbedPayload{.hdr = hdr};
+}
+
+[[nodiscard]] std::vector<warp_event_t>
+drain_pipeline_until_finished(warp_engine_t* engine, warp_pipeline_t pipeline, int efd,
+                              uint64_t expected_req_id, int timeout_ms = 5000) {
+    std::vector<warp_event_t> collected;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::array<warp_event_t, 32> buf{};
+        uint32_t got = 0U;
+        EXPECT_EQ(warp_drain_events(engine, pipeline, buf.data(), 32U, &got), WARP_OK);
+        if (got > 0U) {
+            for (uint32_t i = 0U; i < got; ++i) {
+                collected.push_back(buf[i]);
+                if (buf[i].request_id == expected_req_id &&
+                    (buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    return collected;
+                }
+            }
+            continue;
+        }
+        pollfd pfd{};
+        pfd.fd = efd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1U, 50) > 0) {
+            uint64_t cnt = 0ULL;
+            while (::read(efd, &cnt, sizeof(cnt)) > 0) {
+            }
+        }
+    }
+    return collected;
+}
+
+TEST(C99EngineHostTest, DualPipelineEmbedLifecycleAndNegativeControls) {
+    auto gen_counters = std::make_shared<FakeFacadeCounters>();
+    auto emb_counters = std::make_shared<FakeEmbedFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 8ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.footprint_inspector = [](const warp_model_config_t& cfg) {
+        ModelFootprintSpec spec{};
+        if (std::string_view(cfg.model_id) == "embed-b") {
+            spec.arch_id = static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2);
+            spec.pipeline_kind = WARP_PIPELINE_B;
+            spec.stateless_readout = true;
+            spec.default_priority = WARP_MODEL_PRIORITY_P0_SYSTEM1;
+            spec.native_context_tokens = 2048U;
+            spec.vocab_size = kFakeVocabSize;
+            spec.hidden_size = 512U;
+            spec.embedding_dim = 768U;
+            spec.default_max_batch = 16U;
+            spec.weights.vram_bytes = 512ULL * kMiB;
+            spec.vision.bytes = 128ULL * kMiB;
+            spec.audio.bytes = 256ULL * kMiB;
+        } else {
+            spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+            spec.pipeline_kind = WARP_PIPELINE_A;
+            spec.native_context_tokens = 8192U;
+            spec.vocab_size = kFakeVocabSize;
+            spec.hidden_size = 3840U;
+            spec.default_max_batch = 4U;
+            spec.weights.vram_bytes = 2ULL * kGiB;
+            spec.vision.bytes = 64ULL * kMiB;
+            spec.vision.always_resident = true;
+            spec.vision.has_audio = true;
+        }
+        return Result<ModelFootprintSpec>::success(spec);
+    };
+    hooks.model_loader = [gen_counters, emb_counters](const warp_model_config_t& cfg,
+                                                      const scheduler::SchedulerConfig&,
+                                                      const warp_prober_result_t&) {
+        if (std::string_view(cfg.model_id) == "embed-b") {
+            EmbedModelSpec es{};
+            es.vocab_size = kFakeVocabSize;
+            es.hidden_size = 512U;
+            es.embedding_dim = 768U;
+            es.num_layers = 24U;
+            es.max_context_tokens = (cfg.max_context_tokens > 0U) ? cfg.max_context_tokens : 2048U;
+            es.max_batch = (cfg.max_batch > 0U) ? cfg.max_batch : 16U;
+            es.vram_weights_bytes = 512ULL * kMiB;
+            es.vram_vision_bytes = 128ULL * kMiB;
+            es.vram_audio_bytes = 256ULL * kMiB;
+            es.vision_mode = WARP_VISION_MODE_VRAM;
+            es.audio_mode = WARP_AUDIO_MODE_VRAM;
+            es.supports_vision = true;
+            es.supports_audio = true;
+            ModelLoadOutcome out{};
+            out.embed_facade = std::make_unique<FakeEmbedFacade>(es, emb_counters);
+            out.status = WARP_OK;
+            return out;
+        }
+        ModelLoadOutcome out{};
+        out.facade = std::make_unique<FakeVisionPipeAFacade>(
+            cfg.model_id, true, std::make_shared<FakeVisionPipeAFacade::Counters>(), true, 3840);
+        out.status = WARP_OK;
+        return out;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd_a = -1;
+    int efd_b = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd_a), WARP_OK);
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd_b), WARP_OK);
+    EXPECT_NE(efd_a, efd_b);
+
+    const warp_model_config_t chat_cfg = make_model_cfg("chat-a");
+    ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
+
+    warp_model_config_t emb_cfg = make_model_cfg("embed-b");
+    emb_cfg.max_batch = 16U;
+    emb_cfg.max_context_tokens = 2048U;
+    warp_model_load_result_t load_res{};
+    load_res.struct_size = sizeof(load_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &emb_cfg, &load_res), WARP_OK);
+    EXPECT_EQ(load_res.residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(load_res.vram_audio_bytes, 256ULL * kMiB);
+
+    std::array<warp_model_info_t, 4> infos{};
+    for (auto& inf : infos) {
+        inf.struct_size = sizeof(inf);
+    }
+    uint32_t model_cnt = 0U;
+    ASSERT_EQ(warp_models_query(eng.get(), infos.data(), 4U, &model_cnt), WARP_OK);
+    ASSERT_EQ(model_cnt, 2U);
+    bool found_b = false;
+    for (uint32_t i = 0U; i < model_cnt; ++i) {
+        if (std::string_view(infos[i].model_id) == "embed-b") {
+            found_b = true;
+            EXPECT_EQ(infos[i].pipeline, static_cast<uint32_t>(WARP_PIPELINE_B));
+            EXPECT_EQ(infos[i].embedding_dim, 768U);
+            EXPECT_EQ(infos[i].has_vision, 1U);
+            EXPECT_EQ(infos[i].has_audio, 1U);
+            EXPECT_EQ(infos[i].vram_audio_bytes, 256ULL * kMiB);
+        }
+    }
+    ASSERT_TRUE(found_b);
+
+    // Batched text embedding (B = 3, MRL dim = 256).
+    {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 4096ULL, &lease), WARP_OK);
+        const std::array<int32_t, 6> toks = {10, 20, 30, 40, 50, 60};
+        const std::array<uint32_t, 4> offs = {0U, 2U, 4U, 6U};
+        (void)pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs);
+
+        warp_request_t req{};
+        req.struct_size = sizeof(req);
+        req.task_kind = WARP_TASK_EMBED;
+        req.request_id = 9001ULL;
+        req.model_id = "embed-b";
+        req.staging_lease_handle = lease.handle;
+        req.priority = WARP_PRIORITY_P0_ULTRA;
+        req.embed_dimensions = 256U;
+        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+        const auto evs = drain_pipeline_until_finished(eng.get(), WARP_PIPELINE_B, efd_b, 9001ULL);
+        ASSERT_EQ(evs.size(), 3U);
+        for (size_t b = 0U; b < 3U; ++b) {
+            EXPECT_EQ(evs[b].event_kind, static_cast<uint8_t>(WARP_EVENT_EMBED));
+            EXPECT_EQ(evs[b].output_slab_kind, static_cast<uint8_t>(WARP_SLAB_EMBED));
+            EXPECT_EQ(evs[b].step_index, static_cast<uint32_t>(b));
+            EXPECT_EQ(evs[b].aux_u32, 256U);
+            EXPECT_EQ(evs[b].output_slab_bytes, 256U * sizeof(float));
+            EXPECT_EQ((evs[b].flags & WARP_EVENT_FLAG_FINISHED) != 0U, b == 2U);
+            ASSERT_NE(evs[b].output_slab_data, nullptr);
+            const auto* vec = static_cast<const float*>(evs[b].output_slab_data);
+            double norm_sq = 0.0;
+            for (uint32_t d = 0U; d < 256U; ++d) {
+                norm_sq += static_cast<double>(vec[d]) * static_cast<double>(vec[d]);
+            }
+            EXPECT_NEAR(std::sqrt(norm_sq), 1.0, 1e-5);
+            ASSERT_EQ(warp_output_release(eng.get(), evs[b].output_slab_handle), WARP_OK);
+        }
+        // Negative control: double output_release on a Pipeline B slab handle.
+        EXPECT_EQ(warp_output_release(eng.get(), evs[0].output_slab_handle),
+                  WARP_ERR_INVALID_HANDLE);
+    }
+
+    // Multimodal IMAGE_RGB8 + AUDIO_MEL128 embed request on Pipeline B.
+    {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 128ULL * 1024ULL, &lease), WARP_OK);
+        const std::array<int32_t, 8> toks = {2, 10, 11, 12, 13, 14, 15, 16};
+        const std::array<uint32_t, 2> offs = {0U, 8U};
+        warp_media_item_desc_t img{};
+        img.kind = WARP_MEDIA_IMAGE_RGB8;
+        img.token_offset = 1U;
+        img.token_count = 1U;
+        img.dim0 = 48U;
+        img.dim1 = 48U;
+        img.dim2 = 3U;
+        img.byte_length = 48ULL * 48ULL * 3ULL;
+        warp_media_item_desc_t aud{};
+        aud.kind = WARP_MEDIA_AUDIO_MEL128;
+        aud.token_offset = 4U;
+        aud.token_count = 2U;
+        aud.dim0 = 8U;
+        aud.dim1 = 128U;
+        aud.dim2 = 4U;
+        aud.byte_length = 8ULL * 128ULL * 4ULL;
+        const std::array<warp_media_item_desc_t, 2> items = {img, aud};
+        const std::array<uint32_t, 2> item_seqs = {0U, 0U};
+        (void)pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs, items, item_seqs);
+
+        warp_request_t req{};
+        req.struct_size = sizeof(req);
+        req.task_kind = WARP_TASK_EMBED;
+        req.request_id = 9002ULL;
+        req.model_id = "embed-b";
+        req.staging_lease_handle = lease.handle;
+        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+        const auto evs = drain_pipeline_until_finished(eng.get(), WARP_PIPELINE_B, efd_b, 9002ULL);
+        ASSERT_EQ(evs.size(), 1U);
+        EXPECT_EQ(evs[0].aux_u32, 768U);
+        ASSERT_EQ(warp_output_release(eng.get(), evs[0].output_slab_handle), WARP_OK);
+    }
+
+    // Negative controls for malformed embed envelopes and cross-pipeline media rejections.
+    {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+        const std::array<int32_t, 4> toks = {1, 2, 3, 4};
+        const std::array<uint32_t, 2> offs = {0U, 4U};
+
+        warp_request_t bad_req{};
+        bad_req.struct_size = sizeof(bad_req);
+        bad_req.task_kind = WARP_TASK_EMBED;
+        bad_req.request_id = 9010ULL;
+        bad_req.model_id = "embed-b";
+        bad_req.staging_lease_handle = lease.handle;
+
+        // 1. Bad magic.
+        auto packed = pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs);
+        packed.hdr.magic = 0xDEADBEEFU;
+        std::memcpy(lease.data, &packed.hdr, sizeof(packed.hdr));
+        EXPECT_EQ(warp_submit(eng.get(), &bad_req), WARP_ERR_INVALID_ARG);
+
+        // 2. Out-of-bounds media token span.
+        warp_media_item_desc_t oob_img{};
+        oob_img.kind = WARP_MEDIA_IMAGE_RGB8;
+        oob_img.token_offset = 4U;
+        oob_img.token_count = 1U;
+        oob_img.dim0 = 48U;
+        oob_img.dim1 = 48U;
+        oob_img.dim2 = 3U;
+        oob_img.byte_length = 48ULL * 48ULL * 3ULL;
+        const std::array<uint32_t, 1> seq0 = {0U};
+        (void)pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs,
+                                    std::span<const warp_media_item_desc_t>(&oob_img, 1U), seq0);
+        EXPECT_EQ(warp_submit(eng.get(), &bad_req), WARP_ERR_INVALID_ARG);
+
+        // 3. AUDIO_PCM16K rejected on Pipeline B.
+        warp_media_item_desc_t pcm{};
+        pcm.kind = WARP_MEDIA_AUDIO_PCM16K;
+        pcm.token_offset = 1U;
+        pcm.token_count = 1U;
+        pcm.dim0 = 640U;
+        pcm.dim1 = 1U;
+        pcm.dim2 = 4U;
+        pcm.byte_length = 640ULL * 4ULL;
+        (void)pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs,
+                                    std::span<const warp_media_item_desc_t>(&pcm, 1U), seq0);
+        EXPECT_EQ(warp_submit(eng.get(), &bad_req), WARP_ERR_UNSUPPORTED);
+
+        // 4. AUDIO_MEL128 rejected on Pipeline A.
+        const std::array<int32_t, 6> prompt = {2, 10, 11, 12, 13, 14};
+        const auto mel_item =
+            make_test_media_desc(WARP_MEDIA_AUDIO_MEL128, 1U, 2U, 8U, 128U, 4U, 1ULL, 2ULL);
+        auto staged =
+            pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt,
+                                       std::span<const warp_media_item_desc_t>(&mel_item, 1U));
+        auto pipe_a_mel = make_multimodal_rejection_request(9011ULL, "chat-a", staged, lease.handle,
+                                                            WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &pipe_a_mel), WARP_ERR_UNSUPPORTED);
+
+        EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+    }
+
+    // Metrics, cache_clear, hot reconfig, and unload on Pipeline B.
+    warp_engine_metrics_t m{};
+    m.struct_size = sizeof(m);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.embed_requests_total, 2ULL);
+    EXPECT_EQ(m.embed_items_total, 4ULL);
+    EXPECT_EQ(m.embed_eager_launches, 2ULL);
+    EXPECT_EQ(m.vision_images_total, 1ULL);
+    EXPECT_EQ(m.audio_clips_total, 1ULL);
+    EXPECT_EQ(m.staging_leases_live, 0ULL);
+    EXPECT_EQ(m.output_slabs_live, 0ULL);
+
+    EXPECT_EQ(warp_cache_clear(eng.get(), "embed-b"), WARP_OK);
+    warp_model_config_t reconf = emb_cfg;
+    reconf.model_path = nullptr;
+    reconf.max_batch = 8U;
+    EXPECT_EQ(warp_model_load(eng.get(), &reconf, &load_res), WARP_OK);
+    EXPECT_EQ(emb_counters->reconfig_calls.load(), 1ULL);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_UNLOADED), WARP_OK);
+}
+
+TEST(C99EngineHostTest, DualPipelineConcurrentTSanStressAndDisjointSlabs) {
+    auto gen_counters = std::make_shared<FakeFacadeCounters>();
+    auto emb_counters = std::make_shared<FakeEmbedFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 128U;
+    opts.staging_pool_bytes = 8ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.model_loader = [gen_counters, emb_counters](const warp_model_config_t& cfg,
+                                                      const scheduler::SchedulerConfig&,
+                                                      const warp_prober_result_t&) {
+        if (std::string_view(cfg.model_id) == "embed-b") {
+            EmbedModelSpec es{};
+            es.vocab_size = kFakeVocabSize;
+            es.hidden_size = 512U;
+            es.embedding_dim = 768U;
+            es.num_layers = 24U;
+            es.max_context_tokens = 2048U;
+            es.max_batch = 32U;
+            es.vram_weights_bytes = 256ULL * kMiB;
+            ModelLoadOutcome out{};
+            out.embed_facade = std::make_unique<FakeEmbedFacade>(es, emb_counters);
+            out.status = WARP_OK;
+            return out;
+        }
+        ModelLoadOutcome out{};
+        out.facade = std::make_unique<FakePipeAFacade>(cfg.model_id, gen_counters);
+        out.status = WARP_OK;
+        return out;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    const warp_model_config_t chat_cfg = make_model_cfg("chat-a");
+    ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
+    warp_model_config_t emb_cfg = make_model_cfg("embed-b");
+    emb_cfg.max_batch = 32U;
+    emb_cfg.max_context_tokens = 2048U;
+    ASSERT_EQ(warp_model_load(eng.get(), &emb_cfg, nullptr), WARP_OK);
+
+    int efd_a = -1;
+    int efd_b = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd_a), WARP_OK);
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd_b), WARP_OK);
+
+    constexpr int kReqsPerPipe = 24;
+    std::atomic<int> done_a{0};
+    std::atomic<int> done_b{0};
+
+    std::thread drain_a([&]() {
+        while (done_a.load(std::memory_order_acquire) < kReqsPerPipe) {
+            std::array<warp_event_t, 32> buf{};
+            uint32_t got = 0U;
+            ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, buf.data(), 32U, &got),
+                      WARP_OK);
+            for (uint32_t i = 0U; i < got; ++i) {
+                if (buf[i].output_slab_handle != 0ULL) {
+                    EXPECT_EQ(warp_output_release(eng.get(), buf[i].output_slab_handle), WARP_OK);
+                }
+                if ((buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    done_a.fetch_add(1, std::memory_order_release);
+                }
+            }
+            if (got == 0U) {
+                pollfd pfd{.fd = efd_a, .events = POLLIN, .revents = 0};
+                if (::poll(&pfd, 1U, 20) > 0) {
+                    uint64_t cnt = 0ULL;
+                    while (::read(efd_a, &cnt, sizeof(cnt)) > 0) {
+                    }
+                }
+            }
+        }
+    });
+
+    std::thread drain_b([&]() {
+        while (done_b.load(std::memory_order_acquire) < kReqsPerPipe) {
+            std::array<warp_event_t, 32> buf{};
+            uint32_t got = 0U;
+            ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_B, buf.data(), 32U, &got),
+                      WARP_OK);
+            for (uint32_t i = 0U; i < got; ++i) {
+                EXPECT_EQ(buf[i].event_kind, static_cast<uint8_t>(WARP_EVENT_EMBED));
+                if (buf[i].output_slab_handle != 0ULL) {
+                    EXPECT_EQ(warp_output_release(eng.get(), buf[i].output_slab_handle), WARP_OK);
+                }
+                if ((buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    done_b.fetch_add(1, std::memory_order_release);
+                }
+            }
+            if (got == 0U) {
+                pollfd pfd{.fd = efd_b, .events = POLLIN, .revents = 0};
+                if (::poll(&pfd, 1U, 20) > 0) {
+                    uint64_t cnt = 0ULL;
+                    while (::read(efd_b, &cnt, sizeof(cnt)) > 0) {
+                    }
+                }
+            }
+        }
+    });
+
+    std::thread submit_a([&]() {
+        const std::array<int32_t, 4> prompt = {2, 10, 20, 30};
+        for (int i = 0; i < kReqsPerPipe; ++i) {
+            warp_request_t req{};
+            req.struct_size = sizeof(req);
+            req.task_kind = WARP_TASK_GENERATE;
+            req.request_id = 10000ULL + static_cast<uint64_t>(i);
+            req.model_id = "chat-a";
+            req.prompt_tokens = prompt.data();
+            req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+            req.max_new_tokens = 3U;
+            req.top_logprobs = 4U;
+            while (warp_submit(eng.get(), &req) == WARP_REFUSED_CAPACITY) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    });
+
+    std::thread submit_b([&]() {
+        const std::array<int32_t, 4> toks = {5, 6, 7, 8};
+        const std::array<uint32_t, 2> offs = {0U, 4U};
+        for (int i = 0; i < kReqsPerPipe; ++i) {
+            warp_staging_lease_t lease{};
+            lease.struct_size = sizeof(lease);
+            while (warp_staging_acquire(eng.get(), 4096ULL, &lease) != WARP_OK) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            (void)pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs);
+            warp_request_t req{};
+            req.struct_size = sizeof(req);
+            req.task_kind = WARP_TASK_EMBED;
+            req.request_id = 20000ULL + static_cast<uint64_t>(i);
+            req.model_id = "embed-b";
+            req.staging_lease_handle = lease.handle;
+            req.priority = WARP_PRIORITY_P0_ULTRA;
+            req.embed_dimensions = 128U;
+            while (warp_submit(eng.get(), &req) == WARP_REFUSED_CAPACITY) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            warp_engine_metrics_t mm{};
+            mm.struct_size = sizeof(mm);
+            EXPECT_EQ(warp_engine_metrics(eng.get(), &mm), WARP_OK);
+        }
+    });
+
+    submit_a.join();
+    submit_b.join();
+    drain_a.join();
+    drain_b.join();
+
+    warp_engine_metrics_t m{};
+    m.struct_size = sizeof(m);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.embed_requests_total, static_cast<uint64_t>(kReqsPerPipe));
+    EXPECT_EQ(m.embed_items_total, static_cast<uint64_t>(kReqsPerPipe));
+    EXPECT_EQ(m.embed_graph_launches, static_cast<uint64_t>(kReqsPerPipe));
+    EXPECT_EQ(m.staging_leases_live, 0ULL);
+    EXPECT_EQ(m.output_slabs_live, 0ULL);
+}
+
+class FakeSafePointKvPipeAFacade final : public scheduler::PipeAEngineFacade {
+  public:
+    struct ReclaimStats {
+        std::atomic<uint64_t> reclaim_calls{0ULL};
+        std::atomic<uint64_t> wrong_thread_calls{0ULL};
+        std::mutex tid_mu;
+        std::optional<std::thread::id> worker_a_tid;
+    };
+
+    FakeSafePointKvPipeAFacade(std::string model_id, PhysicalPageReservoir& reservoir,
+                               StreamQuiescer& quiescer, std::shared_ptr<ReclaimStats> stats)
+        : stats_(std::move(stats)) {
+        info_.model_id = std::move(model_id);
+        info_.vocab_size = kFakeVocabSize;
+        info_.hidden_size = 512;
+        info_.num_layers = 4;
+        info_.max_context_tokens = 2048;
+        info_.vram_weights_bytes = 2ULL * kVmmPageBytes;
+        dialect_.eos_token_ids = {1};
+        auto kv_res = VirtualArena::create(reservoir, quiescer,
+                                           VirtualArenaConfig{.virtual_bytes = 4ULL * kVmmPageBytes,
+                                                              .trailing_guard_pages = 1U,
+                                                              .internal_guard_pages = {}});
+        EXPECT_TRUE(kv_res.ok());
+        kv_arena_ = std::move(*kv_res.value);
+        EXPECT_EQ(kv_arena_.map_range(0U, 4U), WARP_OK);
+    }
+
+    void record_worker_thread() {
+        const std::scoped_lock lk(stats_->tid_mu);
+        if (!stats_->worker_a_tid.has_value()) {
+            stats_->worker_a_tid = std::this_thread::get_id();
+        }
+    }
+
+    warp_status_t submit(const scheduler::GenerationRequest& req) override {
+        record_worker_thread();
+        pending_.push_back(req);
+        return WARP_OK;
+    }
+
+    warp_status_t step(const scheduler::StepCallback& on_event) override {
+        record_worker_thread();
+        if (pending_.empty()) {
+            return WARP_OK;
+        }
+        const auto req = pending_.front();
+        pending_.pop_front();
+        scheduler::StepEvent ev{};
+        ev.request_id = req.request_id;
+        ev.token_id = 42;
+        ev.is_finished = true;
+        ev.status = WARP_OK;
+        ev.finish_reason = WARP_FINISH_STOP;
+        if (on_event) {
+            on_event(ev);
+        }
+        return WARP_OK;
+    }
+
+    warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+        while (!pending_.empty()) {
+            (void)step(on_event);
+        }
+        return WARP_OK;
+    }
+    warp_status_t cancel(uint64_t) override { return WARP_OK; }
+    warp_status_t answer_now(uint64_t) override { return WARP_OK; }
+    warp_status_t clear_cache() override { return WARP_OK; }
+    warp_status_t score_forced(const scheduler::ForcedScoreRequest&,
+                               scheduler::ForcedScoreResult&) override {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    scheduler::EngineMetrics metrics() const override { return {}; }
+    const scheduler::EngineModelInfo& model_info() const override { return info_; }
+    const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+    [[nodiscard]] size_t reclaimable_kv_pages() const noexcept override {
+        return kv_arena_.mapped_pages();
+    }
+    [[nodiscard]] size_t evict_unpinned_kv_pages(size_t target_pages) override {
+        stats_->reclaim_calls.fetch_add(1ULL, std::memory_order_relaxed);
+        {
+            const std::scoped_lock lk(stats_->tid_mu);
+            if (stats_->worker_a_tid.has_value() &&
+                *stats_->worker_a_tid != std::this_thread::get_id()) {
+                stats_->wrong_thread_calls.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }
+        const size_t mapped = kv_arena_.mapped_pages();
+        const size_t to_evict = std::min(mapped, target_pages);
+        if (to_evict > 0U) {
+            EXPECT_EQ(kv_arena_.unmap_range(mapped - to_evict, to_evict), WARP_OK);
+        }
+        return to_evict;
+    }
+    [[nodiscard]] scheduler::EngineMemorySnapshot memory_snapshot() const noexcept override {
+        scheduler::EngineMemorySnapshot s{};
+        s.kv_global_mapped_bytes = kv_arena_.mapped_pages() * kVmmPageBytes;
+        return s;
+    }
+
+  private:
+    scheduler::EngineModelInfo info_{};
+    sampling::ReasoningDialect dialect_{};
+    VirtualArena kv_arena_;
+    std::shared_ptr<ReclaimStats> stats_;
+    std::deque<scheduler::GenerationRequest> pending_;
+};
+
+TEST(C99EngineHostTest, DualPipelineSafePointEncoderRegionReclaimUnderTSan) {
+    vmm_test::FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    // Tight reservoir: 1 zero-page + 4 slab pages + 4 KV pages = 9 pages total so any 2-page
+    // EncoderRegion borrow from Pipeline B MUST trigger safe-point KV eviction on Pipeline A!
+    auto reservoir = vmm_test::create_reservoir_or_fail(driver, 9ULL);
+    auto scratch_res =
+        ScratchArena::create(*reservoir, quiescer,
+                             ScratchArenaConfig{.slab_bytes = 4ULL * kVmmPageBytes,
+                                                .encoder_region_bytes = 4ULL * kVmmPageBytes,
+                                                .persistent_bytes = kVmmPageBytes});
+    ASSERT_TRUE(scratch_res.ok());
+    ScratchArena scratch = std::move(*scratch_res.value);
+
+    auto reclaim_stats = std::make_shared<FakeSafePointKvPipeAFacade::ReclaimStats>();
+    auto emb_counters = std::make_shared<FakeEmbedFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    BudgetSnapshot tight_budget{};
+    tight_budget.gpu_tier = WARP_TIER_16G;
+    tight_budget.sm_count = 36U;
+    tight_budget.vram_total_bytes = 16ULL * kVmmPageBytes;
+    tight_budget.vram_usable_bytes = 12ULL * kVmmPageBytes;
+    tight_budget.va_scratch_bytes = 4ULL * kVmmPageBytes;
+    tight_budget.vram_reserved_runtime_overhead_bytes = 4ULL * kVmmPageBytes;
+    tight_budget.vram_allocated_runtime_overhead_bytes = 4ULL * kVmmPageBytes;
+    tight_budget.vram_budget_for_arenas_bytes = 8ULL * kVmmPageBytes;
+    tight_budget.host.ram_available_bytes = 32ULL * kGiB;
+    tight_budget.host.pinned_budget_bytes = 8ULL * kGiB;
+    tight_budget.host.rlimit_memlock_remaining_bytes = std::numeric_limits<uint64_t>::max();
+
+    EngineTestHooks hooks{};
+    hooks.base_budget_override = tight_budget;
+    hooks.reservoir = reservoir.get();
+    hooks.quiescer = &quiescer;
+    hooks.scratch_arena = &scratch;
+    hooks.footprint_inspector = [](const warp_model_config_t& cfg) {
+        ModelFootprintSpec spec{};
+        if (std::string_view(cfg.model_id) == "embed-b") {
+            spec.arch_id = static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2);
+            spec.pipeline_kind = WARP_PIPELINE_B;
+            spec.stateless_readout = true;
+            spec.default_priority = WARP_MODEL_PRIORITY_P0_SYSTEM1;
+            spec.native_context_tokens = 2048U;
+            spec.vocab_size = kFakeVocabSize;
+            spec.hidden_size = 512U;
+            spec.embedding_dim = 768U;
+            spec.default_max_batch = 8U;
+            spec.weights.vram_bytes = kVmmPageBytes;
+            spec.vision.bytes = 2ULL * kVmmPageBytes;
+            spec.vision.encoder_borrow_pages = 2U;
+        } else {
+            spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+            spec.pipeline_kind = WARP_PIPELINE_A;
+            spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+            spec.default_priority = WARP_MODEL_PRIORITY_P1;
+            spec.native_context_tokens = 2048U;
+            spec.vocab_size = kFakeVocabSize;
+            spec.hidden_size = 512U;
+            spec.kv.global_layers = 1U;
+            spec.kv.global_kv_heads = 1U;
+            spec.kv.global_head_dim = 64U;
+            spec.default_max_batch = 2U;
+            spec.weights.vram_bytes = kVmmPageBytes;
+        }
+        return Result<ModelFootprintSpec>::success(spec);
+    };
+    hooks.model_loader = [res_ptr = reservoir.get(), q_ptr = &quiescer, sc_ptr = &scratch,
+                          reclaim_stats, emb_counters](const warp_model_config_t& cfg,
+                                                       const scheduler::SchedulerConfig&,
+                                                       const warp_prober_result_t&) {
+        if (std::string_view(cfg.model_id) == "embed-b") {
+            EmbedModelSpec es{};
+            es.vocab_size = kFakeVocabSize;
+            es.hidden_size = 512U;
+            es.embedding_dim = 768U;
+            es.num_layers = 24U;
+            es.max_context_tokens = 2048U;
+            es.max_batch = 8U;
+            es.vram_weights_bytes = 2ULL * kVmmPageBytes;
+            es.vision_mode = WARP_VISION_MODE_ENCODER_REGION;
+            es.supports_vision = true;
+            ModelLoadOutcome out{};
+            out.embed_facade = std::make_unique<FakeEmbedFacade>(es, emb_counters, sc_ptr, 2U);
+            out.status = WARP_OK;
+            return out;
+        }
+        ModelLoadOutcome out{};
+        out.facade = std::make_unique<FakeSafePointKvPipeAFacade>(cfg.model_id, *res_ptr, *q_ptr,
+                                                                  reclaim_stats);
+        out.status = WARP_OK;
+        return out;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    warp_model_config_t chat_cfg = make_model_cfg("chat-a");
+    chat_cfg.max_context_tokens = 2048U;
+    chat_cfg.max_batch = 2U;
+    ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
+    warp_model_config_t emb_cfg = make_model_cfg("embed-b");
+    emb_cfg.max_context_tokens = 2048U;
+    emb_cfg.max_batch = 8U;
+    emb_cfg.vision_mode = WARP_VISION_MODE_ENCODER_REGION;
+    ASSERT_EQ(warp_model_load(eng.get(), &emb_cfg, nullptr), WARP_OK);
+
+    int efd_a = -1;
+    int efd_b = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd_a), WARP_OK);
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd_b), WARP_OK);
+
+    // Run 1 Pipeline A request first so worker_a_tid is recorded in reclaim_stats.
+    {
+        const std::array<int32_t, 2> prompt = {2, 3};
+        warp_request_t req{};
+        req.struct_size = sizeof(req);
+        req.task_kind = WARP_TASK_GENERATE;
+        req.request_id = 30001ULL;
+        req.model_id = "chat-a";
+        req.prompt_tokens = prompt.data();
+        req.prompt_token_count = 2U;
+        req.max_new_tokens = 1U;
+        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+        const auto evs = drain_pipeline_until_finished(eng.get(), WARP_PIPELINE_A, efd_a, 30001ULL);
+        ASSERT_EQ(evs.size(), 1U);
+    }
+
+    // Force tight 9-page cap right before borrowing so EncoderRegion MUST trigger safe-point KV
+    // reclaim regardless of governor headroom rounding.
+    reservoir->set_max_pages(9ULL);
+
+    // Trigger multimodal embed on Pipeline B -> borrows 2 pages from ScratchArena -> triggers
+    // governor reclaim -> must execute evict_unpinned_kv_pages strictly on worker_a's thread!
+    {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+        const std::array<int32_t, 4> toks = {2, 10, 11, 12};
+        const std::array<uint32_t, 2> offs = {0U, 4U};
+        warp_media_item_desc_t img{};
+        img.kind = WARP_MEDIA_IMAGE_RGB8;
+        img.token_offset = 1U;
+        img.token_count = 1U;
+        img.dim0 = 48U;
+        img.dim1 = 48U;
+        img.dim2 = 3U;
+        img.byte_length = 48ULL * 48ULL * 3ULL;
+        const std::array<uint32_t, 1> seq0 = {0U};
+        (void)pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs,
+                                    std::span<const warp_media_item_desc_t>(&img, 1U), seq0);
+        warp_request_t req{};
+        req.struct_size = sizeof(req);
+        req.task_kind = WARP_TASK_EMBED;
+        req.request_id = 30002ULL;
+        req.model_id = "embed-b";
+        req.staging_lease_handle = lease.handle;
+        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+        const auto evs = drain_pipeline_until_finished(eng.get(), WARP_PIPELINE_B, efd_b, 30002ULL);
+        ASSERT_EQ(evs.size(), 1U);
+        EXPECT_EQ(evs[0].status, static_cast<uint32_t>(WARP_OK));
+        ASSERT_EQ(warp_output_release(eng.get(), evs[0].output_slab_handle), WARP_OK);
+    }
+
+    EXPECT_GT(reclaim_stats->reclaim_calls.load(), 0ULL);
+    EXPECT_EQ(reclaim_stats->wrong_thread_calls.load(), 0ULL);
+    EXPECT_EQ(emb_counters->encoder_borrows.load(), 1ULL);
+    EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+}
+
+class ParkableEmbedFacade final : public EmbedModelFacade {
+  public:
+    static constexpr size_t kArenaPages = 2U;
+    static constexpr uint64_t kArenaBytes = kArenaPages * kVmmPageBytes;
+    static constexpr uint32_t kWeightTag = 0x517EB00BU;
+
+    struct Controls {
+        std::atomic<uint64_t> run_calls{0ULL};
+        std::atomic<uint64_t> reconfig_calls{0ULL};
+        std::atomic<uint64_t> park_cb_calls{0ULL};
+        std::atomic<uint64_t> reactivate_cb_calls{0ULL};
+        std::atomic<warp_status_t> next_run_status{WARP_OK};
+        std::atomic<warp_status_t> next_reconfig_status{WARP_OK};
+        std::atomic<bool> emit_bad_output_size{false};
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool gate_active = false;
+        bool entered = false;
+        bool release = false;
+    };
+
+    ParkableEmbedFacade(HostMockResidencyEnv* env, EmbedModelSpec spec,
+                        std::shared_ptr<Controls> controls)
+        : env_(env), spec_(spec), controls_(std::move(controls)) {
+        if (env_ != nullptr) {
+            auto out = VirtualArena::create(*env_->reservoir, env_->quiescer,
+                                            VirtualArenaConfig{.virtual_bytes = kArenaBytes,
+                                                               .trailing_guard_pages = 1U,
+                                                               .internal_guard_pages = {}});
+            EXPECT_TRUE(out.ok());
+            arena_ = std::move(*out.value);
+            EXPECT_EQ(arena_.map_range(0U, kArenaPages), WARP_OK);
+            env_->write_weight_tag(arena_, kWeightTag);
+        }
+    }
+
+    ~ParkableEmbedFacade() noexcept override = default;
+
+    [[nodiscard]] EmbedModelSpec spec() const noexcept override { return spec_; }
+
+    [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override {
+        return arena_.valid() ? std::vector<VirtualArena*>{&arena_} : std::vector<VirtualArena*>{};
+    }
+
+    void on_weights_parked() noexcept override {
+        if (controls_ != nullptr) {
+            controls_->park_cb_calls.fetch_add(1ULL);
+        }
+    }
+
+    [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override {
+        if (controls_ != nullptr) {
+            controls_->reactivate_cb_calls.fetch_add(1ULL);
+        }
+        return WARP_OK;
+    }
+
+    [[nodiscard]] bool cuda_graphs_enabled() const noexcept override { return graphs_enabled_; }
+
+    [[nodiscard]] warp_status_t reconfigure(uint32_t max_context_tokens, uint32_t max_batch,
+                                            bool enable_cuda_graphs) override {
+        if (controls_ != nullptr) {
+            controls_->reconfig_calls.fetch_add(1ULL);
+            if (const warp_status_t st = controls_->next_reconfig_status.load(); st != WARP_OK) {
+                return st;
+            }
+        }
+        spec_.max_context_tokens = max_context_tokens;
+        spec_.max_batch = max_batch;
+        graphs_enabled_ = enable_cuda_graphs;
+        return WARP_OK;
+    }
+
+    [[nodiscard]] warp_status_t run_embed(const EmbedRunInput& input,
+                                          std::vector<float>& out_embeddings,
+                                          EmbedRunTelemetry* out_telemetry) noexcept override {
+        try {
+            if (controls_ != nullptr) {
+                controls_->run_calls.fetch_add(1ULL);
+                {
+                    std::unique_lock lock(controls_->gate_mu);
+                    if (controls_->gate_active) {
+                        controls_->entered = true;
+                        controls_->gate_cv.notify_all();
+                        controls_->gate_cv.wait(lock, [this] { return controls_->release; });
+                    }
+                }
+                if (const warp_status_t st = controls_->next_run_status.load(); st != WARP_OK) {
+                    return st;
+                }
+            }
+            if (env_ != nullptr && arena_.valid() && env_->read_weight_tag(arena_) != kWeightTag) {
+                return WARP_ERR_INTERNAL;
+            }
+            const size_t batch_size =
+                (input.seq_offsets.size() >= 2U) ? (input.seq_offsets.size() - 1U) : 0U;
+            const uint32_t dim = (input.dimensions > 0U) ? input.dimensions : spec_.embedding_dim;
+            if (controls_ != nullptr && controls_->emit_bad_output_size.load()) {
+                out_embeddings.assign(1U, 1.0F);
+                return WARP_OK;
+            }
+            out_embeddings.assign(batch_size * static_cast<size_t>(dim),
+                                  1.0F / std::sqrt(static_cast<float>(dim)));
+            if (out_telemetry != nullptr) {
+                out_telemetry->graph_launches = 1ULL;
+            }
+            return WARP_OK;
+        } catch (...) {
+            return WARP_ERR_INTERNAL;
+        }
+    }
+
+  private:
+    HostMockResidencyEnv* env_ = nullptr;
+    EmbedModelSpec spec_{};
+    std::shared_ptr<Controls> controls_;
+    VirtualArena arena_;
+    bool graphs_enabled_ = true;
+};
+
+[[nodiscard]] warp_status_t submit_text_embed(warp_engine_t* eng, uint64_t req_id,
+                                              const char* model_id) {
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    if (const warp_status_t st = warp_staging_acquire(eng, 4096ULL, &lease); st != WARP_OK) {
+        return st;
+    }
+    const std::array<int32_t, 3> toks = {2, 11, 23};
+    const std::array<uint32_t, 2> offs = {0U, 3U};
+    (void)pack_test_embed_lease(lease.data, lease.capacity_bytes, toks, offs);
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_EMBED;
+    req.request_id = req_id;
+    req.model_id = model_id;
+    req.staging_lease_handle = lease.handle;
+    const warp_status_t st = warp_submit(eng, &req);
+    if (st != WARP_OK) {
+        (void)warp_staging_release(eng, lease.handle);
+    }
+    return st;
+}
+
+[[nodiscard]] std::optional<warp_model_info_t> find_model_info(warp_engine_t* eng,
+                                                               std::string_view model_id) {
+    std::array<warp_model_info_t, 8> infos{};
+    for (warp_model_info_t& info : infos) {
+        info.struct_size = sizeof(info);
+    }
+    uint32_t count = 0U;
+    if (warp_models_query(eng, infos.data(), static_cast<uint32_t>(infos.size()), &count) !=
+        WARP_OK) {
+        return std::nullopt;
+    }
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (std::string_view(infos[i].model_id) == model_id) {
+            return infos[i];
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] warp_model_info_t require_model_info(warp_engine_t* eng, std::string_view model_id) {
+    const std::optional<warp_model_info_t> info = find_model_info(eng, model_id);
+    EXPECT_TRUE(info.has_value()) << "missing model: " << model_id;
+    return info.value_or(warp_model_info_t{});
+}
+
+[[nodiscard]] ModelFootprintSpec make_parkable_embed_spec() noexcept {
+    ModelFootprintSpec spec{};
+    spec.arch_id = static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2);
+    spec.pipeline_kind = WARP_PIPELINE_B;
+    spec.stateless_readout = true;
+    spec.default_priority = WARP_MODEL_PRIORITY_P1;
+    spec.native_context_tokens = 2048U;
+    spec.vocab_size = kFakeVocabSize;
+    spec.hidden_size = 512U;
+    spec.embedding_dim = 768U;
+    spec.default_max_batch = 8U;
+    spec.weights.vram_bytes = ParkableEmbedFacade::kArenaBytes;
+    return spec;
+}
+
+[[nodiscard]] EmbedModelSpec
+make_parkable_embed_model_spec(const warp_model_config_t& cfg) noexcept {
+    EmbedModelSpec es{};
+    es.vocab_size = kFakeVocabSize;
+    es.hidden_size = 512U;
+    es.embedding_dim = 768U;
+    es.num_layers = 24U;
+    es.max_context_tokens = (cfg.max_context_tokens > 0U) ? cfg.max_context_tokens : 2048U;
+    es.max_batch = (cfg.max_batch > 0U) ? cfg.max_batch : 8U;
+    es.vram_weights_bytes = ParkableEmbedFacade::kArenaBytes;
+    return es;
+}
+
+TEST(C99EngineHostTest, PipeBLifecycleParkReactivateUnparkCacheClearUnload) {
+    HostMockResidencyEnv res_env;
+    auto controls = std::make_shared<ParkableEmbedFacade::Controls>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.reservoir = res_env.reservoir.get();
+    hooks.quiescer = &res_env.quiescer;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.footprint_inspector = [](const warp_model_config_t&) {
+        return Result<ModelFootprintSpec>::success(make_parkable_embed_spec());
+    };
+    hooks.model_loader = [&res_env, controls](const warp_model_config_t& cfg,
+                                              const scheduler::SchedulerConfig&,
+                                              const warp_prober_result_t&) {
+        ModelLoadOutcome out{};
+        out.embed_facade = std::make_unique<ParkableEmbedFacade>(
+            &res_env, make_parkable_embed_model_spec(cfg), controls);
+        out.status = WARP_OK;
+        return out;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd_b = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd_b), WARP_OK);
+
+    // 1. Load directly into RAM_PARKED and verify mlocked snapshot + zero VRAM weights.
+    warp_model_config_t emb_cfg = make_model_cfg("embed-b");
+    emb_cfg.max_batch = 8U;
+    emb_cfg.max_context_tokens = 1024U;
+    emb_cfg.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+    warp_model_load_result_t load_res{};
+    load_res.struct_size = sizeof(load_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &emb_cfg, &load_res), WARP_OK);
+    EXPECT_EQ(load_res.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(load_res.vram_weights_bytes, 0ULL);
+    const warp_model_info_t parked_info = require_model_info(eng.get(), "embed-b");
+    EXPECT_EQ(parked_info.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(parked_info.host_mlocked_bytes, ParkableEmbedFacade::kArenaBytes);
+
+    // 2. Submit while RAM_PARKED -> transparent auto-reactivation to VRAM_ACTIVE + valid output.
+    ASSERT_EQ(submit_text_embed(eng.get(), 31001ULL, "embed-b"), WARP_OK);
+    const auto evs = drain_pipeline_until_finished(eng.get(), WARP_PIPELINE_B, efd_b, 31001ULL);
+    ASSERT_EQ(evs.size(), 1U);
+    EXPECT_EQ(evs[0].event_kind, static_cast<uint8_t>(WARP_EVENT_EMBED));
+    EXPECT_EQ(evs[0].status, static_cast<uint32_t>(WARP_OK));
+    ASSERT_EQ(warp_output_release(eng.get(), evs[0].output_slab_handle), WARP_OK);
+    EXPECT_EQ(require_model_info(eng.get(), "embed-b").residency,
+              static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+
+    // 3. Explicit park (plus idempotent repeat), explicit unpark (plus idempotent repeat),
+    //    cache_clear on Pipeline B, invalid residency rejection, and explicit unload.
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_RAM_PARKED), WARP_OK);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_RAM_PARKED), WARP_OK);
+    EXPECT_EQ(require_model_info(eng.get(), "embed-b").residency,
+              static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    EXPECT_EQ(warp_cache_clear(eng.get(), "embed-b"), WARP_OK);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", static_cast<warp_residency_t>(99)),
+              WARP_ERR_INVALID_ARG);
+
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_UNLOADED), WARP_OK);
+    EXPECT_FALSE(find_model_info(eng.get(), "embed-b").has_value());
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_VRAM_ACTIVE),
+              WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(submit_text_embed(eng.get(), 31002ULL, "embed-b"), WARP_ERR_NOT_FOUND);
+}
+
+TEST(C99EngineHostTest, PipeBHotReconfigRollbackAndCrossPipelineEviction) {
+    HostMockResidencyEnv res_env;
+    auto controls = std::make_shared<ParkableEmbedFacade::Controls>();
+    auto cls_counters = std::make_shared<MockClassifyCounters>();
+
+    BudgetSnapshot tight_budget{};
+    tight_budget.gpu_tier = WARP_TIER_16G;
+    tight_budget.sm_count = 36U;
+    tight_budget.vram_total_bytes = 12ULL * kMiB;
+    tight_budget.vram_usable_bytes = 10ULL * kMiB;
+    tight_budget.va_scratch_bytes = 4ULL * kMiB;
+    tight_budget.vram_reserved_runtime_overhead_bytes = 4ULL * kMiB;
+    tight_budget.vram_allocated_runtime_overhead_bytes = 4ULL * kMiB;
+    tight_budget.vram_budget_for_arenas_bytes = 6ULL * kMiB;
+    tight_budget.host.pinned_budget_bytes = 128ULL * kMiB;
+    tight_budget.host.ram_available_bytes = 512ULL * kMiB;
+    tight_budget.host.rlimit_memlock_remaining_bytes = std::numeric_limits<uint64_t>::max();
+    tight_budget.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.base_budget_override = tight_budget;
+    hooks.residency_ops = res_env.make_ops();
+    hooks.reservoir = res_env.reservoir.get();
+    hooks.quiescer = &res_env.quiescer;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.footprint_inspector = [](const warp_model_config_t& cfg) {
+        if (std::string_view(cfg.model_id) == "embed-b") {
+            return Result<ModelFootprintSpec>::success(make_parkable_embed_spec());
+        }
+        ModelFootprintSpec cls_spec{};
+        cls_spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4);
+        cls_spec.pipeline_kind = WARP_PIPELINE_A;
+        cls_spec.stateless_readout = true;
+        cls_spec.default_priority = WARP_MODEL_PRIORITY_P1;
+        cls_spec.native_context_tokens = 256U;
+        cls_spec.vocab_size = kFakeVocabSize;
+        cls_spec.hidden_size = 2560U;
+        cls_spec.default_max_batch = 1U;
+        cls_spec.weights.vram_bytes = MockClassifyFacade::kArenaBytes;
+        cls_spec.weights.pinned_embed_bytes = 64ULL * kMiB;
+        return Result<ModelFootprintSpec>::success(cls_spec);
+    };
+    hooks.model_loader = [&res_env, controls, cls_counters](const warp_model_config_t& cfg,
+                                                            const scheduler::SchedulerConfig&,
+                                                            const warp_prober_result_t&) {
+        ModelLoadOutcome out{};
+        if (std::string_view(cfg.model_id) == "embed-b") {
+            out.embed_facade = std::make_unique<ParkableEmbedFacade>(
+                &res_env, make_parkable_embed_model_spec(cfg), controls);
+        } else {
+            out.classify_facade = std::make_unique<MockClassifyFacade>(&res_env, cls_counters);
+            out.pinned_ram_bytes = 64ULL * kMiB;
+        }
+        out.status = WARP_OK;
+        return out;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    // 1. Load embed-b active, run DRY_RUN reconfig, then live in-place reconfig.
+    warp_model_config_t emb_cfg = make_model_cfg("embed-b");
+    emb_cfg.max_batch = 8U;
+    emb_cfg.max_context_tokens = 1024U;
+    ASSERT_EQ(warp_model_load(eng.get(), &emb_cfg, nullptr), WARP_OK);
+
+    warp_model_config_t reconfig = emb_cfg;
+    reconfig.model_path = nullptr;
+    reconfig.max_batch = 4U;
+    reconfig.max_context_tokens = 512U;
+    reconfig.flags = WARP_MODEL_FLAG_DRY_RUN | WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;
+    warp_model_load_result_t dry_res{};
+    dry_res.struct_size = sizeof(dry_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &reconfig, &dry_res), WARP_OK);
+    EXPECT_EQ(dry_res.feasible, 1U);
+    EXPECT_EQ(controls->reconfig_calls.load(), 0ULL);
+
+    reconfig.flags = WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;
+    warp_model_load_result_t live_res{};
+    live_res.struct_size = sizeof(live_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &reconfig, &live_res), WARP_OK);
+    EXPECT_EQ(controls->reconfig_calls.load(), 1ULL);
+    const warp_model_info_t reconf_info = require_model_info(eng.get(), "embed-b");
+    EXPECT_EQ(reconf_info.max_batch, 4U);
+    EXPECT_EQ(reconf_info.max_context_tokens, 512U);
+
+    // 2. Hot-reconfig park -> unpark -> injected reconfigure() failure rollback.
+    reconfig.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+    ASSERT_EQ(warp_model_load(eng.get(), &reconfig, &live_res), WARP_OK);
+    EXPECT_EQ(live_res.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+
+    reconfig.target_residency = WARP_TARGET_RESIDENCY_VRAM_ACTIVE;
+    ASSERT_EQ(warp_model_load(eng.get(), &reconfig, &live_res), WARP_OK);
+    EXPECT_EQ(live_res.residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+
+    controls->next_reconfig_status.store(WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_model_load(eng.get(), &reconfig, &live_res), WARP_ERR_INVALID_ARG);
+    controls->next_reconfig_status.store(WARP_OK);
+    EXPECT_EQ(require_model_info(eng.get(), "embed-b").residency,
+              static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+
+    // 3. Cross-pipeline eviction: loading Pipeline A cls-a parks idle Pipeline B embed-b,
+    //    and unparking embed-b parks idle Pipeline A cls-a.
+    warp_model_config_t cls_cfg = make_model_cfg("cls-a");
+    cls_cfg.max_batch = 1U;
+    cls_cfg.max_context_tokens = 256U;
+    ASSERT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_OK);
+    EXPECT_EQ(require_model_info(eng.get(), "cls-a").residency,
+              static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(require_model_info(eng.get(), "embed-b").residency,
+              static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "embed-b", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    EXPECT_EQ(require_model_info(eng.get(), "embed-b").residency,
+              static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(require_model_info(eng.get(), "cls-a").residency,
+              static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+
+    // 4. Unload embed-b via model_load(..., TARGET_RESIDENCY_UNLOADED).
+    reconfig.target_residency = WARP_TARGET_RESIDENCY_UNLOADED;
+    ASSERT_EQ(warp_model_load(eng.get(), &reconfig, nullptr), WARP_OK);
+    EXPECT_FALSE(find_model_info(eng.get(), "embed-b").has_value());
+}
+
+TEST(C99EngineHostTest, PipeBCancelQueuedAndRunErrorPropagation) {
+    HostMockResidencyEnv res_env;
+    auto controls = std::make_shared<ParkableEmbedFacade::Controls>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.reservoir = res_env.reservoir.get();
+    hooks.quiescer = &res_env.quiescer;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.footprint_inspector = [](const warp_model_config_t&) {
+        return Result<ModelFootprintSpec>::success(make_parkable_embed_spec());
+    };
+    hooks.model_loader = [&res_env, controls](const warp_model_config_t& cfg,
+                                              const scheduler::SchedulerConfig&,
+                                              const warp_prober_result_t&) {
+        ModelLoadOutcome out{};
+        out.embed_facade = std::make_unique<ParkableEmbedFacade>(
+            &res_env, make_parkable_embed_model_spec(cfg), controls);
+        out.status = WARP_OK;
+        return out;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd_b = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd_b), WARP_OK);
+
+    warp_model_config_t emb_cfg = make_model_cfg("embed-b");
+    emb_cfg.max_batch = 4U;
+    emb_cfg.max_context_tokens = 1024U;
+    ASSERT_EQ(warp_model_load(eng.get(), &emb_cfg, nullptr), WARP_OK);
+
+    // 1. Hold req 40001 in run_embed, queue req 40002 behind it, cancel 40002, then release gate.
+    {
+        const std::scoped_lock lk(controls->gate_mu);
+        controls->gate_active = true;
+    }
+    ASSERT_EQ(submit_text_embed(eng.get(), 40001ULL, "embed-b"), WARP_OK);
+    {
+        std::unique_lock lk(controls->gate_mu);
+        controls->gate_cv.wait(lk, [&controls] { return controls->entered; });
+    }
+    ASSERT_EQ(submit_text_embed(eng.get(), 40002ULL, "embed-b"), WARP_OK);
+    ASSERT_EQ(warp_cancel(eng.get(), 40002ULL), WARP_OK);
+    {
+        const std::scoped_lock lk(controls->gate_mu);
+        controls->release = true;
+        controls->gate_active = false;
+    }
+    controls->gate_cv.notify_all();
+
+    bool got_40001 = false;
+    bool got_40002 = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!got_40001 || !got_40002) && std::chrono::steady_clock::now() < deadline) {
+        std::array<warp_event_t, 16> buf{};
+        uint32_t got = 0U;
+        ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_B, buf.data(), 16U, &got), WARP_OK);
+        for (uint32_t i = 0U; i < got; ++i) {
+            if (buf[i].request_id == 40001ULL) {
+                EXPECT_EQ(buf[i].event_kind, static_cast<uint8_t>(WARP_EVENT_EMBED));
+                EXPECT_EQ(buf[i].status, static_cast<uint32_t>(WARP_OK));
+                ASSERT_EQ(warp_output_release(eng.get(), buf[i].output_slab_handle), WARP_OK);
+                got_40001 = true;
+            } else if (buf[i].request_id == 40002ULL) {
+                EXPECT_EQ(buf[i].event_kind, static_cast<uint8_t>(WARP_EVENT_COMPLETE));
+                EXPECT_EQ(buf[i].status, static_cast<uint32_t>(WARP_ERR_CANCELLED));
+                EXPECT_EQ(buf[i].finish_reason, static_cast<uint8_t>(WARP_FINISH_CANCELLED));
+                got_40002 = true;
+            }
+        }
+        if (!got_40001 || !got_40002) {
+            pollfd pfd{.fd = efd_b, .events = POLLIN, .revents = 0};
+            if (::poll(&pfd, 1U, 50) > 0) {
+                uint64_t cnt = 0ULL;
+                while (::read(efd_b, &cnt, sizeof(cnt)) > 0) {
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(got_40001);
+    EXPECT_TRUE(got_40002);
+
+    // 2. Propagate facade run_embed() error status -> WARP_EVENT_ERROR.
+    controls->next_run_status.store(WARP_ERR_CUDA);
+    ASSERT_EQ(submit_text_embed(eng.get(), 40003ULL, "embed-b"), WARP_OK);
+    const auto err_evs = drain_pipeline_until_finished(eng.get(), WARP_PIPELINE_B, efd_b, 40003ULL);
+    ASSERT_EQ(err_evs.size(), 1U);
+    EXPECT_EQ(err_evs[0].event_kind, static_cast<uint8_t>(WARP_EVENT_ERROR));
+    EXPECT_EQ(err_evs[0].status, static_cast<uint32_t>(WARP_ERR_CUDA));
+
+    // 3. Guard against malformed output vector length -> WARP_ERR_INTERNAL + zero leaked leases.
+    controls->next_run_status.store(WARP_OK);
+    controls->emit_bad_output_size.store(true);
+    ASSERT_EQ(submit_text_embed(eng.get(), 40004ULL, "embed-b"), WARP_OK);
+    const auto bad_evs = drain_pipeline_until_finished(eng.get(), WARP_PIPELINE_B, efd_b, 40004ULL);
+    ASSERT_EQ(bad_evs.size(), 1U);
+    EXPECT_EQ(bad_evs[0].event_kind, static_cast<uint8_t>(WARP_EVENT_ERROR));
+    EXPECT_EQ(bad_evs[0].status, static_cast<uint32_t>(WARP_ERR_INTERNAL));
+
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    EXPECT_EQ(metrics.staging_leases_live, 0ULL);
+    EXPECT_EQ(metrics.output_slabs_live, 0ULL);
+    EXPECT_EQ(metrics.embed_requests_total, 2ULL);
 }
 
 } // namespace

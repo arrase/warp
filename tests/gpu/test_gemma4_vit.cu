@@ -836,5 +836,455 @@ TEST_F(Gemma4ViTGpuTest, NegativeRedControlsAndZeroPageLeak) {
         << "Red-control failed: inverted image still matched golden reference";
 }
 
+[[nodiscard]] std::filesystem::path embed2_warp_path() {
+    return std::filesystem::path(WARP_SOURCE_DIR) / ".warp_golden" / "embeddinggemma-2.warp";
+}
+
+[[nodiscard]] std::filesystem::path embed2_golden_dir() {
+    return std::filesystem::path(WARP_SOURCE_DIR) / ".warp_golden" / "embeddinggemma2";
+}
+
+void build_embed2_vision_source_from_warp(const WarpFile& wf, const PinnedWarpArena& pinned,
+                                          VisionWeightSource& out_src) {
+    constexpr int kEmb2EmbedDim = 768;
+    constexpr int kEmb2HeadDim = 64;
+    constexpr int kEmb2FfnDim = 3072;
+    constexpr int kEmb2OutDim = 512;
+    constexpr int kEmb2NumLayers = 16;
+    constexpr int kEmb2PatchSize = 16;
+    constexpr size_t kEmb2PosSize = 10240U;
+
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+    const WarpTensorIndex& idx = *idx_res.value;
+
+    const auto find_vis = [&](std::string_view name) -> const WarpTensorDesc* {
+        const WarpTensorDesc* desc = idx.find(name);
+        EXPECT_NE(desc, nullptr) << "missing .warp vision tensor: " << name;
+        if (desc != nullptr) {
+            EXPECT_EQ(desc->section, kSectionVision) << name;
+            EXPECT_EQ(desc->codec, WarpCodec::BF16) << name;
+        }
+        return desc;
+    };
+
+    const WarpTensorDesc* in_proj = find_vis("model.vision_tower.patch_embedder.input_proj.weight");
+    const WarpTensorDesc* pos_emb =
+        find_vis("model.vision_tower.patch_embedder.position_embedding_table");
+    const WarpTensorDesc* emb_proj = find_vis("model.embed_vision.embedding_projection.weight");
+    ASSERT_NE(in_proj, nullptr);
+    ASSERT_NE(pos_emb, nullptr);
+    ASSERT_NE(emb_proj, nullptr);
+
+    ASSERT_EQ(pos_emb->shape.size(), 3U);
+    ASSERT_EQ(pos_emb->shape[0], 2ULL);
+    ASSERT_EQ(pos_emb->shape[1], static_cast<uint64_t>(kEmb2PosSize));
+    ASSERT_EQ(pos_emb->shape[2], static_cast<uint64_t>(kEmb2EmbedDim));
+
+    const size_t bf16 = sizeof(__nv_bfloat16);
+    ASSERT_EQ(in_proj->data_size,
+              static_cast<uint64_t>(kEmb2EmbedDim) * 3ULL * kEmb2PatchSize * kEmb2PatchSize * bf16);
+    ASSERT_EQ(emb_proj->data_size,
+              static_cast<uint64_t>(kEmb2OutDim) * static_cast<uint64_t>(kEmb2EmbedDim) * bf16);
+
+    VisionNonLayerOffsets nlo{};
+    nlo.input_proj = static_cast<size_t>(in_proj->data_offset);
+    nlo.input_proj_bytes = static_cast<size_t>(in_proj->data_size);
+    nlo.position_embedding_table = static_cast<size_t>(pos_emb->data_offset);
+    nlo.position_embedding_size = kEmb2PosSize;
+    nlo.embed_vision_proj = static_cast<size_t>(emb_proj->data_offset);
+    nlo.embed_vision_proj_bytes = static_cast<size_t>(emb_proj->data_size);
+
+    VisionLayerOffsets lo{};
+    std::vector<EncoderLayerBlob> blobs;
+    blobs.reserve(kEmb2NumLayers);
+
+    for (int l = 0; l < kEmb2NumLayers; ++l) {
+        const std::string p = std::format("model.vision_tower.encoder.layers.{}.", l);
+        const WarpTensorDesc* in_ln = find_vis(p + "input_layernorm.weight");
+        const WarpTensorDesc* q_norm = find_vis(p + "self_attn.q_norm.weight");
+        const WarpTensorDesc* k_norm = find_vis(p + "self_attn.k_norm.weight");
+        const WarpTensorDesc* qkv = find_vis(p + "self_attn.qkv_proj.weight");
+        const WarpTensorDesc* o_proj = find_vis(p + "self_attn.o_proj.weight");
+        const WarpTensorDesc* post_attn = find_vis(p + "post_attention_layernorm.weight");
+        const WarpTensorDesc* pre_ffw = find_vis(p + "pre_feedforward_layernorm.weight");
+        const WarpTensorDesc* gate_up = find_vis(p + "mlp.gate_up_proj.weight");
+        const WarpTensorDesc* down = find_vis(p + "mlp.down_proj.weight");
+        const WarpTensorDesc* post_ffw = find_vis(p + "post_feedforward_layernorm.weight");
+        ASSERT_NE(in_ln, nullptr);
+        ASSERT_NE(q_norm, nullptr);
+        ASSERT_NE(k_norm, nullptr);
+        ASSERT_NE(qkv, nullptr);
+        ASSERT_NE(o_proj, nullptr);
+        ASSERT_NE(post_attn, nullptr);
+        ASSERT_NE(pre_ffw, nullptr);
+        ASSERT_NE(gate_up, nullptr);
+        ASSERT_NE(down, nullptr);
+        ASSERT_NE(post_ffw, nullptr);
+
+        ASSERT_EQ(q_norm->data_size, static_cast<uint64_t>(kEmb2HeadDim) * bf16);
+        ASSERT_EQ(gate_up->data_size,
+                  2ULL * static_cast<uint64_t>(kEmb2FfnDim) * kEmb2EmbedDim * bf16);
+
+        const size_t base = static_cast<size_t>(in_ln->data_offset);
+        const size_t end =
+            align256(static_cast<size_t>(post_ffw->data_offset + post_ffw->data_size));
+        ASSERT_GT(end, base);
+        blobs.push_back(EncoderLayerBlob{.byte_offset = base, .byte_size = end - base});
+
+        const VisionLayerOffsets cur_lo{
+            .input_layernorm = static_cast<size_t>(in_ln->data_offset) - base,
+            .q_norm = static_cast<size_t>(q_norm->data_offset) - base,
+            .k_norm = static_cast<size_t>(k_norm->data_offset) - base,
+            .qkv_proj = static_cast<size_t>(qkv->data_offset) - base,
+            .o_proj = static_cast<size_t>(o_proj->data_offset) - base,
+            .post_attention_layernorm = static_cast<size_t>(post_attn->data_offset) - base,
+            .pre_feedforward_layernorm = static_cast<size_t>(pre_ffw->data_offset) - base,
+            .gate_up_proj = static_cast<size_t>(gate_up->data_offset) - base,
+            .down_proj = static_cast<size_t>(down->data_offset) - base,
+            .post_feedforward_layernorm = static_cast<size_t>(post_ffw->data_offset) - base,
+        };
+        if (l == 0) {
+            lo = cur_lo;
+        } else {
+            ASSERT_EQ(cur_lo.input_layernorm, lo.input_layernorm);
+            ASSERT_EQ(cur_lo.q_norm, lo.q_norm);
+            ASSERT_EQ(cur_lo.k_norm, lo.k_norm);
+            ASSERT_EQ(cur_lo.qkv_proj, lo.qkv_proj);
+            ASSERT_EQ(cur_lo.o_proj, lo.o_proj);
+            ASSERT_EQ(cur_lo.post_attention_layernorm, lo.post_attention_layernorm);
+            ASSERT_EQ(cur_lo.pre_feedforward_layernorm, lo.pre_feedforward_layernorm);
+            ASSERT_EQ(cur_lo.gate_up_proj, lo.gate_up_proj);
+            ASSERT_EQ(cur_lo.down_proj, lo.down_proj);
+            ASSERT_EQ(cur_lo.post_feedforward_layernorm, lo.post_feedforward_layernorm);
+        }
+    }
+
+    out_src = VisionWeightSource{};
+    out_src.is_vram_resident = false;
+    out_src.host_base = pinned.data();
+    out_src.host_total_bytes = pinned.size();
+    const auto reg_ranges = pinned.registered_ranges();
+    out_src.pinned_ranges.reserve(reg_ranges.size());
+    for (const auto r : reg_ranges) {
+        out_src.pinned_ranges.push_back({.base = r.data(), .size = r.size()});
+    }
+    out_src.non_layer = nlo;
+    out_src.layer_offsets = lo;
+    out_src.layers = std::move(blobs);
+}
+
+TEST(Gemma4ViTEmbed2GpuTest, BisectableGoldenVramLocalScratchAndEncoderRegion) {
+    const std::filesystem::path warp_path = embed2_warp_path();
+    const std::filesystem::path golden_dir = embed2_golden_dir();
+    ASSERT_TRUE(std::filesystem::is_regular_file(warp_path)) << "missing " << warp_path;
+    ASSERT_TRUE(std::filesystem::is_directory(golden_dir)) << "missing " << golden_dir;
+
+    auto pkg_res = GoldenPackage::open(golden_dir);
+    ASSERT_TRUE(pkg_res.ok()) << pkg_res.error;
+    const GoldenPackage& pkg = *pkg_res.value;
+
+    auto wf_res = WarpFile::open(warp_path);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    auto pinned_res = PinnedWarpLoader::load_section(*wf_res.value, kSectionVision);
+    ASSERT_TRUE(pinned_res.ok()) << pinned_res.error;
+    const PinnedWarpArena pinned_vis = std::move(*pinned_res.value);
+
+    VisionWeightSource host_src{};
+    ASSERT_NO_FATAL_FAILURE(
+        build_embed2_vision_source_from_warp(*wf_res.value, pinned_vis, host_src));
+
+    cudaStream_t compute_stream = nullptr;
+    cudaStream_t copy_stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking), cudaSuccess);
+
+    auto ops_res = make_cuda_vmm_driver_ops(0);
+    ASSERT_TRUE(ops_res.ok()) << ops_res.error;
+    StreamQuiescer quiescer(*ops_res.value);
+    ASSERT_EQ(quiescer.register_stream(reinterpret_cast<VmmStreamHandle>(compute_stream)), WARP_OK);
+    ASSERT_EQ(quiescer.register_stream(reinterpret_cast<VmmStreamHandle>(copy_stream)), WARP_OK);
+
+    {
+        PhysicalPageReservoirConfig res_cfg{};
+        res_cfg.max_pages = 320ULL;
+        res_cfg.desktop_reserve_bytes = 0ULL;
+        res_cfg.init_stream = reinterpret_cast<VmmStreamHandle>(compute_stream);
+        auto res_out = PhysicalPageReservoir::create(*ops_res.value, res_cfg);
+        ASSERT_TRUE(res_out.ok()) << res_out.error;
+        auto& reservoir = **res_out.value;
+
+        // Shared Pipeline A VA_Scratch + mutex-safe EncoderRegion.
+        auto shared_out =
+            ScratchArena::create(reservoir, quiescer,
+                                 ScratchArenaConfig{
+                                     .slab_bytes = 32ULL * 1024ULL * 1024ULL,
+                                     .encoder_region_bytes = 512ULL * 1024ULL * 1024ULL,
+                                     .persistent_bytes = 0ULL,
+                                 });
+        ASSERT_TRUE(shared_out.ok()) << shared_out.error;
+        ScratchArena shared_scratch = std::move(*shared_out.value);
+
+        // Separate Pipeline B local transient activation scratch (decoupled from shared_scratch).
+        auto local_out = ScratchArena::create(reservoir, quiescer,
+                                              ScratchArenaConfig{
+                                                  .slab_bytes = 32ULL * 1024ULL * 1024ULL,
+                                                  .encoder_region_bytes = 2ULL * 1024ULL * 1024ULL,
+                                                  .persistent_bytes = 0ULL,
+                                              });
+        ASSERT_TRUE(local_out.ok()) << local_out.error;
+        ScratchArena local_act_scratch = std::move(*local_out.value);
+
+        ASSERT_TRUE(CublasLtSession::shared().available());
+        auto ws_res = CudaDeviceArena::allocate(kCublasWorkspaceBytes);
+        ASSERT_TRUE(ws_res.ok()) << ws_res.error;
+        CublasLtPipelineState cublas_state;
+        ASSERT_EQ(cublas_state.init(CublasLtSession::shared(),
+                                    static_cast<std::byte*>(ws_res.value->data()),
+                                    ws_res.value->size()),
+                  WARP_OK);
+        CublasLtExecutor cublas(CublasLtSession::shared());
+
+        const Gemma4ViTConfig cfg{
+            .num_layers = 16,
+            .ffn_dim = 3072,
+            .out_dim = 512,
+            .patch_size = 16,
+            .pooling_kernel_size = 3,
+            .max_soft_tokens = 280,
+            .rope_theta = 100.0F,
+            .rms_norm_eps = 1.0e-6F,
+        };
+        ASSERT_EQ(Gemma4ViTEmbed2::prepare(cfg, cublas, cublas_state, compute_stream), WARP_OK);
+
+        auto vram_res = CudaDeviceArena::allocate(pinned_vis.size());
+        ASSERT_TRUE(vram_res.ok()) << vram_res.error;
+        const auto vram_va =
+            static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(vram_res.value->data()));
+        ASSERT_EQ(vision_copy_h2d_async(vram_va, host_src.host_base, host_src.host_total_bytes,
+                                        host_src.pinned_ranges, copy_stream),
+                  WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(copy_stream), cudaSuccess);
+
+        VisionWeightSource vram_src = host_src;
+        vram_src.is_vram_resident = true;
+        vram_src.vram_base =
+            static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(vram_res.value->data()));
+        vram_src.vram_total_bytes = vram_res.value->size();
+        vram_src.host_base = nullptr;
+        vram_src.host_total_bytes = 0U;
+        vram_src.pinned_ranges.clear();
+
+        struct Embed2Case {
+            std::string_view id;
+            int expected_h;
+            int expected_w;
+            int expected_patches;
+            int expected_soft;
+        };
+        constexpr std::array<Embed2Case, 2U> kCases{{
+            {.id = "vis_textured",
+             .expected_h = 240,
+             .expected_w = 336,
+             .expected_patches = 315,
+             .expected_soft = 35},
+            {.id = "vis_smooth_lowvar",
+             .expected_h = 144,
+             .expected_w = 144,
+             .expected_patches = 81,
+             .expected_soft = 9},
+        }};
+
+        for (const Embed2Case& tc : kCases) {
+            const std::string prefix = std::format("vision.{}.", tc.id);
+            const GoldenTensorEntry* rgb_entry = pkg.find_tensor(prefix + "rgb8");
+            ASSERT_NE(rgb_entry, nullptr);
+            ASSERT_EQ(rgb_entry->shape.size(), 3U);
+            ASSERT_EQ(static_cast<int>(rgb_entry->shape[0]), tc.expected_h);
+            ASSERT_EQ(static_cast<int>(rgb_entry->shape[1]), tc.expected_w);
+
+            auto rgb_res = pkg.read_u8(prefix + "rgb8");
+            ASSERT_TRUE(rgb_res.ok()) << rgb_res.error;
+            const std::array<VisionImageInput, 1U> imgs{{
+                {.width = tc.expected_w,
+                 .height = tc.expected_h,
+                 .host_rgb8 = rgb_res.value->data(),
+                 .rgb8_bytes = rgb_res.value->size()},
+            }};
+
+            int total_patches = 0;
+            int total_soft = 0;
+            ASSERT_EQ(Gemma4ViTEmbed2::validate_images(cfg, imgs, total_patches, total_soft),
+                      WARP_OK);
+            ASSERT_EQ(total_patches, tc.expected_patches);
+            ASSERT_EQ(total_soft, tc.expected_soft);
+
+            const size_t out_elems =
+                static_cast<size_t>(total_soft) * static_cast<size_t>(cfg.out_dim);
+            auto out_buf_res = CudaDeviceArena::allocate(out_elems * sizeof(__nv_bfloat16));
+            ASSERT_TRUE(out_buf_res.ok()) << out_buf_res.error;
+            auto* const d_out = static_cast<__nv_bfloat16*>(out_buf_res.value->data());
+
+            auto run_traced = [&](const VisionWeightSource& src, std::string_view tag,
+                                  std::vector<double>& out_embed_f64, Gemma4ViTRunStats& stats) {
+                std::unordered_map<std::string, std::vector<double>> traces;
+                Gemma4ViTTraceHooks hooks{};
+                hooks.on_patch_embed = [&](const void* p, int r, int c, bool f32, cudaStream_t s) {
+                    traces["patch_embed_out"] = download_to_f64(p, r, c, f32, s);
+                };
+                hooks.on_layer_out = [&](int l, const void* p, int r, int c, bool f32,
+                                         cudaStream_t s) {
+                    if (l == 0 || l == 15) {
+                        traces[std::format("layer{}_out", l)] = download_to_f64(p, r, c, f32, s);
+                    }
+                };
+                hooks.on_pooler_out = [&](const void* p, int r, int c, bool f32, cudaStream_t s) {
+                    traces["pooler_out"] = download_to_f64(p, r, c, f32, s);
+                };
+                hooks.on_embed_vision_out = [&](const void* p, int r, int c, bool f32,
+                                                cudaStream_t s) {
+                    traces["embed_vision_out"] = download_to_f64(p, r, c, f32, s);
+                };
+
+                fill_bf16_sentinel(d_out, out_elems, compute_stream);
+                ASSERT_EQ(Gemma4ViTEmbed2::encode(cfg, src, imgs, d_out, shared_scratch, cublas,
+                                                  cublas_state, compute_stream, copy_stream,
+                                                  nullptr, &hooks, &stats, &local_act_scratch),
+                          WARP_OK);
+                ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_finite(
+                    d_out, out_elems, compute_stream, tag, out_embed_f64));
+
+                // Note: .warp_golden/embeddinggemma2 uses HF eager BF16 (BF16 Q@K^T before
+                // softmax). Across 16 layers, HF FP32/SDPA vs eager-BF16 yields
+                // vis_textured layer15=0.99594 and embed_vision=0.99920.
+                ASSERT_NO_FATAL_FAILURE(check_golden_stage(
+                    pkg, prefix + "patch_embed_out", traces["patch_embed_out"], 0.99999, tag));
+                ASSERT_NO_FATAL_FAILURE(check_golden_stage(pkg, prefix + "layer0_out",
+                                                           traces["layer0_out"], 0.99995, tag));
+                ASSERT_NO_FATAL_FAILURE(check_golden_stage(pkg, prefix + "layer15_out",
+                                                           traces["layer15_out"], 0.9955, tag));
+                ASSERT_NO_FATAL_FAILURE(check_golden_stage(pkg, prefix + "pooler_out",
+                                                           traces["pooler_out"], 0.9988, tag));
+                ASSERT_NO_FATAL_FAILURE(check_golden_stage(
+                    pkg, prefix + "embed_vision_out", traces["embed_vision_out"], 0.9990, tag));
+                ASSERT_NO_FATAL_FAILURE(check_golden_stage(pkg, prefix + "embed_vision_out",
+                                                           out_embed_f64, 0.9990, tag));
+            };
+
+            // 1. VRAM-resident mode using dedicated local_act_scratch (never touches shared_scratch
+            //    transient bump allocator).
+            std::vector<double> vram_out;
+            Gemma4ViTRunStats vram_stats{};
+            ASSERT_NO_FATAL_FAILURE(run_traced(vram_src, std::format("embed2_{}_vram_local", tc.id),
+                                               vram_out, vram_stats));
+            EXPECT_EQ(vram_stats.encoder_borrowed_pages, 0U);
+            EXPECT_EQ(shared_scratch.used_bytes(), 0ULL);
+            EXPECT_EQ(shared_scratch.peak_used_bytes(), 0ULL);
+            EXPECT_EQ(shared_scratch.encoder_mapped_pages(), 0U);
+            EXPECT_GT(local_act_scratch.peak_used_bytes(), 0ULL);
+            EXPECT_EQ(local_act_scratch.used_bytes(), 0ULL);
+
+            // 2. EncoderRegion mode (streaming from pinned host RAM).
+            std::vector<double> enc_out;
+            Gemma4ViTRunStats enc_stats{};
+            ASSERT_NO_FATAL_FAILURE(
+                run_traced(host_src, std::format("embed2_{}_enc", tc.id), enc_out, enc_stats));
+            EXPECT_GT(enc_stats.encoder_borrowed_pages, 0U);
+            EXPECT_EQ(shared_scratch.used_bytes(), 0ULL);
+            EXPECT_EQ(shared_scratch.peak_used_bytes(), 0ULL);
+            EXPECT_EQ(shared_scratch.encoder_mapped_pages(), 0U);
+            EXPECT_EQ(local_act_scratch.used_bytes(), 0ULL);
+
+            const std::array<uint64_t, 2U> out_shape{static_cast<uint64_t>(total_soft),
+                                                     static_cast<uint64_t>(cfg.out_dim)};
+            const CompareReport vram_vs_enc = compare_tensors(vram_out, enc_out, out_shape);
+            EXPECT_GT(vram_vs_enc.metrics.cosine_similarity, 0.999999);
+            EXPECT_LT(vram_vs_enc.metrics.max_abs_err, 1.0e-5);
+
+            // 3. Fast path (no trace hooks -> fused pool + unweighted RMSNorm) matches golden.
+            std::vector<double> fast_out;
+            Gemma4ViTRunStats fast_stats{};
+            fill_bf16_sentinel(d_out, out_elems, compute_stream);
+            ASSERT_EQ(Gemma4ViTEmbed2::encode(cfg, vram_src, imgs, d_out, shared_scratch, cublas,
+                                              cublas_state, compute_stream, copy_stream, nullptr,
+                                              nullptr, &fast_stats, &local_act_scratch),
+                      WARP_OK);
+            ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_finite(
+                d_out, out_elems, compute_stream, std::format("embed2_{}_fast", tc.id), fast_out));
+            EXPECT_EQ(fast_stats.encoder_borrowed_pages, 0U);
+            EXPECT_EQ(shared_scratch.peak_used_bytes(), 0ULL);
+            EXPECT_EQ(local_act_scratch.used_bytes(), 0ULL);
+            const CompareReport fast_vs_traced = compare_tensors(vram_out, fast_out, out_shape);
+            EXPECT_GT(fast_vs_traced.metrics.cosine_similarity, 0.999999);
+            EXPECT_LT(fast_vs_traced.metrics.max_abs_err, 1.0e-5);
+
+            // 4. Exhaust local_act_scratch -> VRAM mode falls back to mutex-safe EncoderRegion
+            //    borrow on shared_scratch without touching shared_scratch's unmutexed bump slab.
+            if (tc.id == "vis_textured") {
+                const ScratchMark local_mark = local_act_scratch.mark();
+                const uint64_t occupy = local_act_scratch.remaining_bytes() - (512ULL * 1024ULL);
+                ASSERT_TRUE(local_act_scratch.alloc(occupy, kVisionAlignBytes).ok());
+                const uint64_t used_before = local_act_scratch.used_bytes();
+
+                std::vector<double> fb_out;
+                Gemma4ViTRunStats fb_stats{};
+                fill_bf16_sentinel(d_out, out_elems, compute_stream);
+                ASSERT_EQ(Gemma4ViTEmbed2::encode(cfg, vram_src, imgs, d_out, shared_scratch,
+                                                  cublas, cublas_state, compute_stream, copy_stream,
+                                                  nullptr, nullptr, &fb_stats, &local_act_scratch),
+                          WARP_OK);
+                ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_finite(
+                    d_out, out_elems, compute_stream, "embed2_vram_fallback", fb_out));
+                EXPECT_GT(fb_stats.encoder_borrowed_pages, 0U);
+                EXPECT_EQ(shared_scratch.peak_used_bytes(), 0ULL);
+                EXPECT_EQ(shared_scratch.encoder_mapped_pages(), 0U);
+                EXPECT_EQ(local_act_scratch.used_bytes(), used_before);
+                const CompareReport fb_parity = compare_tensors(vram_out, fb_out, out_shape);
+                EXPECT_GT(fb_parity.metrics.cosine_similarity, 0.999999);
+                EXPECT_LT(fb_parity.metrics.max_abs_err, 1.0e-5);
+                ASSERT_EQ(local_act_scratch.reset(local_mark), WARP_OK);
+
+                // Negative red-controls: invalid local_act_scratch rejected, inverted pixels fail
+                // golden cosine decisively.
+                ScratchArena uninit_scratch;
+                fill_bf16_sentinel(d_out, out_elems, compute_stream);
+                ASSERT_EQ(cudaStreamSynchronize(compute_stream), cudaSuccess);
+                EXPECT_EQ(Gemma4ViTEmbed2::encode(cfg, vram_src, imgs, d_out, shared_scratch,
+                                                  cublas, cublas_state, compute_stream, copy_stream,
+                                                  nullptr, nullptr, nullptr, &uninit_scratch),
+                          WARP_ERR_INVALID_ARG);
+
+                std::vector<uint8_t> inv_rgb = *rgb_res.value;
+                for (uint8_t& b : inv_rgb) {
+                    b = static_cast<uint8_t>(255U - b);
+                }
+                const std::array<VisionImageInput, 1U> inv_imgs{{
+                    {.width = tc.expected_w,
+                     .height = tc.expected_h,
+                     .host_rgb8 = inv_rgb.data(),
+                     .rgb8_bytes = inv_rgb.size()},
+                }};
+                ASSERT_EQ(Gemma4ViTEmbed2::encode(cfg, vram_src, inv_imgs, d_out, shared_scratch,
+                                                  cublas, cublas_state, compute_stream, copy_stream,
+                                                  nullptr, nullptr, nullptr, &local_act_scratch),
+                          WARP_OK);
+                std::vector<double> inv_out;
+                ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_finite(
+                    d_out, out_elems, compute_stream, "embed2_red_control_inv", inv_out));
+                auto ref_emb = pkg.read_f64(prefix + "embed_vision_out");
+                ASSERT_TRUE(ref_emb.ok()) << ref_emb.error;
+                const CompareReport bad_rep = compare_tensors(*ref_emb.value, inv_out, out_shape);
+                EXPECT_LT(bad_rep.metrics.cosine_similarity, 0.95);
+            }
+        }
+    }
+
+    EXPECT_EQ(quiescer.unregister_stream(reinterpret_cast<VmmStreamHandle>(copy_stream)), WARP_OK);
+    EXPECT_EQ(quiescer.unregister_stream(reinterpret_cast<VmmStreamHandle>(compute_stream)),
+              WARP_OK);
+    EXPECT_EQ(cudaStreamDestroy(copy_stream), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(compute_stream), cudaSuccess);
+}
+
 } // namespace
 } // namespace warp::encoders::gemma4_vit

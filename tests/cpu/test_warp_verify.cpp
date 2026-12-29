@@ -341,11 +341,11 @@ TEST(WarpVerifyNegativeTest, RejectsHeaderPayloadPaddingOrderGgufTruncationAndBa
     run_bad_index_case("unknown_codes_layout", "codes_layout must be 'row_k_lo_hi'",
                        [](nlohmann::json& doc) { doc["tensors"][2]["codes_layout"] = "marlin"; });
 
-    // 10o. Removed arch_id == 5 in header -> rejected by both WarpFile::open and verify_warp_file.
+    // 10o. Unknown arch_id == 6 in header -> rejected by both WarpFile::open and verify_warp_file.
     {
-        const auto p = tmp.path / "bad_arch_id_5.warp";
+        const auto p = tmp.path / "bad_arch_id_6.warp";
         std::filesystem::copy_file(base_warp, p);
-        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.file_header.arch_id = 5U; });
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.file_header.arch_id = 6U; });
         EXPECT_FALSE(WarpFile::open(p).ok());
         EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
         EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = false}).valid);
@@ -2155,6 +2155,237 @@ TEST(WarpVerifyGemma4UnifiedTest, AuditsAlignmentSha256NonFiniteBf16TensorsMetaA
         const std::string key(kSectionGemma4Unified);
         m["footprint"][key] = m["footprint"][key].get<uint64_t>() + 1ULL;
     });
+}
+
+TEST(WarpVerifyEmbeddingGemma2AudioTest, AuditsAudioClampsNonFiniteAlignShaCoverageAndExclusions) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    const auto ckpt_dir = tmp.path / "embg2_verify_ckpt";
+    const std::vector<SyntheticTensor> tensors = build_synthetic_embedding_gemma2_tensors("");
+    write_synthetic_embedding_gemma2_checkpoint(ckpt_dir, tensors);
+
+    const auto base_warp = tmp.path / "embg2_valid.warp";
+    {
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = base_warp;
+        opts.embedding_precision = EmbeddingPrecision::MXFP8;
+        opts.num_threads = 2U;
+        const auto conv = convert_hf_to_warp(opts);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+    }
+
+    ASSERT_TRUE(verify_warp_file(base_warp, VerifyOptions{.quick = true}).valid);
+    ASSERT_TRUE(verify_warp_file(base_warp, VerifyOptions{.quick = false}).valid);
+
+    auto wf_res = WarpFile::open(base_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+    const SectionEntry* aud_sec = wf.find_section(kSectionAudio);
+    ASSERT_NE(aud_sec, nullptr);
+    EXPECT_EQ(aud_sec->alignment, kWarpAlign2M);
+    auto orig_aud_res = wf.read_section_bytes(kSectionAudio);
+    ASSERT_TRUE(orig_aud_res.ok()) << orig_aud_res.error;
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+
+    // 1. Red control: audio payload bit-flip -> passes quick, FAILS full SHA-256.
+    {
+        const auto p = tmp.path / "audio_tampered_sha.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(static_cast<std::streamoff>(aud_sec->offset));
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(static_cast<std::streamoff>(aud_sec->offset));
+        f.write(&b, 1);
+        f.close();
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("SHA-256 mismatch"), std::string::npos) << full.errors[0];
+    }
+
+    // 2. Red control: inverted clamp pair (input_min > input_max AND output_min > output_max)
+    //    with valid recomputed SHA-256 -> FAILS full clamp audit!
+    for (const std::string_view min_name : {
+             "model.audio_tower.layers.0.self_attn.q_proj.input_min",
+             "model.audio_tower.layers.1.feed_forward2.ffw_layer_2.output_min",
+         }) {
+        const WarpTensorDesc* d = idx_res.value->find(min_name);
+        ASSERT_NE(d, nullptr) << min_name;
+        std::vector<std::byte> bad_aud = *orig_aud_res.value;
+        const uint16_t too_big = f32_to_bf16(50.0F);
+        std::memcpy(bad_aud.data() + d->data_offset, &too_big, sizeof(too_big));
+        const auto p = tmp.path / ("audio_bad_clamp_" + std::to_string(d->data_offset) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, kSectionAudio, bad_aud);
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("audio clamp"), std::string::npos) << full.errors[0];
+    }
+
+    // 3. Red control: non-finite BF16 (NaN / +Inf) in audio with recomputed SHA-256 -> FAILS full.
+    const WarpTensorDesc* out_bias = idx_res.value->find("model.audio_tower.output_proj.bias");
+    ASSERT_NE(out_bias, nullptr);
+    for (const uint16_t bad_bf16 : {uint16_t{0x7FC0U}, uint16_t{0x7F80U}}) {
+        std::vector<std::byte> bad_aud = *orig_aud_res.value;
+        std::memcpy(bad_aud.data() + out_bias->data_offset, &bad_bf16, sizeof(bad_bf16));
+        const auto p = tmp.path / ("audio_nonfinite_" + std::to_string(bad_bf16) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, kSectionAudio, bad_aud);
+
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("non-finite BF16"), std::string::npos) << full.errors[0];
+    }
+
+    // 4. Red control: wrong audio section alignment (ALIGN_4K instead of ALIGN_2M) -> rejected.
+    {
+        const auto p = tmp.path / "audio_align4k.warp";
+        auto w = WarpWriter::create(p, WarpArchId::EMBEDDING_GEMMA2);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::vector<std::byte> dummy_aud(kWarpAlign4K, std::byte{0x00});
+        ASSERT_TRUE(w.value->write_section(kSectionAudio, kWarpAlign4K, dummy_aud).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        bool saw_align = false;
+        for (const std::string& e : rep.errors) {
+            if (e.find("audio section must use ALIGN_2M") != std::string::npos) {
+                saw_align = true;
+            }
+        }
+        EXPECT_TRUE(saw_align) << verify_report_to_text(rep);
+    }
+
+    // 5. Red control: missing audio tensor in tensors.index -> rejected.
+    {
+        auto idx_text = wf.read_section_text("tensors.index");
+        ASSERT_TRUE(idx_text.ok()) << idx_text.error;
+        nlohmann::json mutated = nlohmann::json::parse(*idx_text.value);
+        filter_index_tensors_out(mutated, "name", "model.embed_audio.embedding_projection.weight");
+        const std::string text = mutated.dump(2) + "\n";
+        const auto p = tmp.path / "audio_missing_tensor.warp";
+        rewrite_warp_replacing_section(base_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        bool saw_missing = false;
+        for (const std::string& e : rep.errors) {
+            if (e.find("embed_audio.embedding_projection.weight") != std::string::npos ||
+                e.find("tensor count") != std::string::npos) {
+                saw_missing = true;
+            }
+        }
+        EXPECT_TRUE(saw_missing) << verify_report_to_text(rep);
+    }
+
+    // 6. Red control: mixing 'audio' and 'gemma4_unified' sections -> rejected.
+    {
+        const auto p = tmp.path / "audio_plus_unified.warp";
+        auto w = WarpWriter::create(p, WarpArchId::EMBEDDING_GEMMA2);
+        ASSERT_TRUE(w.ok()) << w.error;
+        bool wrote_uni = false;
+        const std::vector<std::byte> dummy_uni(kWarpAlign4K, std::byte{0x00});
+        for (const SectionEntry& sec : wf.sections()) {
+            if (!wrote_uni && sec.alignment == kWarpAlign2M) {
+                ASSERT_TRUE(
+                    w.value->write_section(kSectionGemma4Unified, kWarpAlign4K, dummy_uni).ok());
+                wrote_uni = true;
+            }
+            const std::string_view name = section_entry_name(sec);
+            auto bytes = wf.read_section_bytes(name);
+            ASSERT_TRUE(bytes.ok()) << bytes.error;
+            ASSERT_TRUE(w.value->write_section(name, sec.alignment, *bytes.value).ok());
+        }
+        ASSERT_TRUE(wrote_uni);
+        ASSERT_TRUE(w.value->finalize().ok());
+
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        bool saw_mix = false;
+        for (const std::string& e : rep.errors) {
+            if (e.find("cannot contain both") != std::string::npos) {
+                saw_mix = true;
+            }
+        }
+        EXPECT_TRUE(saw_mix) << verify_report_to_text(rep);
+    }
+
+    // 7. Red control: non-finite BF16 (NaN / +Inf) in dense (embedding_projection.weight) and
+    //    embeddings (embed_tokens.weight) with valid recomputed SHA-256 -> passes quick, FAILS full.
+    {
+        struct SectionTensorTarget {
+            std::string_view section;
+            std::string_view tensor_name;
+        };
+        const std::array<SectionTensorTarget, 2U> targets{{
+            {"dense", "model.language_model.embedding_projection.weight"},
+            {"embeddings", "model.language_model.embed_tokens.weight"},
+        }};
+        for (const SectionTensorTarget& t : targets) {
+            const WarpTensorDesc* desc = idx_res.value->find(t.tensor_name);
+            ASSERT_NE(desc, nullptr) << t.tensor_name;
+            ASSERT_EQ(desc->section, t.section);
+            auto orig_sec = wf.read_section_bytes(t.section);
+            ASSERT_TRUE(orig_sec.ok()) << orig_sec.error;
+
+            for (const uint16_t bad_bf16 : {uint16_t{0x7FC0U}, uint16_t{0x7F80U}}) {
+                std::vector<std::byte> mutated = *orig_sec.value;
+                std::memcpy(mutated.data() + desc->data_offset, &bad_bf16, sizeof(bad_bf16));
+                const auto p = tmp.path / (std::string(t.section) + "_nonfinite_" +
+                                           std::to_string(bad_bf16) + ".warp");
+                rewrite_warp_replacing_section(base_warp, p, t.section, mutated);
+
+                EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+                const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+                EXPECT_FALSE(full.valid) << t.tensor_name << " bits=0x" << std::hex << bad_bf16;
+                bool saw_nonfinite = false;
+                for (const std::string& e : full.errors) {
+                    if (e.find("non-finite BF16") != std::string::npos &&
+                        e.find(t.tensor_name) != std::string::npos) {
+                        saw_nonfinite = true;
+                    }
+                }
+                EXPECT_TRUE(saw_nonfinite) << verify_report_to_text(full);
+            }
+        }
+    }
+
+    // 8. Red control: EMBEDDING_GEMMA2 missing or misaligned (ALIGN_4K) embeddings/dense -> rejected.
+    {
+        const auto p = tmp.path / "embg2_align4k_sections.warp";
+        auto w = WarpWriter::create(p, WarpArchId::EMBEDDING_GEMMA2);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::vector<std::byte> dummy(kWarpAlign4K, std::byte{0x00});
+        ASSERT_TRUE(w.value->write_section("embeddings", kWarpAlign4K, dummy).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        bool saw_emb_align = false;
+        bool saw_missing_dense = false;
+        for (const std::string& e : rep.errors) {
+            if (e.find("embedding_gemma2 'embeddings' section must use ALIGN_2M") !=
+                std::string::npos) {
+                saw_emb_align = true;
+            }
+            if (e.find("embedding_gemma2 file is missing required 'dense' section") !=
+                std::string::npos) {
+                saw_missing_dense = true;
+            }
+        }
+        EXPECT_TRUE(saw_emb_align) << verify_report_to_text(rep);
+        EXPECT_TRUE(saw_missing_dense) << verify_report_to_text(rep);
+    }
 }
 
 } // namespace

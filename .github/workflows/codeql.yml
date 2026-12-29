@@ -67,7 +67,7 @@ jobs:
           WARP_CODEQL_BUILD_DIR: ${{ runner.temp }}/warp-build
         run: |
           cmake -B "${WARP_CODEQL_BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build "${WARP_CODEQL_BUILD_DIR}" --target warp_core
+          cmake --build "${WARP_CODEQL_BUILD_DIR}" --target warp_core_archives
           echo "WARP_BUILD_DIR=${WARP_CODEQL_BUILD_DIR}" >> "$GITHUB_ENV"
 
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

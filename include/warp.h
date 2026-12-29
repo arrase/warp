@@ -23,8 +23,10 @@ extern "C" {
 #define WARP_EVENT_SIZE_BYTES 64U
 #define WARP_CLASSIFY_PAYLOAD_MAGIC 0x57434C53U
 #define WARP_MEDIA_PAYLOAD_MAGIC 0x574D4544U
+#define WARP_EMBED_PAYLOAD_MAGIC 0x57454D42U
 
 #define WARP_ENGINE_FLAG_NONE 0U
+#define WARP_ENGINE_FLAG_ENABLE_GREEN_CTX (1U << 0U)
 
 #define WARP_MODEL_FLAG_NONE 0U
 #define WARP_MODEL_FLAG_DRY_RUN (1U << 0U)
@@ -113,6 +115,13 @@ typedef enum warp_vision_mode_t {
     WARP_VISION_MODE_DISABLED = 3
 } warp_vision_mode_t;
 
+typedef enum warp_audio_mode_t {
+    WARP_AUDIO_MODE_AUTO = 0,
+    WARP_AUDIO_MODE_VRAM = 1,
+    WARP_AUDIO_MODE_ENCODER_REGION = 2,
+    WARP_AUDIO_MODE_DISABLED = 3
+} warp_audio_mode_t;
+
 typedef enum warp_media_kind_t {
     WARP_MEDIA_IMAGE_RGB8 = 1,
     WARP_MEDIA_AUDIO_PCM16K = 2,
@@ -143,13 +152,15 @@ typedef enum warp_infeasible_reason_t {
     WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC = 5,
     WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE = 6,
     WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7,
-    WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE = 8
+    WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE = 8,
+    WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE = 9
 } warp_infeasible_reason_t;
 
 typedef enum warp_task_kind_t {
     WARP_TASK_GENERATE = 0,
     WARP_TASK_SCORE_FORCED = 1,
-    WARP_TASK_CLASSIFY = 2
+    WARP_TASK_CLASSIFY = 2,
+    WARP_TASK_EMBED = 3
 } warp_task_kind_t;
 
 typedef enum warp_classify_mode_t {
@@ -185,7 +196,8 @@ typedef enum warp_event_kind_t {
     WARP_EVENT_SCORE_CHUNK = 1,
     WARP_EVENT_COMPLETE = 2,
     WARP_EVENT_ERROR = 3,
-    WARP_EVENT_CLASSIFY = 4
+    WARP_EVENT_CLASSIFY = 4,
+    WARP_EVENT_EMBED = 5
 } warp_event_kind_t;
 
 typedef enum warp_finish_reason_t {
@@ -335,7 +347,9 @@ typedef struct warp_feasibility_t {
     uint64_t vram_vision_bytes;
     uint64_t pinned_vision_bytes;
     uint32_t recommended_vision_mode; /* warp_vision_mode_t */
-    uint32_t reserved_v17;
+    uint32_t recommended_audio_mode;  /* warp_audio_mode_t */
+    uint64_t vram_audio_bytes;
+    uint64_t pinned_audio_bytes;
 } warp_feasibility_t;
 
 typedef struct warp_model_config_t {
@@ -353,7 +367,7 @@ typedef struct warp_model_config_t {
     uint32_t priority;              /* warp_model_priority_t; 0 = AUTO */
     uint64_t moe_vram_budget_bytes; /* 0 = AUTO */
     uint32_t vision_mode;           /* warp_vision_mode_t; 0 = AUTO */
-    uint32_t reserved_v17;
+    uint32_t audio_mode;            /* warp_audio_mode_t; 0 = AUTO */
 } warp_model_config_t;
 
 typedef struct warp_model_load_result_t {
@@ -372,9 +386,11 @@ typedef struct warp_model_load_result_t {
     uint64_t pinned_ram_bytes;
     warp_feasibility_t feasibility;
     uint32_t vision_mode; /* warp_vision_mode_t */
-    uint32_t reserved_v17;
+    uint32_t audio_mode;  /* warp_audio_mode_t */
     uint64_t vram_vision_bytes;
     uint64_t pinned_vision_bytes;
+    uint64_t vram_audio_bytes;
+    uint64_t pinned_audio_bytes;
 } warp_model_load_result_t;
 
 typedef struct warp_model_info_t {
@@ -418,7 +434,11 @@ typedef struct warp_model_info_t {
     uint64_t vram_vision_bytes;
     uint64_t pinned_vision_bytes;
     uint32_t has_audio;
-    uint32_t reserved_v19;
+    uint32_t audio_mode; /* warp_audio_mode_t */
+    uint64_t vram_audio_bytes;
+    uint64_t pinned_audio_bytes;
+    uint32_t pipeline; /* warp_pipeline_t */
+    uint32_t embedding_dim;
 } warp_model_info_t;
 
 typedef struct warp_staging_lease_t {
@@ -482,6 +502,20 @@ typedef struct warp_media_item_desc_t {
     uint64_t content_hash_hi;
 } warp_media_item_desc_t;
 
+typedef struct warp_embed_payload_header_t {
+    uint32_t struct_size;
+    uint32_t magic; /* WARP_EMBED_PAYLOAD_MAGIC */
+    uint32_t batch_size;
+    uint32_t total_tokens;
+    uint32_t item_count;
+    uint32_t tokens_byte_offset;           /* 4 B aligned int32_t[total_tokens] */
+    uint32_t seq_offsets_byte_offset;      /* 4 B aligned uint32_t[batch_size + 1] */
+    uint32_t items_byte_offset;            /* 8 B aligned warp_media_item_desc_t[item_count] */
+    uint32_t item_seq_indices_byte_offset; /* 4 B aligned uint32_t[item_count] (0 if none) */
+    uint32_t reserved;
+    uint64_t total_payload_bytes;
+} warp_embed_payload_header_t;
+
 typedef struct warp_request_t {
     uint32_t struct_size;
     uint32_t task_kind;
@@ -509,7 +543,8 @@ typedef struct warp_request_t {
     int32_t thinking_loop_tokens;
     uint32_t score_chunk_size;
     uint32_t score_lm_head_micro_batch;
-    uint32_t reserved;
+    uint32_t
+        embed_dimensions; /* 0 uses model default (768); supported MRL dims: 128, 256, 512, or 768. */
 } warp_request_t;
 
 typedef struct __attribute__((aligned(64))) warp_event_t {
@@ -585,6 +620,14 @@ typedef struct warp_engine_metrics_t {
     uint64_t encoder_borrow_time_us;
     uint64_t audio_clips_total;
     uint64_t audio_encode_time_us;
+    uint64_t embed_requests_total;
+    uint64_t embed_items_total;
+    uint64_t embed_graph_launches;
+    uint64_t embed_eager_launches;
+    uint64_t pipe_a_preempt_yields_total;
+    uint64_t green_ctx_active;
+    uint64_t green_ctx_p0_sms;
+    uint64_t green_ctx_backfill_sms;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,

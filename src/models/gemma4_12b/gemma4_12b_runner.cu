@@ -374,61 +374,70 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
     if (weights_parked_) {
         return WARP_ERR_BUSY;
     }
+    const Gemma4_12bConfig& mc = weights_->config();
+    const int layer_begin = args.layer_range.layer_begin;
+    const int layer_end =
+        (args.layer_range.layer_end < 0) ? mc.dims.num_hidden_layers : args.layer_range.layer_end;
+    const bool run_embed = args.layer_range.run_embed;
+    const bool run_final_norm = args.layer_range.run_final_norm;
     if (args.chunk_len <= 0 || args.chunk_len > max_chunk_tokens_ || args.q_offset < 0 ||
         args.kv_len_after <= 0 || args.kv_len_after > max_context_tokens_ ||
-        args.d_token_ids == nullptr || args.d_positions == nullptr) {
+        args.d_token_ids == nullptr || args.d_positions == nullptr || layer_begin < 0 ||
+        layer_end < layer_begin || layer_end > mc.dims.num_hidden_layers) {
         return WARP_ERR_INVALID_ARG;
     }
 
-    const Gemma4_12bConfig& mc = weights_->config();
     const int64_t m = static_cast<int64_t>(args.chunk_len);
     const int sm_count = static_cast<int>(weights_->prober_result().sm_count);
     const bool use_w4a8 = (kernels::select_int4_gemm_regime(
                                weights_->int4_cal(), m, mc.dims.hidden_size, mc.dims.hidden_size) ==
                            kernels::Int4GemmRegime::PrefillW4A8);
 
-    {
-        const PdlScope embed_pdl;
-        if (const warp_status_t st = kernels::embed_gather_bf16_to_f32(
-                weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.dims.hidden_size,
-                mc.dims.vocab_size, mc.norm.embed_scale, stream);
-            st != WARP_OK) {
-            return st;
-        }
-        if (active_media_request_id_.has_value() && *active_media_request_id_ == args.request_id &&
-            !encoded_media_scatters_.empty() && d_active_media_embeds_ != nullptr) {
-            const int chunk_beg = args.q_offset;
-            const int chunk_end = args.q_offset + args.chunk_len;
-            for (const scheduler::EncodedMediaScatter& sc : encoded_media_scatters_) {
-                const int ov_start = std::max(chunk_beg, sc.token_offset);
-                const int ov_end = std::min(chunk_end, sc.token_offset + sc.token_count);
-                if (ov_start >= ov_end) {
-                    continue;
-                }
-                const int32_t num_rows = ov_end - ov_start;
-                const int32_t embed_row =
-                    static_cast<int32_t>(sc.embed_row_offset) + (ov_start - sc.token_offset);
-                const int32_t res_row = ov_start - chunk_beg;
-                const int64_t total_elems =
-                    static_cast<int64_t>(num_rows) * static_cast<int64_t>(mc.dims.hidden_size);
-                constexpr uint32_t kThreads = 256U;
-                const auto blocks = static_cast<uint32_t>(
-                    std::min<int64_t>(512LL, (total_elems + kThreads - 1LL) / kThreads));
-                if (const warp_status_t st = kernels::launch_pdl(
-                        scatter_media_embeds_bf16_to_f32_kernel, dim3(blocks), dim3(kThreads), 0U,
-                        stream, d_active_media_embeds_, d_residual_, embed_row, res_row, num_rows,
-                        mc.dims.hidden_size);
-                    st != WARP_OK) {
-                    return st;
+    if (run_embed) {
+        {
+            const PdlScope embed_pdl;
+            if (const warp_status_t st = kernels::embed_gather_bf16_to_f32(
+                    weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.dims.hidden_size,
+                    mc.dims.vocab_size, mc.norm.embed_scale, stream);
+                st != WARP_OK) {
+                return st;
+            }
+            if (active_media_request_id_.has_value() &&
+                *active_media_request_id_ == args.request_id && !encoded_media_scatters_.empty() &&
+                d_active_media_embeds_ != nullptr) {
+                const int chunk_beg = args.q_offset;
+                const int chunk_end = args.q_offset + args.chunk_len;
+                for (const scheduler::EncodedMediaScatter& sc : encoded_media_scatters_) {
+                    const int ov_start = std::max(chunk_beg, sc.token_offset);
+                    const int ov_end = std::min(chunk_end, sc.token_offset + sc.token_count);
+                    if (ov_start >= ov_end) {
+                        continue;
+                    }
+                    const int32_t num_rows = ov_end - ov_start;
+                    const int32_t embed_row =
+                        static_cast<int32_t>(sc.embed_row_offset) + (ov_start - sc.token_offset);
+                    const int32_t res_row = ov_start - chunk_beg;
+                    const int64_t total_elems =
+                        static_cast<int64_t>(num_rows) * static_cast<int64_t>(mc.dims.hidden_size);
+                    constexpr uint32_t kThreads = 256U;
+                    const auto blocks = static_cast<uint32_t>(
+                        std::min<int64_t>(512LL, (total_elems + kThreads - 1LL) / kThreads));
+                    if (const warp_status_t st = kernels::launch_pdl(
+                            scatter_media_embeds_bf16_to_f32_kernel, dim3(blocks), dim3(kThreads),
+                            0U, stream, d_active_media_embeds_, d_residual_, embed_row, res_row,
+                            num_rows, mc.dims.hidden_size);
+                        st != WARP_OK) {
+                        return st;
+                    }
                 }
             }
         }
-    }
-    if (args.trace_hooks != nullptr && args.trace_hooks->on_embed != nullptr) {
-        if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
-            return cuda_to_warp(err);
+        if (args.trace_hooks != nullptr && args.trace_hooks->on_embed != nullptr) {
+            if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+            args.trace_hooks->on_embed(d_residual_, m);
         }
-        args.trace_hooks->on_embed(d_residual_, m);
     }
 
     const attn::AttnBidirSpan* d_bidir_spans = nullptr;
@@ -438,20 +447,22 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
             weights_->d_bidir_spans() == nullptr || h_bidir_spans_pinned_ == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
-        const size_t bytes = args.bidir_spans.size() * sizeof(attn::AttnBidirSpan);
-        std::memcpy(h_bidir_spans_pinned_, args.bidir_spans.data(), bytes);
-        if (const cudaError_t err =
-                cudaMemcpyAsync(weights_->d_bidir_spans(), h_bidir_spans_pinned_, bytes,
-                                cudaMemcpyHostToDevice, stream);
-            err != cudaSuccess) {
-            return cuda_to_warp(err);
+        if (run_embed) {
+            const size_t bytes = args.bidir_spans.size() * sizeof(attn::AttnBidirSpan);
+            std::memcpy(h_bidir_spans_pinned_, args.bidir_spans.data(), bytes);
+            if (const cudaError_t err =
+                    cudaMemcpyAsync(weights_->d_bidir_spans(), h_bidir_spans_pinned_, bytes,
+                                    cudaMemcpyHostToDevice, stream);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
         }
         d_bidir_spans = weights_->d_bidir_spans();
         num_bidir_spans = static_cast<int>(args.bidir_spans.size());
     }
 
     const auto& layers = weights_->layers();
-    for (int l = 0; l < mc.dims.num_hidden_layers; ++l) {
+    for (int l = layer_begin; l < layer_end; ++l) {
         const Gemma4LayerWeights& lw = layers[static_cast<size_t>(l)];
         const attn::AttnLayerConfig& attn_cfg =
             lw.is_global ? weights_->global_attn_cfg() : weights_->swa_attn_cfg();
@@ -624,6 +635,10 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
         }
     }
 
+    if (!run_final_norm) {
+        return WARP_OK;
+    }
+
     if (args.d_residual_out_optional != nullptr) {
         const size_t bytes =
             static_cast<size_t>(m) * static_cast<size_t>(mc.dims.hidden_size) * sizeof(float);
@@ -656,38 +671,46 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
     if (weights_parked_) {
         return WARP_ERR_BUSY;
     }
+    const Gemma4_12bConfig& mc = weights_->config();
+    const int layer_begin = args.layer_range.layer_begin;
+    const int layer_end =
+        (args.layer_range.layer_end < 0) ? mc.dims.num_hidden_layers : args.layer_range.layer_end;
+    const bool run_embed = args.layer_range.run_embed;
+    const bool run_final_norm = args.layer_range.run_final_norm;
     if (args.total_rows <= 0 || args.total_rows > max_decode_rows_ || args.max_kv_len <= 0 ||
         args.max_kv_len > max_context_tokens_ || args.d_token_ids == nullptr ||
-        args.d_positions == nullptr || d_logits_out == nullptr) {
+        args.d_positions == nullptr || layer_begin < 0 || layer_end < layer_begin ||
+        layer_end > mc.dims.num_hidden_layers) {
         return WARP_ERR_INVALID_ARG;
     }
 
-    const Gemma4_12bConfig& mc = weights_->config();
     const int64_t m = static_cast<int64_t>(args.total_rows);
     const int sm_count = static_cast<int>(weights_->prober_result().sm_count);
     const auto& layers = weights_->layers();
 
-    if (const warp_status_t st = kernels::embed_gather_bf16_to_f32(
-            weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.dims.hidden_size,
-            mc.dims.vocab_size, mc.norm.embed_scale, stream);
-        st != WARP_OK) {
-        return st;
-    }
-    if (args.trace_hooks != nullptr && args.trace_hooks->on_embed != nullptr) {
-        if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
-            return cuda_to_warp(err);
+    if (run_embed) {
+        if (const warp_status_t st = kernels::embed_gather_bf16_to_f32(
+                weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.dims.hidden_size,
+                mc.dims.vocab_size, mc.norm.embed_scale, stream);
+            st != WARP_OK) {
+            return st;
         }
-        args.trace_hooks->on_embed(d_residual_, m);
+        if (args.trace_hooks != nullptr && args.trace_hooks->on_embed != nullptr) {
+            if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+            args.trace_hooks->on_embed(d_residual_, m);
+        }
+
+        if (const warp_status_t st = kernels::rmsnorm_f32_to_bf16(
+                d_residual_, layers[0].input_layernorm_w, layers[0].input_layernorm_dtype,
+                d_norm_bf16_, m, mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
+            st != WARP_OK) {
+            return st;
+        }
     }
 
-    if (const warp_status_t st = kernels::rmsnorm_f32_to_bf16(
-            d_residual_, layers[0].input_layernorm_w, layers[0].input_layernorm_dtype, d_norm_bf16_,
-            m, mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
-        st != WARP_OK) {
-        return st;
-    }
-
-    for (int l = 0; l < mc.dims.num_hidden_layers; ++l) {
+    for (int l = layer_begin; l < layer_end; ++l) {
         const Gemma4LayerWeights& lw = layers[static_cast<size_t>(l)];
         const attn::AttnLayerConfig& attn_cfg =
             lw.is_global ? weights_->global_attn_cfg() : weights_->swa_attn_cfg();
@@ -819,6 +842,10 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
         }
     }
 
+    if (!run_final_norm) {
+        return WARP_OK;
+    }
+
     const uint16_t* lm_head_in = reinterpret_cast<const uint16_t*>(d_norm_bf16_);
     if (args.d_final_norm_out_optional != nullptr) {
         if ((reinterpret_cast<uintptr_t>(args.d_final_norm_out_optional) & 255U) == 0U) {
@@ -835,7 +862,81 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
         }
     }
 
+    last_decode_norm_in_ = lm_head_in;
+    if (d_logits_out == nullptr) {
+        return WARP_OK;
+    }
+
     return forward_lm_head_rows(lm_head_in, m, d_logits_out, stream);
+}
+
+warp_status_t Gemma4_12bBackend::forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
+                                                            int64_t rows, int slice_idx,
+                                                            float* d_logits_f32_out,
+                                                            cudaStream_t stream) {
+    if (weights_parked_) {
+        return WARP_ERR_BUSY;
+    }
+    const uint16_t* const norm_ptr = (d_norm_bf16 != nullptr) ? d_norm_bf16 : last_decode_norm_in_;
+    const int slices = weights_->lm_head_vocab_slices();
+    if (slices <= 1) {
+        return (slice_idx == 0) ? forward_lm_head_rows(norm_ptr, rows, d_logits_f32_out, stream)
+                                : WARP_ERR_INVALID_ARG;
+    }
+    if (norm_ptr == nullptr || d_logits_f32_out == nullptr || rows <= 0LL ||
+        rows > static_cast<int64_t>(max_logits_rows_) || slice_idx < 0 || slice_idx >= slices) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const Gemma4_12bConfig& mc = weights_->config();
+    const uint64_t hidden_u64 = static_cast<uint64_t>(mc.dims.hidden_size);
+    const uint64_t vocab_u64 = static_cast<uint64_t>(mc.dims.vocab_size);
+    const CublasLtAlgoKey& slice_key = weights_->lm_head_slice_key();
+    const uint64_t v_begin = static_cast<uint64_t>(slice_idx) * slice_key.n;
+
+    if (weights_->uses_mxfp8_lm_head()) {
+        if (slice_idx == 0) {
+            if (const warp_status_t st = kernels::act_mxfp8_g32_bf16(
+                    reinterpret_cast<const __nv_bfloat16*>(norm_ptr), d_lm_mxfp8_codes_,
+                    d_lm_mxfp8_scales_, rows, mc.dims.hidden_size, stream);
+                st != WARP_OK) {
+                return st;
+            }
+        }
+        const Mxfp8WeightView& w = weights_->lm_head_mxfp8();
+        const size_t code_off = static_cast<size_t>(v_begin * hidden_u64);
+        const size_t scale_off = cublaslt_mxfp8_scale_bytes(v_begin, hidden_u64);
+        const CublasLtOperands ops{
+            .m = static_cast<uint64_t>(rows),
+            .weight = w.codes + code_off,
+            .activation = reinterpret_cast<const std::byte*>(d_lm_mxfp8_codes_),
+            .output = reinterpret_cast<std::byte*>(d_logits_f32_out + v_begin),
+            .residual = nullptr,
+            .weight_scales = w.scales + scale_off,
+            .activation_scales = reinterpret_cast<const std::byte*>(d_lm_mxfp8_scales_),
+            .alpha = 1.0F,
+            .beta = 0.0F,
+            .output_ld = vocab_u64,
+        };
+        return weights_->cublaslt_executor().execute(weights_->cublaslt_pipeline(), slice_key, ops,
+                                                     stream);
+    }
+
+    const size_t w_off = static_cast<size_t>(v_begin * hidden_u64 * sizeof(uint16_t));
+    const CublasLtOperands ops{
+        .m = static_cast<uint64_t>(rows),
+        .weight = weights_->lm_head_bf16() + w_off,
+        .activation = reinterpret_cast<const std::byte*>(norm_ptr),
+        .output = reinterpret_cast<std::byte*>(d_logits_f32_out + v_begin),
+        .residual = nullptr,
+        .weight_scales = nullptr,
+        .activation_scales = nullptr,
+        .alpha = 1.0F,
+        .beta = 0.0F,
+        .output_ld = vocab_u64,
+    };
+    return weights_->cublaslt_executor().execute(weights_->cublaslt_pipeline(), slice_key, ops,
+                                                 stream);
 }
 
 warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
@@ -987,28 +1088,24 @@ warp_status_t Gemma4_12bBackend::reconfigure(const scheduler::SchedulerConfig& n
     return WARP_OK;
 }
 
-scheduler::VisionCapabilities Gemma4_12bBackend::vision_capabilities() const noexcept {
-    return scheduler::VisionCapabilities{
+scheduler::BackendMediaInfo Gemma4_12bBackend::media_info() const noexcept {
+    scheduler::BackendMediaInfo info{};
+    info.capabilities.vision = scheduler::VisionCapabilities{
         .supported = weights_->unified_enabled(),
         .has_weights = weights_->has_unified_weights(),
         .active_mode = weights_->unified_mode(),
     };
-}
-
-scheduler::AudioCapabilities Gemma4_12bBackend::audio_capabilities() const noexcept {
-    return scheduler::AudioCapabilities{
+    info.capabilities.audio = scheduler::AudioCapabilities{
         .supported = weights_->unified_enabled(),
         .has_weights = weights_->has_unified_weights(),
     };
-}
-
-std::vector<std::pair<int32_t, int32_t>>
-Gemma4_12bBackend::suffix_drafter_ignored_token_ranges() const {
-    if (!weights_->unified_enabled()) {
-        return {};
+    if (weights_->unified_enabled()) {
+        const Gemma4_12bUnifiedConfig& uc = weights_->config().unified;
+        info.ignored_token_ranges[0] = {uc.image_token_id, uc.image_token_id};
+        info.ignored_token_ranges[1] = {uc.audio_token_id, uc.audio_token_id};
+        info.ignored_token_range_count = 2U;
     }
-    const Gemma4_12bUnifiedConfig& uc = weights_->config().unified;
-    return {{uc.image_token_id, uc.image_token_id}, {uc.audio_token_id, uc.audio_token_id}};
+    return info;
 }
 
 warp_status_t Gemma4_12bBackend::encode_request_media(
@@ -1300,12 +1397,15 @@ scheduler::BackendAttnGeometry Gemma4_12bBackend::attn_geometry() const noexcept
         .global_attn_config = &weights_->global_attn_cfg(),
         .num_swa_layers = mc.num_swa_layers,
         .num_global_layers = mc.num_global_layers,
+        .num_transformer_layers = mc.dims.num_hidden_layers,
+        .lm_head_vocab_slices = weights_->lm_head_vocab_slices(),
         .final_logit_softcap = mc.final_logit_softcapping,
         .supports_full_resident_graphs = true,
     };
 }
 
 scheduler::BackendRuntimeRefs Gemma4_12bBackend::runtime_refs() noexcept {
+    auto& rt = weights_->runtime();
     return scheduler::BackendRuntimeRefs{
         .swa_kv_arena = &weights_->swa_kv_arena(),
         .global_kv_arena = &weights_->global_kv_arena(),
@@ -1314,6 +1414,13 @@ scheduler::BackendRuntimeRefs Gemma4_12bBackend::runtime_refs() noexcept {
         .quiescer = &weights_->quiescer(),
         .graphs_budget = &weights_->graphs_budget(),
         .prober_result = &weights_->prober_result(),
+        .green_ctx_partition = rt.green_ctx_partition(),
+        .pipe_b_pending = rt.pipe_b_pending(),
+        .pipe_a_preempt_yields = rt.pipe_a_preempt_yields(),
+        .safe_point_pending = rt.safe_point_pending(),
+        .yield_mu = rt.yield_mu(),
+        .yield_cv = rt.yield_cv(),
+        .pipe_b_active_models = rt.pipe_b_active_models(),
     };
 }
 

@@ -303,6 +303,18 @@ add_dependencies(warp_cpu_tests test_c99_abi)
 add_test(NAME test_c99_abi COMMAND test_c99_abi)
 set_tests_properties(test_c99_abi PROPERTIES LABELS "cpu")
 
+warp_add_cpu_test(
+  NAME test_green_ctx_host
+  SOURCES test_green_ctx_host.cpp
+  LIBS warp_vmm_core Threads::Threads
+)
+
+warp_add_cpu_test(
+  NAME test_embgemma2_config
+  SOURCES test_embgemma2_config.cpp
+  LIBS warp_pipe_b_embgemma2_config nlohmann_json::nlohmann_json
+)
+
 add_executable(tsan_red_control
   tsan_red_control.cpp
 )
@@ -324,6 +336,7 @@ add_custom_target(warp_tsan_tests
     test_warp_verify
     test_vmm_moe_arena
     test_vmm_scratch_arena
+    test_green_ctx_host
     test_moe_planner
     test_expert_pool
     test_speculative_core

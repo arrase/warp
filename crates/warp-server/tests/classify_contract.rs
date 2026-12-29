@@ -389,6 +389,7 @@ fn classify_event(step_index: u32, logits: Vec<f32>, finished: bool) -> MockEven
         },
         top_logprobs: Vec::new(),
         classify_logits: logits,
+        embed_floats: Vec::new(),
     }
 }
 
@@ -997,9 +998,14 @@ async fn classify_returns_503_on_capacity_busy_and_admission_limit() {
         assert_eq!(val["error"]["code"], "capacity_exceeded");
     }
 
-    // Hold the single admission permit to verify immediate 503 before touching backend.
+    // Hold all P0-System1 admission permits to verify immediate 503 before touching backend.
     backend.set_submit_error(None);
-    let _held = state.admission.clone().try_acquire_owned().unwrap();
+    let permits = u32::try_from(state.admission_p0_system1.available_permits()).unwrap();
+    let _held = state
+        .admission_p0_system1
+        .clone()
+        .try_acquire_many_owned(permits)
+        .unwrap();
     let resp = app
         .clone()
         .oneshot(post_json_req(

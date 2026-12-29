@@ -33,6 +33,8 @@ struct FakeControl {
     unsigned int (*get_layout_create_calls)() = nullptr;
     unsigned int (*get_layout_destroy_calls)() = nullptr;
     unsigned int (*get_pointer_mode_device_calls)() = nullptr;
+    unsigned int (*get_sm_count_target_calls)() = nullptr;
+    int32_t (*get_last_sm_count_target)() = nullptr;
     uint32_t (*get_seen_scale_modes_mask)() = nullptr;
     uint64_t (*get_seen_layout_types_mask)() = nullptr;
 
@@ -68,6 +70,10 @@ struct FakeControl {
                 load_fn<unsigned int (*)()>("fake_cublaslt_get_layout_destroy_calls");
             get_pointer_mode_device_calls =
                 load_fn<unsigned int (*)()>("fake_cublaslt_get_pointer_mode_device_calls");
+            get_sm_count_target_calls =
+                load_fn<unsigned int (*)()>("fake_cublaslt_get_sm_count_target_calls");
+            get_last_sm_count_target =
+                load_fn<int32_t (*)()>("fake_cublaslt_get_last_sm_count_target");
             get_seen_scale_modes_mask =
                 load_fn<uint32_t (*)()>("fake_cublaslt_get_seen_scale_modes_mask");
             get_seen_layout_types_mask =
@@ -157,10 +163,25 @@ TEST(CublasLtPlanTest, DeriveWorkspaceLayoutAllTiers) {
         };
         const TierBudgetOutcome outcome = compute_tier_budget(input);
         ASSERT_TRUE(outcome.ok());
-        const CublasLtWorkspaceLayout layout = derive_cublaslt_workspace_layout(*outcome.budget);
+        // Default probe keeps green_ctx_enabled == false until explicit opt-in, while >= 64 SM
+        // tiers still derive 2 workspaces (green_ctx_p0_sms > 0) to match BudgetSnapshot with
+        // 0 B drift.
+        EXPECT_FALSE(outcome.budget->green_ctx_enabled);
+        const CublasLtWorkspaceLayout default_layout =
+            derive_cublaslt_workspace_layout(*outcome.budget);
+        EXPECT_EQ(default_layout.workspace_count, c.expected_count);
+        EXPECT_EQ(default_layout.per_workspace_bytes, c.expected_per_mib * kMiB);
+        EXPECT_EQ(default_layout.total_workspace_bytes, c.expected_total_mib * kMiB);
+        EXPECT_LE(default_layout.total_workspace_bytes, outcome.budget->cublaslt_workspaces_bytes);
+
+        // Opt-in Green Contexts on >= 64 SM cards derive the identical 2-workspace layout.
+        TierBudget opt_in = *outcome.budget;
+        opt_in.green_ctx_enabled = (opt_in.green_ctx_p0_sms > 0U);
+        const CublasLtWorkspaceLayout layout = derive_cublaslt_workspace_layout(opt_in);
         EXPECT_EQ(layout.workspace_count, c.expected_count);
         EXPECT_EQ(layout.per_workspace_bytes, c.expected_per_mib * kMiB);
         EXPECT_EQ(layout.total_workspace_bytes, c.expected_total_mib * kMiB);
+        EXPECT_LE(layout.total_workspace_bytes, opt_in.cublaslt_workspaces_bytes);
     }
 }
 
@@ -773,6 +794,142 @@ TEST(CublasLtPlanTest, PipelineStateLifecycleWithFakeCublasLt) {
     EXPECT_TRUE(assigned.valid());
     assigned.reset();
     EXPECT_FALSE(assigned.valid());
+    EXPECT_EQ(fake.get_create_calls(), fake.get_destroy_calls());
+    EXPECT_EQ(fake.get_desc_create_calls(), fake.get_desc_destroy_calls());
+    EXPECT_EQ(fake.get_layout_create_calls(), fake.get_layout_destroy_calls());
+}
+
+TEST(CublasLtPlanTest, SmCountTargetKeyHashingAndValidation) {
+    AlignedBuffers bufs;
+    const CublasLtAlgoKey base{
+        .precision = CublasLtPrecision::BF16,
+        .n = 256ULL,
+        .k = 128ULL,
+        .regime = CublasLtRegime::Prefill,
+        .output_dtype = CublasLtOutputDtype::BF16,
+        .output_layout = CublasLtOutputLayout::RowMajor,
+        .pointer_mode = CublasLtPointerMode::Host,
+        .sm_count_target = 0U,
+    };
+    const CublasLtOperands ops{
+        .m = 8ULL,
+        .weight = bufs.weight.data(),
+        .activation = bufs.activation.data(),
+        .output = bufs.output.data(),
+    };
+
+    std::unordered_set<CublasLtAlgoKey, CublasLtAlgoKeyHash> unique_keys;
+    std::unordered_set<size_t> unique_hashes;
+    CublasLtAlgoCache cache;
+    const CublasLtAlgoKeyHash hasher{};
+    constexpr std::array<uint32_t, 5U> kTargets{0U, 8U, 16U, 32U, 170U};
+    for (size_t i = 0U; i < kTargets.size(); ++i) {
+        CublasLtAlgoKey key = base;
+        key.sm_count_target = kTargets[i];
+        EXPECT_TRUE(unique_keys.insert(key).second);
+        unique_hashes.insert(hasher(key));
+        EXPECT_EQ(validate_cublaslt_key(key), WARP_OK);
+        EXPECT_EQ(
+            validate_cublaslt_operands(key, ops, bufs.workspace.data(), bufs.workspace.size()),
+            WARP_OK);
+
+        CublasLtAlgoEntry entry{};
+        entry.algo_id = static_cast<int32_t>(100U + i);
+        cache.insert(key, entry);
+    }
+    EXPECT_EQ(unique_keys.size(), kTargets.size());
+    EXPECT_EQ(unique_hashes.size(), kTargets.size());
+    EXPECT_EQ(cache.size(), kTargets.size());
+
+    for (size_t i = 0U; i < kTargets.size(); ++i) {
+        CublasLtAlgoKey probe = base;
+        probe.sm_count_target = kTargets[i];
+        const auto found = cache.find(probe);
+        ASSERT_TRUE(found.has_value());
+        EXPECT_EQ(found->algo_id, static_cast<int32_t>(100U + i));
+    }
+
+    CublasLtAlgoKey max_valid = base;
+    max_valid.sm_count_target = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(validate_cublaslt_key(max_valid), WARP_OK);
+    EXPECT_EQ(
+        validate_cublaslt_operands(max_valid, ops, bufs.workspace.data(), bufs.workspace.size()),
+        WARP_OK);
+
+    CublasLtAlgoKey overflow_target = base;
+    overflow_target.sm_count_target =
+        static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1U;
+    EXPECT_EQ(validate_cublaslt_key(overflow_target), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_cublaslt_operands(overflow_target, ops, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+}
+
+TEST(CublasLtPlanTest, PipelineStateSmCountTargetAndMoveReset) {
+    FakeControl fake;
+    ASSERT_NE(fake.reset, nullptr);
+    ASSERT_NE(fake.get_sm_count_target_calls, nullptr);
+    ASSERT_NE(fake.get_last_sm_count_target, nullptr);
+    fake.reset();
+
+    const CublasLtSession session(WARP_FAKE_CUBLASLT_PATH);
+    ASSERT_TRUE(session.available());
+
+    AlignedBuffers bufs;
+    CublasLtPipelineState pipeline;
+
+    // Out-of-range sm_count_target (> INT32_MAX) rejected before touching cuBLASLt.
+    const uint32_t bad_target = static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) + 1U;
+    EXPECT_EQ(pipeline.init(session, bufs.workspace.data(), bufs.workspace.size(), bad_target),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_FALSE(pipeline.valid());
+    EXPECT_EQ(pipeline.sm_count_target(), 0U);
+    EXPECT_EQ(fake.get_create_calls(), 0U);
+
+    // Default sm_count_target == 0 omits CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET.
+    ASSERT_EQ(pipeline.init(session, bufs.workspace.data(), bufs.workspace.size(), 0U), WARP_OK);
+    EXPECT_EQ(pipeline.sm_count_target(), 0U);
+    EXPECT_EQ(fake.get_sm_count_target_calls(), 0U);
+    pipeline.reset();
+
+    // Failure while setting CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET (4th desc attr) rolls back cleanly.
+    fake.reset();
+    fake.set_desc_set_attr_fail_after(3U, CUBLAS_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(pipeline.init(session, bufs.workspace.data(), bufs.workspace.size(), 16U),
+              WARP_ERR_UNSUPPORTED_GPU);
+    EXPECT_FALSE(pipeline.valid());
+    EXPECT_EQ(pipeline.sm_count_target(), 0U);
+    EXPECT_EQ(fake.get_create_calls(), fake.get_destroy_calls());
+    EXPECT_EQ(fake.get_desc_create_calls(), fake.get_desc_destroy_calls());
+    EXPECT_EQ(fake.get_layout_create_calls(), fake.get_layout_destroy_calls());
+
+    // Positive sm_count_target forwards CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET to all 8 op descs.
+    fake.reset();
+    ASSERT_EQ(pipeline.init(session, bufs.workspace.data(), bufs.workspace.size(), 16U), WARP_OK);
+    EXPECT_TRUE(pipeline.valid());
+    EXPECT_EQ(pipeline.sm_count_target(), 16U);
+    EXPECT_EQ(fake.get_sm_count_target_calls(), 8U);
+    EXPECT_EQ(fake.get_last_sm_count_target(), 16);
+
+    // Move constructor transfers sm_count_target and zeroes source.
+    CublasLtPipelineState moved(std::move(pipeline));
+    EXPECT_TRUE(moved.valid());
+    EXPECT_EQ(moved.sm_count_target(), 16U);
+    EXPECT_FALSE(pipeline.valid());
+    EXPECT_EQ(pipeline.sm_count_target(), 0U);
+
+    // Move assignment transfers sm_count_target and zeroes source.
+    CublasLtPipelineState assigned;
+    assigned = std::move(moved);
+    EXPECT_TRUE(assigned.valid());
+    EXPECT_EQ(assigned.sm_count_target(), 16U);
+    EXPECT_FALSE(moved.valid());
+    EXPECT_EQ(moved.sm_count_target(), 0U);
+
+    // reset() clears sm_count_target and releases all handles/descriptors.
+    assigned.reset();
+    EXPECT_FALSE(assigned.valid());
+    EXPECT_EQ(assigned.sm_count_target(), 0U);
     EXPECT_EQ(fake.get_create_calls(), fake.get_destroy_calls());
     EXPECT_EQ(fake.get_desc_create_calls(), fake.get_desc_destroy_calls());
     EXPECT_EQ(fake.get_layout_create_calls(), fake.get_layout_destroy_calls());

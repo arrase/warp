@@ -7,7 +7,6 @@ use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderName, HeaderValue, StatusCode};
-use tokio::sync::OwnedSemaphorePermit;
 use warp_ffi::sys;
 use warp_security::{ApiError, map_body_or_json_rejection};
 use warp_tokenizer::TokenizerError;
@@ -17,9 +16,10 @@ use warp_tokenizer::qwen35::{
 };
 
 use crate::dto::{ClassifyResponse, ClassifyResultItemDto, ClassifyUsageDto, NoulProbabilitiesDto};
+use crate::routes::{ActiveRequestGuard, StreamBatchGuard};
 use crate::state::{
-    AppState, CancelHandle, ClassifySubmitParams, EventFields, LoadedClassifyModel,
-    ModelLookupError, ReceivedEvent, map_warp_error,
+    AppState, ClassifySubmitParams, EventFields, LoadedClassifyModel, ModelLookupError,
+    ReceivedEvent, map_warp_error,
 };
 
 const ROUTE_CLASSIFY: &str = "/v1/classify";
@@ -107,84 +107,6 @@ fn parse_classify_http_request(raw_bytes: &[u8]) -> Result<ParsedClassifyHttpReq
         mode,
         request,
     })
-}
-
-struct ClassifyRequestGuard {
-    state: Arc<AppState>,
-    permit: Option<OwnedSemaphorePermit>,
-    request_start: Instant,
-    recorded: bool,
-}
-
-impl ClassifyRequestGuard {
-    fn new(state: Arc<AppState>, permit: OwnedSemaphorePermit, request_start: Instant) -> Self {
-        state.metrics.inc_active_requests();
-        Self {
-            state,
-            permit: Some(permit),
-            request_start,
-            recorded: false,
-        }
-    }
-
-    fn finish(mut self) {
-        self.state
-            .metrics
-            .record_e2e(self.request_start.elapsed().as_secs_f64());
-        self.recorded = true;
-        self.state.metrics.dec_active_requests();
-        let _ = self.permit.take();
-    }
-}
-
-impl Drop for ClassifyRequestGuard {
-    fn drop(&mut self) {
-        if !self.recorded {
-            self.recorded = true;
-            self.state.metrics.dec_active_requests();
-            let _ = self.permit.take();
-        }
-    }
-}
-
-struct ClassifyBatchGuard {
-    state: Arc<AppState>,
-    request_id: u64,
-    cancel_handle: Option<CancelHandle>,
-    finished: bool,
-}
-
-impl ClassifyBatchGuard {
-    fn new(state: Arc<AppState>, request_id: u64, cancel_handle: CancelHandle) -> Self {
-        Self {
-            state,
-            request_id,
-            cancel_handle: Some(cancel_handle),
-            finished: false,
-        }
-    }
-
-    fn mark_finished(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        if let Some(handle) = self.cancel_handle.as_mut() {
-            handle.disarm();
-        }
-        let _ = self.cancel_handle.take();
-        self.state.backend.unregister_stream(self.request_id);
-    }
-}
-
-impl Drop for ClassifyBatchGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.finished = true;
-            drop(self.cancel_handle.take());
-            self.state.backend.unregister_stream(self.request_id);
-        }
-    }
 }
 
 struct PackedBatch {
@@ -285,6 +207,73 @@ fn pack_unit_group(
     }
 }
 
+pub(crate) struct ClassifyExecutionOutput {
+    pub items: Vec<ClassifyResultItemDto>,
+    pub prompt_tokens: u32,
+}
+
+pub(crate) async fn execute_classify_request(
+    state: &Arc<AppState>,
+    model: &Arc<LoadedClassifyModel>,
+    model_id: &str,
+    mode: ClassifyMode,
+    classify_req: ClassifyRequest,
+    approx_bytes: usize,
+    first_request_id: u64,
+) -> Result<ClassifyExecutionOutput, ApiError> {
+    let max_context = model.max_context_tokens().max(1) as usize;
+    let classify_req = Arc::new(classify_req);
+    let model_for_pool = Arc::clone(model);
+    let req_for_pool = Arc::clone(&classify_req);
+
+    let plan = state
+        .tokenizer_pool
+        .run(approx_bytes.max(1), false, move |is_cancelled| {
+            if is_cancelled() {
+                return Err(TokenizerError::Cancelled);
+            }
+            model_for_pool
+                .encoder
+                .plan(&req_for_pool, mode, Some(max_context))
+        })
+        .await
+        .map_err(map_classify_tokenizer_error)?;
+
+    let prompt_tokens = u32::try_from(plan.total_tokens())
+        .map_err(|_| ApiError::bad_request("prompt token count exceeds u32::MAX"))?;
+
+    let batches = build_classify_batches(plan, max_context);
+    let mut decoded: Vec<Option<ClassifyResultItemDto>> = vec![None; classify_req.questions.len()];
+
+    for (batch_idx, batch) in batches.into_iter().enumerate() {
+        let batch_req_id = if batch_idx == 0 {
+            first_request_id
+        } else {
+            state.allocate_internal_request_id()
+        };
+        execute_classify_batch(
+            state,
+            model,
+            model_id,
+            batch_req_id,
+            batch,
+            &classify_req.questions,
+            &mut decoded,
+        )
+        .await?;
+    }
+
+    let items = decoded
+        .into_iter()
+        .map(|slot| slot.ok_or_else(|| ApiError::internal("missing classification result")))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ClassifyExecutionOutput {
+        items,
+        prompt_tokens,
+    })
+}
+
 async fn handle_classify(
     state: Arc<AppState>,
     body: Result<Bytes, BytesRejection>,
@@ -309,69 +298,40 @@ async fn handle_classify(
             ),
         })?;
 
-    // 2. Admission permit (immediate 503 capacity_exceeded when full).
+    // 2. Admission permit on isolated P0-System1 semaphore (immediate 503 when full).
     let permit = state
-        .admission
+        .admission_p0_system1
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::capacity_exceeded("Server concurrency capacity exceeded"))?;
-    let req_guard = ClassifyRequestGuard::new(Arc::clone(&state), permit, request_start);
+    let req_guard = ActiveRequestGuard::new(Arc::clone(&state), Some(permit), request_start);
 
-    // 3. Encode & plan on tokenizer_pool (inline for short prompts <= 512 B).
-    let max_context = model.max_context_tokens().max(1) as usize;
-    let classify_req = Arc::new(parsed.request);
-    let model_for_pool = Arc::clone(&model);
-    let req_for_pool = Arc::clone(&classify_req);
-    let mode = parsed.mode;
-
-    let plan = state
-        .tokenizer_pool
-        .run(approx_bytes, false, move |is_cancelled| {
-            if is_cancelled() {
-                return Err(TokenizerError::Cancelled);
-            }
-            model_for_pool
-                .encoder
-                .plan(&req_for_pool, mode, Some(max_context))
-        })
-        .await
-        .map_err(map_classify_tokenizer_error)?;
-
-    let prompt_tokens = u32::try_from(plan.total_tokens())
-        .map_err(|_| ApiError::bad_request("prompt token count exceeds u32::MAX"))?;
-    let num_questions = u32::try_from(classify_req.questions.len())
+    let question_keys: Vec<String> = parsed
+        .request
+        .questions
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+    let num_questions = u32::try_from(question_keys.len())
         .map_err(|_| ApiError::bad_request("question count exceeds u32::MAX"))?;
-
-    let batches = build_classify_batches(plan, max_context);
     let (first_request_id, external_id) = state.allocate_classify_id();
 
-    let mut decoded: Vec<Option<ClassifyResultItemDto>> = vec![None; classify_req.questions.len()];
+    let output = execute_classify_request(
+        &state,
+        &model,
+        &parsed.model,
+        parsed.mode,
+        parsed.request,
+        approx_bytes,
+        first_request_id,
+    )
+    .await?;
 
-    // 4. Submit each batch (1 batch normally; >= 2 on isolated bisection / multi-seq overflow).
-    for (batch_idx, batch) in batches.into_iter().enumerate() {
-        let batch_req_id = if batch_idx == 0 {
-            first_request_id
-        } else {
-            state.allocate_internal_request_id()
-        };
-        execute_classify_batch(
-            &state,
-            &model,
-            &parsed.model,
-            batch_req_id,
-            batch,
-            &classify_req.questions,
-            &mut decoded,
-        )
-        .await?;
-    }
-
-    let mut results = serde_json::Map::with_capacity(classify_req.questions.len());
-    for ((key, _), slot) in classify_req.questions.iter().zip(decoded) {
-        let item = slot.ok_or_else(|| ApiError::internal("missing classification result"))?;
+    let mut results = serde_json::Map::with_capacity(question_keys.len());
+    for (key, item) in question_keys.into_iter().zip(output.items) {
         let value = serde_json::to_value(item)
             .map_err(|err| ApiError::internal(format!("failed to serialize result: {err}")))?;
-        results.insert(key.clone(), value);
+        results.insert(key, value);
     }
 
     req_guard.finish();
@@ -383,7 +343,7 @@ async fn handle_classify(
         mode: parsed.mode,
         results,
         usage: ClassifyUsageDto {
-            prompt_tokens,
+            prompt_tokens: output.prompt_tokens,
             questions: num_questions,
         },
     };
@@ -416,7 +376,7 @@ async fn execute_classify_batch(
     };
 
     let (mut rx, cancel_handle) = state.backend.register_and_submit_classify(submit_params)?;
-    let mut guard = ClassifyBatchGuard::new(Arc::clone(state), request_id, cancel_handle);
+    let mut guard = StreamBatchGuard::new(Arc::clone(state), request_id, cancel_handle, false);
 
     let temperature = model.encoder.temperature();
     let mut received_count = 0usize;
