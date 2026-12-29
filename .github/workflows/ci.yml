@@ -102,22 +102,30 @@ jobs:
             coverage-bench.xml
             coverage-golden.xml
 
-  cpp:
-    name: C++20 / CUDA 13.1 Build, CPU Tests, ASan/TSan, clang-tidy & Rust Host
+  cpp-release:
+    name: C++20 / CUDA 13.1 Release Build, Guardrails & CPU Tests
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-
       - name: Setup C++ and CUDA 13.1 dependencies
         uses: $/.github/actions/setup-cuda-deps
+
+      - name: Cache ccache (cpp-release)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-ccache-cpp-release-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-cpp-release-
 
       - name: Cache Cargo registry and git dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -132,8 +140,13 @@ jobs:
 
       - name: Configure and build (Release)
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          ccache -z
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
           cmake --build build
+          ccache -s
 
       - name: Verify kernel stack/SMEM/arch and PDL SASS guardrails
         run: |
@@ -145,6 +158,8 @@ jobs:
           cmake -DTARGET_FILE=build/libwarp_attn_nonpaged.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_gemma4_vit.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_unified_embedder.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_usm_conformer.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_pipe_b_embgemma2.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_model_gemma4_12b.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_model_gemma4_26b.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_gdn.a -P cmake/check_kernel_stack.cmake
@@ -176,6 +191,8 @@ jobs:
             build/libwarp_attn_nonpaged.a \
             build/libwarp_gemma4_vit.a \
             build/libwarp_unified_embedder.a \
+            build/libwarp_usm_conformer.a \
+            build/libwarp_pipe_b_embgemma2.a \
             build/libwarp_model_gemma4_12b.a \
             build/libwarp_model_gemma4_26b.a \
             build/libwarp_gdn.a \
@@ -245,31 +262,187 @@ jobs:
       - name: Run CPU tests
         run: ctest --test-dir build -L cpu --output-on-failure
 
-      - name: Static analysis (clang-tidy)
+      - name: Verify CPU Multi-ISA binary isolation (C++ tools)
         run: |
-          mapfile -t cpp_files < <(find src -type f -name '*.cpp' | sort)
-          uvx clang-tidy==23.1.6 -p build "${cpp_files[@]}"
+          python3 tools/check_isa_isolation.py \
+            --build-dir build \
+            --binary build/warp-bench \
+            --binary build/warp-eval \
+            --allow tools/isa_isolation.allow
+
+  cpp-clang-tidy:
+    name: C++ Static Analysis (clang-tidy)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Setup C++ and CUDA 13.1 dependencies
+        uses: $/.github/actions/setup-cuda-deps
+
+      - name: Configure CMake (compile_commands.json + headers)
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Static analysis (clang-tidy parallel)
+        run: |
+          uv tool install clang-tidy==23.1.6
+          export PATH="${HOME}/.local/bin:${PATH}"
+          find src -type f -name '*.cpp' | sort | xargs -P "$(nproc)" -n 1 clang-tidy -p build
+
+  cpp-asan:
+    name: CPU Sanitizers (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup C++ and CUDA 13.1 dependencies
+        uses: $/.github/actions/setup-cuda-deps
+
+      - name: Cache ccache (cpp-asan)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-ccache-cpp-asan-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-cpp-asan-
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'cmake/Llguidance.cmake') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: CPU sanitizer tests (ASan + UBSan)
         run: |
+          ccache -z
           cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan --target warp_cpu_tests
+          ccache -s
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ctest --test-dir build-asan -L cpu --output-on-failure
-          rm -rf build-asan
+
+  cpp-tsan:
+    name: Host CPU ThreadSanitizer (TSan)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup C++ and CUDA 13.1 dependencies
+        uses: $/.github/actions/setup-cuda-deps
+
+      - name: Cache ccache (cpp-tsan)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-ccache-cpp-tsan-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-cpp-tsan-
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'cmake/Llguidance.cmake') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Host CPU ThreadSanitizer (TSan) tests
         run: |
+          ccache -z
           cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1" \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
           cmake --build build-tsan --target warp_tsan_tests
+          ccache -s
           ./tools/run_tsan.sh build-tsan
-          rm -rf build-tsan
+
+  rust-host:
+    name: Rust Host Checks, Tests & LCOV Coverage
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup C++ and CUDA 13.1 dependencies
+        uses: $/.github/actions/setup-cuda-deps
+
+      - name: Cache ccache (rust-host)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-ccache-rust-host-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-rust-host-
+            ${{ runner.os }}-ccache-cpp-release-
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'cmake/Llguidance.cmake') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build warp_core archives (Release)
+        run: |
+          ccache -z
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          cmake --build build --target warp_core
+          ccache -s
 
       - name: Rust host checks, tests, and linkage invariants
         env:
@@ -298,12 +471,10 @@ jobs:
             exit 1
           fi
 
-      - name: Verify CPU Multi-ISA binary isolation
+      - name: Verify CPU Multi-ISA binary isolation (Rust binary)
         run: |
           python3 tools/check_isa_isolation.py \
             --build-dir build \
-            --binary build/warp-bench \
-            --binary build/warp-eval \
             --binary target/release/warp \
             --allow tools/isa_isolation.allow
 
@@ -349,13 +520,17 @@ jobs:
 
   sonarcloud:
     name: SonarQube Cloud
-    needs: [python-tests, cpp]
+    needs: [python-tests, rust-host]
     # Secrets are not exposed to pull requests from forks.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read # Required by SonarQube Cloud to decorate pull requests.
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -369,6 +544,15 @@ jobs:
       - name: Setup C++ and CUDA 13.1 dependencies
         uses: $/.github/actions/setup-cuda-deps
 
+      - name: Cache ccache (sonarcloud CUDA)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ runner.os }}-ccache-sonarcloud-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-sonarcloud-
+            ${{ runner.os }}-ccache-cpp-release-
+
       - name: Cache Cargo registry and git dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -380,10 +564,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Build with coverage and run CPU tests
+      - name: Build CPU targets with coverage and run CPU tests
         run: |
-          cmake -B build-coverage -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWARP_ENABLE_COVERAGE=ON
-          cmake --build build-coverage
+          ccache -z
+          cmake -B build-coverage -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DWARP_ENABLE_COVERAGE=ON \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          cmake --build build-coverage --target warp_cpu_tests
+          ccache -s
           ctest --test-dir build-coverage -L cpu --output-on-failure
 
       - name: Generate C++ coverage and compilation database
