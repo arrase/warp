@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use minijinja::value::Kwargs;
 use minijinja::{AutoEscape, Environment, ErrorKind, Value, context};
-use serde::{Deserialize, Serialize};
 
-use crate::error::TokenizerError;
-use crate::gemma4::tokenizer::{
-    PromptSegment, TOKEN_CHANNEL_START, TOKEN_NEWLINE, TOKEN_THOUGHT_WORD,
+use crate::chat::{
+    ChatMessage, ChatToolCall, ContentPart, InputAudioPart, MessageContent, PromptSegment,
+    RenderedPrompt, ToolDefinition,
 };
+use crate::error::TokenizerError;
+use crate::gemma4::tokenizer::{TOKEN_CHANNEL_START, TOKEN_NEWLINE, TOKEN_THOUGHT_WORD};
 
 pub const DEFAULT_TEMPLATE_FUEL: u64 = 4_000_000;
 pub const DEFAULT_TEMPLATE_RECURSION_LIMIT: usize = 64;
@@ -23,188 +24,10 @@ const AUDIO_MARKER: &str = "<|audio|>";
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn default_function_type() -> String {
-    "function".to_owned()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageUrlPart {
-    pub url: String,
-    #[serde(default)]
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputAudioPart {
-    pub data: String,
-    #[serde(default)]
-    pub format: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContentPart {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub image_url: Option<ImageUrlPart>,
-    #[serde(default)]
-    pub input_audio: Option<InputAudioPart>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum MessageContent {
-    Text(String),
-    Parts(Vec<ContentPart>),
-}
-
-impl From<String> for MessageContent {
-    fn from(value: String) -> Self {
-        Self::Text(value)
-    }
-}
-
-impl From<&str> for MessageContent {
-    fn from(value: &str) -> Self {
-        Self::Text(value.to_owned())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ChatToolFunction {
-    pub name: String,
-    pub arguments: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ChatToolCall {
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(rename = "type", default = "default_function_type")]
-    pub kind: String,
-    pub function: ChatToolFunction,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ChatMessage {
-    pub role: String,
-    #[serde(default)]
-    pub content: Option<MessageContent>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub tool_call_id: Option<String>,
-    #[serde(default)]
-    pub tool_calls: Option<Vec<ChatToolCall>>,
-    #[serde(default)]
-    pub reasoning: Option<String>,
-    #[serde(default)]
-    pub reasoning_content: Option<String>,
-}
-
-impl ChatMessage {
-    pub fn system(content: impl Into<String>) -> Self {
-        Self {
-            role: "system".to_owned(),
-            content: Some(MessageContent::Text(content.into())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            reasoning: None,
-            reasoning_content: None,
-        }
-    }
-
-    pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: "user".to_owned(),
-            content: Some(MessageContent::Text(content.into())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            reasoning: None,
-            reasoning_content: None,
-        }
-    }
-
-    pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            role: "assistant".to_owned(),
-            content: Some(MessageContent::Text(content.into())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            reasoning: None,
-            reasoning_content: None,
-        }
-    }
-
-    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            role: "tool".to_owned(),
-            content: Some(MessageContent::Text(content.into())),
-            name: None,
-            tool_call_id: Some(tool_call_id.into()),
-            tool_calls: None,
-            reasoning: None,
-            reasoning_content: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ToolFunctionDefinition {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub parameters: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ToolDefinition {
-    #[serde(rename = "type", default = "default_function_type")]
-    pub kind: String,
-    pub function: ToolFunctionDefinition,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderOptions {
     pub enable_thinking: bool,
     pub preserve_thinking: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenderedPrompt {
-    pub segments: Vec<PromptSegment>,
-    pub prompt_opens_thought: bool,
-    pub image_urls: Vec<String>,
-    pub audio_inputs: Vec<InputAudioPart>,
-}
-
-impl RenderedPrompt {
-    pub fn concat_text(&self) -> String {
-        let total: usize = self
-            .segments
-            .iter()
-            .map(|seg| match seg {
-                PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-                PromptSegment::ImageSlot(_) => IMAGE_MARKER.len(),
-                PromptSegment::AudioSlot(_) => AUDIO_MARKER.len(),
-            })
-            .sum();
-        let mut out = String::with_capacity(total);
-        for seg in &self.segments {
-            match seg {
-                PromptSegment::Control(s) | PromptSegment::UserText(s) => out.push_str(s),
-                PromptSegment::ImageSlot(_) => out.push_str(IMAGE_MARKER),
-                PromptSegment::AudioSlot(_) => out.push_str(AUDIO_MARKER),
-            }
-        }
-        out
-    }
 }
 
 pub fn prompt_tokens_open_thought(tokens: &[i32]) -> bool {

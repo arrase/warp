@@ -332,6 +332,24 @@ constexpr auto kL1Qwen4PrimsValidCases = std::to_array<std::string_view>({
     "ple_overlap_nt1",   "ple_overlap_nt8",
 });
 
+constexpr auto kL1QwenViTValidCases = std::to_array<std::string_view>({
+    "baseline",
+    "coexist",
+    "qwen_patch_rows_65536",
+    "qwen_vit_vram_256",
+    "qwen_vit_vram_4096",
+    "qwen_vit_vram_16384",
+    "qwen_vit_vram_65536",
+    "qwen_vit_enc_region_256",
+    "qwen_vit_enc_region_4096",
+    "qwen_vit_enc_region_16384",
+    "qwen_vit_enc_region_65536",
+    "qwen_vit_coexist_256",
+    "qwen_vit_coexist_4096",
+    "qwen_vit_coexist_16384",
+    "qwen_vit_coexist_65536",
+});
+
 constexpr auto kL2Embgemma2ValidCases = std::to_array<std::string_view>({
     "embed_text_b1_s32",
     "embed_text_b1_s128",
@@ -367,6 +385,11 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .name = "--file",
         .target = &BenchCliOptions::file_path,
         .error_msg = "--file requires a non-empty file path",
+    },
+    {
+        .name = "--embed-file",
+        .target = &BenchCliOptions::embed_file_path,
+        .error_msg = "--embed-file requires a non-empty file path",
     },
     {
         .name = "--coexist-file",
@@ -545,7 +568,8 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
 std::string validate_l1_suite(const BenchCliOptions& options) {
     if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4" ||
         options.suite == "gemm_sm120a" || options.suite == "vision" ||
-        options.suite == "unified_embedder" || options.suite == "embgemma2_encoders") {
+        options.suite == "unified_embedder" || options.suite == "embgemma2_encoders" ||
+        options.suite == "qwen_vit") {
         if (options.file_path.empty()) {
             return std::format("--file <path.warp> is required for --level l1 --suite {}",
                                options.suite);
@@ -565,7 +589,7 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
                        "'gemm_ref', 'gemm_int4', 'gemm_sm120a', 'vmm', 'attn', 'gdn', "
                        "'moe_gpu', 'moe_cpu', 'vision', 'unified_embedder', "
-                       "'embgemma2_encoders', or 'qwen4_prims')",
+                       "'embgemma2_encoders', 'qwen4_prims', or 'qwen_vit')",
                        options.suite);
 }
 
@@ -592,8 +616,9 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
         return "--coexist-file is only accepted for --level l2 --model pplx-decider:4b or "
                "embeddinggemma-2";
     }
-    if (usage.saw_io_mib || usage.saw_threads || !options.reference_path.empty()) {
-        return "--io-mib, --threads, and --reference are not accepted for --level l2";
+    if (usage.saw_io_mib || usage.saw_threads || !options.reference_path.empty() ||
+        !options.embed_file_path.empty()) {
+        return "--io-mib, --threads, --reference, and --embed-file are not accepted for --level l2";
     }
     const auto parsed_cases = parse_l2_case_filter(options.case_filter, options.model_id);
     if (!parsed_cases.ok()) {
@@ -624,8 +649,12 @@ std::string validate_l1_case_filter(const BenchCliOptions& options, bool saw_cas
         const auto parsed = parse_l1_qwen4_prims_case_filter(options.case_filter);
         return parsed.ok() ? std::string{} : parsed.error;
     }
+    if (options.suite == "qwen_vit") {
+        const auto parsed = parse_l1_qwen_vit_case_filter(options.case_filter);
+        return parsed.ok() ? std::string{} : parsed.error;
+    }
     return "--cases / --case-filter is only accepted for --level l2 or --level l1 "
-           "--suite embgemma2_encoders|qwen4_prims";
+           "--suite embgemma2_encoders|qwen4_prims|qwen_vit";
 }
 
 std::string validate_l1_options(const BenchCliOptions& options, const ParsedFlagUsage& usage,
@@ -649,26 +678,39 @@ std::string validate_l1_options(const BenchCliOptions& options, const ParsedFlag
         !options.reference_path.empty()) {
         return "--reference is only accepted for --level l1 --suite gemm_int4 or gemm_sm120a";
     }
+    if (options.suite != "qwen_vit" && !options.embed_file_path.empty()) {
+        return "--embed-file is only accepted for --level l1 --suite qwen_vit";
+    }
+    if (options.suite == "qwen_vit" && options.embed_file_path.empty() && usage.saw_cases) {
+        const auto parsed = parse_l1_qwen_vit_case_filter(options.case_filter);
+        if (parsed.ok()) {
+            for (const std::string& c : *parsed.value) {
+                if (c == "coexist" || c.starts_with("qwen_vit_coexist_")) {
+                    return std::format("--cases '{}' requires --embed-file <path.warp>", c);
+                }
+            }
+        }
+    }
     return {};
 }
 
 std::string validate_mode_options(const BenchCliOptions& options, const ParsedFlagUsage& usage) {
     const bool has_l2_flags = !options.model_id.empty() || usage.saw_l2_knob;
     const bool has_suite_flags = !options.level.empty() || !options.suite.empty() ||
-                                 !options.file_path.empty() || !options.reference_path.empty() ||
-                                 usage.saw_cases || has_l2_flags;
+                                 !options.file_path.empty() || !options.embed_file_path.empty() ||
+                                 !options.reference_path.empty() || usage.saw_cases || has_l2_flags;
     if (options.self_test) {
         if (has_suite_flags || usage.saw_io_mib || usage.saw_threads) {
             return "--self-test cannot be combined with --level, --suite, --model, --file, "
-                   "--reference, --io-mib, --threads, or L2 options";
+                   "--embed-file, --reference, --io-mib, --threads, or L2 options";
         }
         return {};
     }
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test, --level l1 --suite "
                "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu|vision|"
-               "unified_embedder|embgemma2_encoders|qwen4_prims>, or --level l2 --model <id> "
-               "--file <path.warp> (see --help)";
+               "unified_embedder|embgemma2_encoders|qwen4_prims|qwen_vit>, or --level l2 --model "
+               "<id> --file <path.warp> (see --help)";
     }
     if (options.level.empty()) {
         return "--level must be specified";
@@ -1055,6 +1097,13 @@ Result<std::vector<std::string>> parse_l1_qwen4_prims_case_filter(std::string_vi
     return parse_csv_case_filter(csv, kL1Qwen4PrimsValidCases, kAllowed);
 }
 
+Result<std::vector<std::string>> parse_l1_qwen_vit_case_filter(std::string_view csv) {
+    constexpr std::string_view kAllowed =
+        "baseline, coexist, qwen_patch_rows_65536, "
+        "qwen_vit_{vram,enc_region,coexist}_{256,4096,16384,65536}";
+    return parse_csv_case_filter(csv, kL1QwenViTValidCases, kAllowed);
+}
+
 Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
                                                       std::string_view model_id) {
     std::span<const std::string_view> valid_cases;
@@ -1154,6 +1203,9 @@ std::string_view bench_cli_usage() noexcept {
            "             [--cases <csv>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l1 --suite qwen4_prims [--file <path.warp>] [--device <id>]\n"
            "             [--cases <csv>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite qwen_vit --file <path.warp> [--embed-file <path.warp>]\n"
+           "             [--cases <csv>] [--device <id>] [--output <path>] [--warmup <N>]\n"
+           "             [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
            "             [--device <id>] [--tied-bf16-lm-head] [--speculative <mode>]\n"
            "             [--moe-vram-budget <bytes>] [--cases <csv>] [--output <path>]\n"
@@ -1165,11 +1217,14 @@ std::string_view bench_cli_usage() noexcept {
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
            "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision, unified_embedder, "
-           "embgemma2_encoders, qwen4_prims; l2: engine)\n"
+           "embgemma2_encoders, qwen4_prims, qwen_vit; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
            "gemma4:26b-a4b-it-qat, pplx-decider:4b, embeddinggemma-2, embeddinggemma-2:latest)\n"
            "  --file <path>           Input .warp file path (required for l1 "
-           "io/gemm_ref/gemm_int4/gemm_sm120a/vision/unified_embedder/embgemma2_encoders and l2)\n"
+           "io/gemm_ref/gemm_int4/gemm_sm120a/vision/unified_embedder/embgemma2_encoders/"
+           "qwen_vit and l2)\n"
+           "  --embed-file <path>     Optional embeddinggemma-2 .warp file for L1 qwen_vit P0-Ultra "
+           "coexistence\n"
            "  --coexist-file <path>   Optional secondary chat .warp file for L2 pplx-decider:4b "
            "or embeddinggemma-2 coexistence\n"
            "  --reference <path>      Optional l1_gemm_ref_<model>.json path for "
@@ -1186,6 +1241,8 @@ std::string_view bench_cli_usage() noexcept {
            "  --cases <csv>           Optional workload filter (alias: --case-filter; "
            "l1 embgemma2_encoders: vit_embed2_vram_1img..attn_nonpaged_splitd_hd512_b1_s512; "
            "l1 qwen4_prims: qsa_nvfp4_4k..ple_overlap_nt8; "
+           "l1 qwen_vit: baseline|coexist|qwen_patch_rows_65536|"
+           "qwen_vit_{vram,enc_region,coexist}_{256,4096,16384,65536}; "
            "gemma4:12b: pp512..hot_reconfig,pp_image..pp_trimodal,"
            "tg256_b1_prose_off..tg128_b1_llg_json_mtp; "
            "gemma4:26b: pp512..tg128_b1_llg_json_mtp; "

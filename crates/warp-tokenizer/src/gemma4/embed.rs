@@ -3,10 +3,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::chat::{EncodedMultimodalPrompt, PromptSegment};
 use crate::error::TokenizerError;
-use crate::gemma4::tokenizer::{
-    EncodedMultimodalPrompt, Gemma4Tokenizer, PromptSegment, TOKEN_BOS, TOKEN_EOS,
-};
+use crate::gemma4::tokenizer::{Gemma4Tokenizer, TOKEN_BOS, TOKEN_EOS};
 
 pub const EMBED_VALID_DIMENSIONS: [u32; 4] = [128, 256, 512, 768];
 
@@ -238,7 +237,8 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::*;
-    use crate::gemma4::tokenizer::{MediaTokenSpan, TOKEN_TURN_START};
+    use crate::chat::MediaTokenSpan;
+    use crate::gemma4::tokenizer::TOKEN_TURN_START;
 
     const SYNTH_BOI: i32 = 590;
     const SYNTH_IMAGE: i32 = 591;

@@ -1,12 +1,16 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, RgbImage, Rgba, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{
+    DynamicImage, ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat, Luma, LumaA, Rgb,
+    RgbImage, Rgba, RgbaImage,
+};
 use warp_golden::{GoldenPackage, Tolerances, compare_tensors};
 use warp_media_image::{
     AlphaPolicy, Gemma4Profile, ImageDspError, ImageProfile, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
-    MAX_INPUT_BYTES, compute_content_hash, preprocess_image_into, preprocess_image_to_vec,
-    resize_rgb8_bicubic_into,
+    MAX_INPUT_BYTES, Qwen4Profile, ResizePolicy, compute_content_hash, preprocess_image_into,
+    preprocess_image_to_vec, resize_rgb8_bicubic_into,
 };
 use warp_media_pool::{MediaPool, MediaPoolConfig};
 
@@ -16,6 +20,10 @@ fn vision_dsp_golden_dir() -> PathBuf {
 
 fn vision_vit_golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.warp_golden/vision_vit")
+}
+
+fn qwen4_vit_golden_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.warp_golden/phase22/qwen4_vit")
 }
 
 fn u8_to_f64(bytes: &[u8]) -> Vec<f64> {
@@ -799,4 +807,165 @@ fn bicubic_validation_downscale_and_multitile_vertical_pass() {
     let mut out = vec![0xA5_u8; 72 * 16 * 3];
     resize_rgb8_bicubic_into(&src, 96, 32, 72, 16, &mut out).unwrap();
     assert!(out.iter().all(|&b| b == 142));
+}
+
+#[test]
+fn golden_qwen4_smart_resize_and_discard_rgb8_parity() {
+    let dir = qwen4_vit_golden_dir();
+    if !dir.exists() {
+        eprintln!(
+            "skipping golden qwen4_vit image_dsp test: {} not present",
+            dir.display()
+        );
+        return;
+    }
+    let pkg = GoldenPackage::open(&dir)
+        .expect("open .warp_golden/phase22/qwen4_vit (run generate-qwen4-vit-ref first)");
+
+    assert_eq!(
+        pkg.metadata()
+            .get("smart_resize_factor")
+            .map(String::as_str),
+        Some("32")
+    );
+    assert_eq!(
+        pkg.metadata()
+            .get("smart_resize_min_pixels")
+            .map(String::as_str),
+        Some("65536")
+    );
+    assert_eq!(
+        pkg.metadata()
+            .get("smart_resize_max_pixels")
+            .map(String::as_str),
+        Some("16777216")
+    );
+    assert_eq!(
+        pkg.metadata()
+            .get("smart_resize_max_aspect_ratio")
+            .map(String::as_str),
+        Some("200")
+    );
+
+    let in_hw = pkg.read_i32("dsp.smart_resize_in_hw_i32").unwrap();
+    let out_hw = pkg.read_i32("dsp.smart_resize_out_hw_i32").unwrap();
+    assert_eq!(in_hw.len(), out_hw.len());
+    assert_eq!(in_hw.len() % 2, 0);
+    assert!(!in_hw.is_empty());
+
+    let profile = Qwen4Profile::profile();
+    for (idx, (in_pair, out_pair)) in in_hw
+        .chunks_exact(2)
+        .zip(out_hw.chunks_exact(2))
+        .enumerate()
+    {
+        let in_h = u32::try_from(in_pair[0]).unwrap();
+        let in_w = u32::try_from(in_pair[1]).unwrap();
+        let exp_h = u32::try_from(out_pair[0]).unwrap();
+        let exp_w = u32::try_from(out_pair[1]).unwrap();
+        let geom = profile
+            .compute_target_size(in_w, in_h)
+            .unwrap_or_else(|err| panic!("case {idx} ({in_h}x{in_w}) failed: {err}"));
+        assert_eq!(
+            (geom.height, geom.width),
+            (exp_h, exp_w),
+            "smart_resize mismatch on case {idx} ({in_h}x{in_w})"
+        );
+        assert_eq!(geom.soft_tokens, (exp_h / 32) * (exp_w / 32));
+        assert!(geom.soft_tokens <= 16_384);
+        assert!((geom.width as usize) * (geom.height as usize) * 3 <= 48 * 1024 * 1024);
+    }
+
+    // Verify AlphaPolicy::DiscardRgb8 0-LSB parity against dsp.discard_rgb8.{rgba8_in_u8,rgb8_ref_u8}.
+    let rgba_entry = pkg.find_tensor("dsp.discard_rgb8.rgba8_in_u8").unwrap();
+    let h = rgba_entry.shape[0] as u32;
+    let w = rgba_entry.shape[1] as u32;
+    let rgba_raw = pkg.read_u8("dsp.discard_rgb8.rgba8_in_u8").unwrap();
+    let rgb_ref = pkg.read_u8("dsp.discard_rgb8.rgb8_ref_u8").unwrap();
+
+    let rgba_img = RgbaImage::from_raw(w, h, rgba_raw).expect("valid RGBA8 golden shape");
+    let png = encode_image(&DynamicImage::ImageRgba8(rgba_img), ImageFormat::Png);
+
+    // Match the 64x96 golden tensor dimensions via Qwen4SmartResize exact-size bypass.
+    let discard_profile = ImageProfile {
+        alpha_policy: AlphaPolicy::DiscardRgb8,
+        resize_policy: ResizePolicy::Qwen4SmartResize {
+            factor: Qwen4Profile::FACTOR,
+            min_pixels: u64::from(w) * u64::from(h),
+            max_pixels: Qwen4Profile::MAX_PIXELS,
+            max_aspect_ratio: Qwen4Profile::MAX_ASPECT_RATIO,
+        },
+    };
+    let out = preprocess_image_to_vec(&png, &discard_profile).unwrap();
+    assert_eq!((out.meta.width, out.meta.height), (w, h));
+    assert_eq!(out.meta.soft_tokens, (w / 32) * (h / 32));
+    assert_eq!(
+        max_u8_abs_diff(&rgb_ref, &out.rgb8),
+        0,
+        "Qwen4 DiscardRgb8 must match golden rgb8_ref_u8 at 0 LSB"
+    );
+
+    // Negative red control: CompositeWhite diverges on transparent rows of the same RGBA8 image.
+    let composite_profile = ImageProfile {
+        alpha_policy: AlphaPolicy::CompositeWhite,
+        ..discard_profile
+    };
+    let out_composite = preprocess_image_to_vec(&png, &composite_profile).unwrap();
+    assert_ne!(
+        out_composite.rgb8, rgb_ref,
+        "CompositeWhite must differ from DiscardRgb8 on transparent golden rows"
+    );
+}
+
+#[test]
+fn qwen4_max_resolution_4096x4096_and_aspect_ratio_red_control() {
+    let profile = Qwen4Profile::profile();
+
+    // 4096x4096 RGBA8 with alpha = 0 verifies 48 MiB RGB8 ceiling + 16,384 tokens + DiscardRgb8.
+    let img = RgbaImage::from_pixel(4096, 4096, Rgba([17, 42, 99, 0]));
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::Sub)
+        .write_image(img.as_raw(), 4096, 4096, ExtendedColorType::Rgba8)
+        .unwrap();
+
+    let (meta, buf) = preprocess_image_into(&png, &profile, |geom, len| {
+        assert_eq!(
+            (geom.width, geom.height, geom.soft_tokens),
+            (4096, 4096, 16_384)
+        );
+        assert_eq!(len, 48 * 1024 * 1024);
+        Ok::<_, ImageDspError>(vec![0xA5_u8; len])
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            meta.width,
+            meta.height,
+            meta.soft_tokens,
+            meta.rgb8_bytes_len
+        ),
+        (4096, 4096, 16_384, 48 * 1024 * 1024)
+    );
+    assert_eq!(&buf[..3], &[17, 42, 99]);
+    assert_eq!(&buf[buf.len() - 3..], &[17, 42, 99]);
+
+    // Aspect ratio red control: 2010x10 (> 200) fails deterministically; 2000x10 (== 200) succeeds.
+    let bad_img = RgbImage::from_pixel(2010, 10, Rgb([1, 2, 3]));
+    let bad_png = encode_image(&DynamicImage::ImageRgb8(bad_img), ImageFormat::Png);
+    assert!(matches!(
+        preprocess_image_to_vec(&bad_png, &profile),
+        Err(ImageDspError::InvalidProfile(_))
+    ));
+
+    let ok_img = RgbImage::from_pixel(2000, 10, Rgb([1, 2, 3]));
+    let ok_png = encode_image(&DynamicImage::ImageRgb8(ok_img), ImageFormat::Png);
+    let ok_out = preprocess_image_to_vec(&ok_png, &profile).unwrap();
+    assert_eq!(
+        (
+            ok_out.meta.width,
+            ok_out.meta.height,
+            ok_out.meta.soft_tokens
+        ),
+        (3648, 32, 114)
+    );
 }

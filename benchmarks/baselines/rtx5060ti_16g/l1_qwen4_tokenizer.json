@@ -1,0 +1,28 @@
+{
+  "build_type": "Release",
+  "cases": [
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_tok_init","iqr":0.026956999999999454,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":19.084944999999998,"p50":19.165247,"p95":19.2432066,"p99":19.25663812,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.140625,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"vocab_size":248320,"raw_bytes":4827458},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_tok_ordinary_prose","iqr":0.007181749999999987,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":0.34578000000000003,"p50":0.3536455,"p95":0.39837255,"p99":0.40805175000000005,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.44921875,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"bytes":65550,"tokens":13680,"mb_per_sec_p50":176.7684063290207},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_tok_ordinary_code","iqr":0.008968000000000032,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":0.314487,"p50":0.327067,"p95":0.38220794999999996,"p99":0.42238227000000006,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.44921875,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"bytes":65664,"tokens":20064,"mb_per_sec_p50":191.46557222984893},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_tok_ordinary_cjk","iqr":0.1067307500000001,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":1.646944,"p50":1.699926,"p95":1.77924255,"p99":1.8049315,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.44921875,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"bytes":65604,"tokens":13916,"mb_per_sec_p50":36.80445493128267},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_tok_ordinary_emoji_zwj","iqr":0.006618250000000048,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":0.445591,"p50":0.450897,"p95":0.51252155,"p99":0.52462758,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.44921875,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"bytes":32857,"tokens":21373,"mb_per_sec_p50":69.4945342598424},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_tok_prompt_128k","iqr":0.07322275000000023,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":6.179563,"p50":6.322661500000001,"p95":6.395607,"p99":6.727324490000001,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.44921875,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"bytes":533088,"tokens":128953,"mb_per_sec_p50":80.40796332120183},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_tok_special_chat","iqr":0.006282500000000024,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":0.348352,"p50":0.356403,"p95":0.40375859999999997,"p99":0.43557052,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.44921875,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"bytes":65660,"tokens":14112,"mb_per_sec_p50":175.69508566211385},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"qwen4_chat_encoder_multiturn_tools_16k_img","iqr":0.0020605000000000033,"level":"L1","mbu_pct":null,"metric":"qwen4_tokenizer_latency","mfu_pct":null,"min":0.018078,"p50":0.019143,"p95":0.026127149999999995,"p99":0.02708246,"pinned_ram_peak_mib":0.0,"rss_peak_mib":75.44921875,"sla_limit":null,"suite":"qwen4_tokenizer","telemetry":{"tokens":16799,"image_tokens":16384,"image_spans":1},"unit":"ms","vram_peak_mib":0.0}
+  ],
+  "clocks_event_reasons": 0,
+  "cpu_isa": "AVX2+VNNI",
+  "cpu_model": "13th Gen Intel(R) Core(TM) i5-13400F",
+  "cuda_version": "cpu-only",
+  "driver_version": "cpu-only",
+  "git_sha": "1044a4d82ccb8c0b374563caa589dc4c4c8633ae",
+  "gpu_name": "cpu-only",
+  "gpu_slug": "rtx5060ti_16g",
+  "model_id": null,
+  "model_sha256": null,
+  "prober_roofline": null,
+  "schema_version": 1,
+  "sm_count": 0,
+  "throttled": false,
+  "vram_usable_mib": 0.0
+}

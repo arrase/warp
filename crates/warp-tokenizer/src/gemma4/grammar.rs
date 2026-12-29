@@ -1,96 +1,24 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
-use sha2::{Digest, Sha256};
-use warp_ffi::{LlgMatcherGuard, LlgTokenizerHandle};
+use warp_ffi::LlgTokenizerHandle;
 
+use crate::chat::ToolDefinition;
 use crate::error::TokenizerError;
-use crate::gemma4::template::ToolDefinition;
 use crate::gemma4::tokenizer::{
     Gemma4Tokenizer, TOKEN_EOS, TOKEN_ESCAPE_QUOTE, TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START,
     TOKEN_TOOL_RESPONSE_START, TOKEN_TURN_END, UserTokenizeCtx,
 };
+use crate::grammar_common::{
+    CACHE_TAG_LARK, CompiledGrammar, DEFAULT_MATCHER_CACHE_CAPACITY, LruMatcherCache,
+    ResponseFormat, TOOL_CHOICE_NONE_BIAS, ToolChoice, compile_or_clone_cached,
+    compile_response_format_shared, json_schema_pattern_to_lark_regex, lark_string_literal,
+    parse_optional_usize, select_and_validate_tools,
+};
 
-pub const DEFAULT_MATCHER_CACHE_CAPACITY: usize = 64;
-
-const TOOL_CHOICE_NONE_BIAS: f32 = -100.0;
 const MAX_SCHEMA_DEPTH: usize = 64;
-const CACHE_TAG_JSON_SCHEMA: u8 = 1;
-const CACHE_TAG_LARK: u8 = 2;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolChoice {
-    Auto,
-    Required,
-    None,
-    Named(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ResponseFormat {
-    Text,
-    JsonObject,
-    JsonSchema { schema: serde_json::Value },
-}
-
-pub struct CompiledGrammar {
-    pub matcher: Option<LlgMatcherGuard>,
-    pub lazy_tool_trigger: bool,
-    pub grammar_after_thought: bool,
-    pub extra_logit_biases: Vec<(i32, f32)>,
-}
-
-struct LruMatcherCache {
-    capacity: usize,
-    entries: HashMap<[u8; 32], Arc<LlgMatcherGuard>>,
-    order: VecDeque<[u8; 32]>,
-}
-
-impl LruMatcherCache {
-    fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        Self {
-            capacity,
-            entries: HashMap::with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
-        }
-    }
-
-    fn get(&mut self, key: &[u8; 32]) -> Option<Arc<LlgMatcherGuard>> {
-        let entry = self.entries.get(key).map(Arc::clone)?;
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(*key);
-        Some(entry)
-    }
-
-    fn insert(&mut self, key: [u8; 32], matcher: Arc<LlgMatcherGuard>) {
-        if self.entries.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key);
-            self.entries.insert(key, matcher);
-            return;
-        }
-        while self.entries.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        self.entries.insert(key, matcher);
-        self.order.push_back(key);
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
 
 pub struct Gemma4GrammarCompiler {
     llg_tokenizer: Arc<LlgTokenizerHandle>,
@@ -179,38 +107,7 @@ impl Gemma4GrammarCompiler {
         format: &ResponseFormat,
         enable_thinking: bool,
     ) -> Result<CompiledGrammar, TokenizerError> {
-        let schema_str = match format {
-            ResponseFormat::Text => {
-                return Ok(CompiledGrammar {
-                    matcher: None,
-                    lazy_tool_trigger: false,
-                    grammar_after_thought: enable_thinking,
-                    extra_logit_biases: Vec::new(),
-                });
-            }
-            ResponseFormat::JsonObject => r#"{"type":"object"}"#.to_owned(),
-            ResponseFormat::JsonSchema { schema } => {
-                if !schema.is_object() && !schema.is_boolean() {
-                    return Err(TokenizerError::BadRequest(
-                        "response_format json_schema must be a JSON object or boolean".into(),
-                    ));
-                }
-                canonical_json_string(schema)?
-            }
-        };
-
-        let matcher = self.compile_or_clone(CACHE_TAG_JSON_SCHEMA, &schema_str, |spec| {
-            self.llg_tokenizer
-                .new_json_schema_matcher(spec)
-                .map_err(TokenizerError::BadRequest)
-        })?;
-
-        Ok(CompiledGrammar {
-            matcher: Some(matcher),
-            lazy_tool_trigger: false,
-            grammar_after_thought: enable_thinking,
-            extra_logit_biases: Vec::new(),
-        })
+        compile_response_format_shared(&self.llg_tokenizer, &self.cache, format, enable_thinking)
     }
 
     pub fn compile_tools(
@@ -241,7 +138,7 @@ impl Gemma4GrammarCompiler {
         }
 
         let lark = translate_tools_to_lark(tools, tool_choice, parallel_tool_calls)?;
-        let matcher = self.compile_or_clone(CACHE_TAG_LARK, &lark, |spec| {
+        let matcher = compile_or_clone_cached(&self.cache, CACHE_TAG_LARK, &lark, |spec| {
             self.llg_tokenizer
                 .new_lark_matcher(spec)
                 .map_err(TokenizerError::BadRequest)
@@ -254,74 +151,6 @@ impl Gemma4GrammarCompiler {
             extra_logit_biases: Vec::new(),
         })
     }
-
-    fn compile_or_clone<F>(
-        &self,
-        mode_tag: u8,
-        spec: &str,
-        compile_fn: F,
-    ) -> Result<LlgMatcherGuard, TokenizerError>
-    where
-        F: FnOnce(&str) -> Result<LlgMatcherGuard, TokenizerError>,
-    {
-        let key = hash_spec(mode_tag, spec);
-        let cached = self
-            .cache
-            .lock()
-            .expect("grammar cache mutex poisoned")
-            .get(&key);
-
-        if let Some(template_matcher) = cached {
-            return template_matcher
-                .clone_matcher()
-                .map_err(TokenizerError::GrammarCompile);
-        }
-
-        let compiled = Arc::new(compile_fn(spec)?);
-        let cloned = compiled
-            .clone_matcher()
-            .map_err(TokenizerError::GrammarCompile)?;
-
-        self.cache
-            .lock()
-            .expect("grammar cache mutex poisoned")
-            .insert(key, compiled);
-
-        Ok(cloned)
-    }
-}
-
-fn hash_spec(mode_tag: u8, spec: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update([mode_tag]);
-    hasher.update(spec.as_bytes());
-    hasher.finalize().into()
-}
-
-fn canonical_json_string(value: &serde_json::Value) -> Result<String, TokenizerError> {
-    let sorted = sort_json(value);
-    serde_json::to_string(&sorted)
-        .map_err(|err| TokenizerError::BadRequest(format!("invalid JSON schema: {err}")))
-}
-
-fn sort_json(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let sorted: BTreeMap<&str, serde_json::Value> = map
-                .iter()
-                .map(|(k, v)| (k.as_str(), sort_json(v)))
-                .collect();
-            let mut out = serde_json::Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.to_owned(), v);
-            }
-            serde_json::Value::Object(out)
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(sort_json).collect())
-        }
-        other => other.clone(),
-    }
 }
 
 pub fn translate_tools_to_lark(
@@ -329,46 +158,7 @@ pub fn translate_tools_to_lark(
     tool_choice: &ToolChoice,
     parallel_tool_calls: bool,
 ) -> Result<String, TokenizerError> {
-    let selected: Vec<&ToolDefinition> = match tool_choice {
-        ToolChoice::None => {
-            return Err(TokenizerError::BadRequest(
-                "cannot translate tools to Lark when tool_choice is 'none'".into(),
-            ));
-        }
-        ToolChoice::Auto | ToolChoice::Required => {
-            if tools.is_empty() {
-                return Err(TokenizerError::BadRequest(
-                    "tools list must be non-empty for required/auto tool grammar".into(),
-                ));
-            }
-            tools.iter().collect()
-        }
-        ToolChoice::Named(target) => {
-            if tools.is_empty() {
-                return Err(TokenizerError::BadRequest(format!(
-                    "unknown tool '{target}': tools list is empty"
-                )));
-            }
-            let found = tools
-                .iter()
-                .find(|t| t.function.name == *target)
-                .ok_or_else(|| {
-                    TokenizerError::BadRequest(format!("unknown tool in tool_choice: '{target}'"))
-                })?;
-            vec![found]
-        }
-    };
-
-    let mut seen_names = HashSet::with_capacity(selected.len());
-    for tool in &selected {
-        validate_tool_name(&tool.function.name)?;
-        if !seen_names.insert(tool.function.name.as_str()) {
-            return Err(TokenizerError::BadRequest(format!(
-                "duplicate tool name: '{}'",
-                tool.function.name
-            )));
-        }
-    }
+    let selected = select_and_validate_tools(tools, tool_choice)?;
 
     let mut builder = LarkBuilder::new();
     let mut call_rules = Vec::with_capacity(selected.len());
@@ -399,24 +189,6 @@ pub fn translate_tools_to_lark(
     };
 
     Ok(builder.finish(start_rhs))
-}
-
-fn validate_tool_name(name: &str) -> Result<(), TokenizerError> {
-    if name.is_empty() {
-        return Err(TokenizerError::BadRequest(
-            "tool function name must not be empty".into(),
-        ));
-    }
-    if name.bytes().any(|b| {
-        b.is_ascii_control()
-            || b.is_ascii_whitespace()
-            || matches!(b, b'{' | b'}' | b'<' | b'>' | b':' | b',' | b'"')
-    }) {
-        return Err(TokenizerError::BadRequest(format!(
-            "tool function name contains invalid characters: '{name}'"
-        )));
-    }
-    Ok(())
 }
 
 fn compile_tool_parameters(
@@ -1473,184 +1245,6 @@ fn format_object_key_lark(key: &str) -> String {
             lark_string_literal(key)
         )
     }
-}
-
-fn lark_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str(r#"\""#),
-            '\\' => out.push_str(r#"\\"#),
-            '\n' => out.push_str(r#"\n"#),
-            '\r' => out.push_str(r#"\r"#),
-            '\t' => out.push_str(r#"\t"#),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                let _ = write!(out, r#"\x{:02x}"#, c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn json_schema_pattern_to_lark_regex(pattern: &str) -> Option<String> {
-    let branches = split_top_level_alternation(pattern);
-    let converted: Vec<String> = branches
-        .into_iter()
-        .map(convert_pattern_branch_to_body)
-        .collect();
-
-    if converted.iter().all(String::is_empty) {
-        return None;
-    }
-
-    let body = if converted.len() == 1 {
-        converted.into_iter().next().expect("checked len == 1")
-    } else {
-        converted
-            .into_iter()
-            .map(|branch| format!("(?:{branch})"))
-            .collect::<Vec<_>>()
-            .join("|")
-    };
-    Some(format!("/{body}/"))
-}
-
-fn convert_pattern_branch_to_body(branch: &str) -> String {
-    let mut s = branch;
-    let anchored_start = if let Some(rest) = s.strip_prefix('^') {
-        s = rest;
-        true
-    } else {
-        false
-    };
-    let anchored_end = if s.ends_with('$') && !is_escaped_tail(s) {
-        s = &s[..s.len() - 1];
-        true
-    } else {
-        false
-    };
-
-    let escaped = escape_regex_for_lark(s);
-    if anchored_start && anchored_end {
-        return escaped;
-    }
-    if escaped.is_empty() {
-        return "(?s:.*)".to_owned();
-    }
-
-    let mut body = String::with_capacity(escaped.len() + 20);
-    if !anchored_start {
-        body.push_str("(?s:.*)");
-    }
-    body.push('(');
-    body.push_str(&escaped);
-    body.push(')');
-    if !anchored_end {
-        body.push_str("(?s:.*)");
-    }
-    body
-}
-
-fn split_top_level_alternation(pattern: &str) -> Vec<&str> {
-    let mut branches = Vec::new();
-    let mut start = 0usize;
-    let mut paren_depth = 0usize;
-    let mut in_char_class = false;
-    let mut char_class_state = 0u8;
-    let mut escaped = false;
-
-    for (idx, ch) in pattern.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if in_char_class {
-            if ch == '^' && char_class_state == 0 {
-                char_class_state = 1;
-            } else if ch == ']' && char_class_state == 2 {
-                in_char_class = false;
-            } else {
-                char_class_state = 2;
-            }
-            continue;
-        }
-        match ch {
-            '[' => {
-                in_char_class = true;
-                char_class_state = 0;
-            }
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '|' if paren_depth == 0 => {
-                branches.push(&pattern[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    branches.push(&pattern[start..]);
-    branches
-}
-
-fn is_escaped_tail(s: &str) -> bool {
-    let before_last = &s[..s.len() - 1];
-    let backslashes = before_last
-        .bytes()
-        .rev()
-        .take_while(|&b| b == b'\\')
-        .count();
-    backslashes % 2 == 1
-}
-
-fn escape_regex_for_lark(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut escaped = false;
-    for ch in s.chars() {
-        if escaped {
-            match ch {
-                '\n' => out.push('n'),
-                '\r' => out.push('r'),
-                '\0' => out.push_str("x00"),
-                _ => out.push(ch),
-            }
-            escaped = false;
-        } else {
-            match ch {
-                '\\' => {
-                    out.push('\\');
-                    escaped = true;
-                }
-                '/' => out.push_str(r#"\/"#),
-                '\n' => out.push_str(r#"\n"#),
-                '\r' => out.push_str(r#"\r"#),
-                '\0' => out.push_str(r#"\x00"#),
-                _ => out.push(ch),
-            }
-        }
-    }
-    out
-}
-
-fn parse_optional_usize(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Option<usize>, TokenizerError> {
-    let Some(val) = obj.get(key) else {
-        return Ok(None);
-    };
-    let n = val.as_u64().ok_or_else(|| {
-        TokenizerError::BadRequest(format!("'{key}' must be a non-negative integer"))
-    })?;
-    usize::try_from(n)
-        .map(Some)
-        .map_err(|_| TokenizerError::BadRequest(format!("'{key}' exceeds platform integer range")))
 }
 
 fn resolve_json_pointer<'a>(

@@ -1136,7 +1136,7 @@ fn is_valid_json_number(bytes: &[u8]) -> bool {
     i == len
 }
 
-fn push_json_escaped(out: &mut String, s: &str) {
+pub(crate) fn push_json_escaped(out: &mut String, s: &str) {
     for ch in s.chars() {
         if ch.is_ascii() {
             push_json_escaped_ascii(out, ch as u8);

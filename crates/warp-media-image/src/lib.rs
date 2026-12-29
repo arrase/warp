@@ -10,7 +10,9 @@ use warp_media_pool::MediaPoolError;
 
 pub use bicubic::resize_rgb8_bicubic_into;
 pub use decode::{MAX_ALLOC_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, MAX_INPUT_BYTES};
-pub use profile::{AlphaPolicy, Gemma4Profile, ImageProfile, ResizePolicy, TargetGeometry};
+pub use profile::{
+    AlphaPolicy, Gemma4Profile, ImageProfile, Qwen4Profile, ResizePolicy, TargetGeometry,
+};
 
 pub const WARP_MEDIA_IMAGE_RGB8: u32 = 1;
 

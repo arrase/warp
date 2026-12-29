@@ -26,6 +26,7 @@ add_library(warp_bench STATIC
   bench_moe_gpu.cu
   bench_moe_cpu.cu
   bench_vision.cu
+  bench_qwen_vit.cu
   bench_embgemma2.cu
   bench_qwen4_prims.cu
   bench_l2.cu
@@ -60,6 +61,7 @@ target_link_libraries(warp_bench
     warp_4hc_tap
     warp_ple
     warp_gemma4_vit
+    warp_qwen_vit
     warp_unified_embedder
     warp_usm_conformer
     warp_pipeline_b_runtime

@@ -4,6 +4,7 @@ use tokenizers::{
     Model, Normalizer, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer,
 };
 
+use crate::chat::{EncodedMultimodalPrompt, PromptSegment, push_media_slot};
 use crate::error::TokenizerError;
 
 pub const TOKEN_EOS: i32 = 1;
@@ -21,27 +22,6 @@ pub const TOKEN_THOUGHT_WORD: i32 = 45518;
 
 const METASPACE: char = '\u{2581}';
 const LLG_SPECIAL_TOKEN_MARKER: u8 = 0xFF;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PromptSegment {
-    Control(String),
-    UserText(String),
-    ImageSlot(usize),
-    AudioSlot(usize),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MediaTokenSpan {
-    pub token_offset: u32,
-    pub token_count: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncodedMultimodalPrompt {
-    pub tokens: Vec<i32>,
-    pub image_spans: Vec<MediaTokenSpan>,
-    pub audio_spans: Vec<MediaTokenSpan>,
-}
 
 pub(crate) struct UserTokenizeCtx {
     control_tok: Arc<Tokenizer>,
@@ -374,43 +354,6 @@ impl Gemma4Tokenizer {
     ) -> Result<(), TokenizerError> {
         self.user_ctx.encode_i32_into(text, out)
     }
-}
-
-fn push_media_slot(
-    kind: &str,
-    idx: usize,
-    counts: &[u32],
-    media_tokens: (i32, i32, i32),
-    tokens: &mut Vec<i32>,
-    spans: &mut Vec<MediaTokenSpan>,
-) -> Result<(), TokenizerError> {
-    if idx != spans.len() || idx >= counts.len() {
-        return Err(TokenizerError::BadRequest(format!(
-            "unexpected {kind} slot {idx} for {} {kind} soft token counts (expected slot {})",
-            counts.len(),
-            spans.len(),
-        )));
-    }
-    let count = counts[idx];
-    if count == 0 {
-        return Err(TokenizerError::BadRequest(format!(
-            "{kind} soft token count must be greater than zero"
-        )));
-    }
-    let (start_id, pad_id, end_id) = media_tokens;
-    tokens.push(start_id);
-    let token_offset = u32::try_from(tokens.len())
-        .map_err(|_| TokenizerError::Tokenize("prompt token count overflows u32".into()))?;
-    token_offset
-        .checked_add(count)
-        .ok_or_else(|| TokenizerError::Tokenize(format!("{kind} token span overflows u32")))?;
-    tokens.extend(std::iter::repeat_n(pad_id, count as usize));
-    tokens.push(end_id);
-    spans.push(MediaTokenSpan {
-        token_offset,
-        token_count: count,
-    });
-    Ok(())
 }
 
 fn push_u32_ids(ids: &[u32], out: &mut Vec<i32>) -> Result<(), TokenizerError> {
