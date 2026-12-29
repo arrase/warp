@@ -4061,7 +4061,7 @@ struct SyntheticQwen4Config {
     uint32_t ple_shard_count = 12U;
     uint64_t ple_rows_per_shard = 13ULL; // 12 * 13 = 156 rows (crosses 56-row page boundaries!)
     bool experts_3d = true;
-    bool include_visual_and_mtp = true;
+    bool include_mtp = true;
 };
 
 SyntheticTensor make_i64_tensor(std::string name, std::vector<int64_t> values) {
@@ -4250,9 +4250,7 @@ std::vector<SyntheticTensor> build_synthetic_qwen4_tensors(const SyntheticQwen4C
                                        {kHcHidden, kHcLowrank}, 902U));
     tensors.push_back(make_bf16_tensor("lm_head.weight", {kVocab, kHidden}, 903U));
 
-    if (cfg.include_visual_and_mtp) {
-        tensors.push_back(
-            make_bf16_tensor("model.visual.patch_embed.proj.weight", {64ULL, 64ULL}, 950U));
+    if (cfg.include_mtp) {
         tensors.push_back(make_bf16_tensor("mtp.fc_hidden.weight", {kHidden, kHidden}, 951U));
     }
     return tensors;
@@ -4593,6 +4591,345 @@ TEST(WarpConvertQwen4Test, EndToEndFp8PagePackedShardedPleTiktokenAnd2DExperts) 
         const auto res = convert_hf_to_warp(opts, &ops);
         EXPECT_FALSE(res.ok());
         EXPECT_NE(res.error.find("contiguous"), std::string::npos) << res.error;
+    }
+}
+
+void append_synthetic_qwen_vit_tensors(std::vector<SyntheticTensor>& tensors,
+                                       std::string_view vis_prefix, uint32_t depth,
+                                       uint64_t vis_hidden, uint64_t vis_inter,
+                                       uint64_t out_hidden, uint64_t patch_size,
+                                       uint64_t merge_size, uint64_t temporal_patch,
+                                       uint64_t num_pos_emb) {
+    const uint64_t merged_hidden = vis_hidden * merge_size * merge_size;
+    const std::string vp(vis_prefix);
+    tensors.push_back(make_bf16_tensor(
+        vp + "patch_embed.proj.weight", {vis_hidden, 3ULL, temporal_patch, patch_size, patch_size},
+        2000U));
+    tensors.push_back(make_bf16_tensor(vp + "patch_embed.proj.bias", {vis_hidden}, 2001U));
+    tensors.push_back(make_bf16_tensor(vp + "pos_embed.weight", {num_pos_emb, vis_hidden}, 2002U));
+
+    for (uint32_t l = 0U; l < depth; ++l) {
+        const std::string bp = std::format("{}blocks.{}.", vp, l);
+        const uint64_t s = 2100U + (static_cast<uint64_t>(l) * 20U);
+        tensors.push_back(make_bf16_tensor(bp + "norm1.weight", {vis_hidden}, s + 0U));
+        tensors.push_back(make_bf16_tensor(bp + "norm1.bias", {vis_hidden}, s + 1U));
+        tensors.push_back(
+            make_bf16_tensor(bp + "attn.qkv.weight", {3ULL * vis_hidden, vis_hidden}, s + 2U));
+        tensors.push_back(make_bf16_tensor(bp + "attn.qkv.bias", {3ULL * vis_hidden}, s + 3U));
+        tensors.push_back(
+            make_bf16_tensor(bp + "attn.proj.weight", {vis_hidden, vis_hidden}, s + 4U));
+        tensors.push_back(make_bf16_tensor(bp + "attn.proj.bias", {vis_hidden}, s + 5U));
+        tensors.push_back(make_bf16_tensor(bp + "norm2.weight", {vis_hidden}, s + 6U));
+        tensors.push_back(make_bf16_tensor(bp + "norm2.bias", {vis_hidden}, s + 7U));
+        tensors.push_back(
+            make_bf16_tensor(bp + "mlp.linear_fc1.weight", {vis_inter, vis_hidden}, s + 8U));
+        tensors.push_back(make_bf16_tensor(bp + "mlp.linear_fc1.bias", {vis_inter}, s + 9U));
+        tensors.push_back(
+            make_bf16_tensor(bp + "mlp.linear_fc2.weight", {vis_hidden, vis_inter}, s + 10U));
+        tensors.push_back(make_bf16_tensor(bp + "mlp.linear_fc2.bias", {vis_hidden}, s + 11U));
+    }
+
+    const std::string mp = vp + "merger.";
+    tensors.push_back(make_bf16_tensor(mp + "norm.weight", {vis_hidden}, 2900U));
+    tensors.push_back(make_bf16_tensor(mp + "norm.bias", {vis_hidden}, 2901U));
+    tensors.push_back(
+        make_bf16_tensor(mp + "linear_fc1.weight", {merged_hidden, merged_hidden}, 2902U));
+    tensors.push_back(make_bf16_tensor(mp + "linear_fc1.bias", {merged_hidden}, 2903U));
+    tensors.push_back(
+        make_bf16_tensor(mp + "linear_fc2.weight", {out_hidden, merged_hidden}, 2904U));
+    tensors.push_back(make_bf16_tensor(mp + "linear_fc2.bias", {out_hidden}, 2905U));
+}
+
+TEST(WarpConvertQwen4Test, MultimodalQwenVit333TensorsPrefixNormalizationAndNegativeControls) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    constexpr uint32_t kVisDepth = 27U;
+    constexpr uint64_t kVisHidden = 16ULL;
+    constexpr uint64_t kVisHeads = 4ULL;
+    constexpr uint64_t kVisHeadDim = 4ULL;
+    constexpr uint64_t kVisInter = 32ULL;
+    constexpr uint64_t kOutHidden = 256ULL;
+    constexpr uint64_t kPatchSize = 2ULL;
+    constexpr uint64_t kMergeSize = 2ULL;
+    constexpr uint64_t kTemporalPatch = 2ULL;
+    constexpr uint64_t kNumPosEmb = 16ULL;
+
+    auto write_multimodal_qwen4 = [&](const std::filesystem::path& dir,
+                                      std::string_view vis_prefix, bool with_preprocessor_cfg,
+                                      std::string_view drop_tensor_suffix = "") {
+        SyntheticQwen4Config cfg{};
+        cfg.include_mtp = false;
+        cfg.ple_shard_count = 2U;
+        cfg.ple_rows_per_shard = 16ULL;
+        std::vector<float> tags;
+        std::vector<SyntheticTensor> tensors = build_synthetic_qwen4_tensors(cfg, tags);
+        append_synthetic_qwen_vit_tensors(tensors, vis_prefix, kVisDepth, kVisHidden, kVisInter,
+                                          kOutHidden, kPatchSize, kMergeSize, kTemporalPatch,
+                                          kNumPosEmb);
+        if (!drop_tensor_suffix.empty()) {
+            std::erase_if(tensors, [&](const SyntheticTensor& t) {
+                return t.name.ends_with(drop_tensor_suffix);
+            });
+        }
+        write_synthetic_qwen4_checkpoint(dir, cfg, tensors);
+
+        nlohmann::json config_json = load_json_file(dir / "config.json");
+        config_json["vision_start_token_id"] = 248053;
+        config_json["vision_end_token_id"] = 248054;
+        config_json["image_token_id"] = 248056;
+        config_json["vision_config"] = {
+            {"model_type", "qwen4_moe_vision"},
+            {"depth", kVisDepth},
+            {"hidden_size", kVisHidden},
+            {"num_heads", kVisHeads},
+            {"intermediate_size", kVisInter},
+            {"out_hidden_size", kOutHidden},
+            {"in_channels", 3},
+            {"patch_size", kPatchSize},
+            {"spatial_merge_size", kMergeSize},
+            {"temporal_patch_size", kTemporalPatch},
+            {"num_position_embeddings", kNumPosEmb},
+        };
+        write_text_file(dir / "config.json", config_json.dump(2));
+        write_text_file(
+            dir / "tokenizer_config.json",
+            R"({"tokenizer_class":"Qwen4Tokenizer","added_tokens_decoder":{"126":{"content":"<|im_start|>","special":true},"127":{"content":"<|im_end|>","special":true}}})");
+        if (with_preprocessor_cfg) {
+            write_text_file(
+                dir / "preprocessor_config.json",
+                R"({"size":{"shortest_edge":32768,"longest_edge":262144},"patch_size":2})");
+        }
+    };
+
+    // 1. Canonical model.visual.* prefix with 27 blocks (333 BF16 tensors) + preprocessor_config.
+    {
+        const auto ckpt_dir = tmp.path / "qwen4_mm_canonical";
+        write_multimodal_qwen4(ckpt_dir, "model.visual.", true);
+
+        const auto out_warp = tmp.path / "qwen4_mm_canonical.warp";
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+
+        const auto conv = convert_hf_to_warp(opts, &ops);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+
+        const VerifyReport quick = verify_warp_file(out_warp, VerifyOptions{.quick = true});
+        ASSERT_TRUE(quick.valid) << verify_report_to_text(quick);
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+
+        const SectionEntry* vis_sec = wf.find_section(kSectionVision);
+        ASSERT_NE(vis_sec, nullptr);
+        EXPECT_EQ(vis_sec->alignment, kWarpAlign2M);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok());
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_NE(std::ranges::find(meta.at("modalities"), nlohmann::json("image")),
+                  meta.at("modalities").end());
+
+        const nlohmann::json& vc = meta.at("vision_config");
+        EXPECT_EQ(vc.at("vision_arch").get<std::string>(), "qwen_vit");
+        EXPECT_EQ(vc.at("num_layers").get<uint32_t>(), kVisDepth);
+        EXPECT_EQ(vc.at("hidden_size").get<uint64_t>(), kVisHidden);
+        EXPECT_EQ(vc.at("num_heads").get<uint64_t>(), kVisHeads);
+        EXPECT_EQ(vc.at("head_dim").get<uint64_t>(), kVisHeadDim);
+        EXPECT_EQ(vc.at("intermediate_size").get<uint64_t>(), kVisInter);
+        EXPECT_EQ(vc.at("out_hidden_size").get<uint64_t>(), kOutHidden);
+        EXPECT_EQ(vc.at("patch_size").get<uint64_t>(), kPatchSize);
+        EXPECT_EQ(vc.at("spatial_merge_size").get<uint64_t>(), kMergeSize);
+        EXPECT_EQ(vc.at("temporal_patch_size").get<uint64_t>(), kTemporalPatch);
+        EXPECT_EQ(vc.at("num_position_embeddings").get<uint64_t>(), kNumPosEmb);
+        EXPECT_DOUBLE_EQ(vc.at("rope_theta").get<double>(), 10000.0);
+        EXPECT_EQ(vc.at("shortest_edge").get<uint64_t>(), 32768ULL);
+        EXPECT_EQ(vc.at("longest_edge").get<uint64_t>(), 262144ULL);
+        EXPECT_EQ(vc.at("vision_start_token_id").get<uint32_t>(), 248053U);
+        EXPECT_EQ(vc.at("vision_end_token_id").get<uint32_t>(), 248054U);
+        EXPECT_EQ(vc.at("image_token_id").get<uint32_t>(), 248056U);
+        EXPECT_EQ(vc.at("layer_offsets").size(), kVisDepth);
+        EXPECT_EQ(vc.at("layer_sizes").size(), kVisDepth);
+        EXPECT_GT(vc.at("non_layer_bytes").get<uint64_t>(), 0ULL);
+        EXPECT_GT(vc.at("max_layer_bytes").get<uint64_t>(), 0ULL);
+        EXPECT_GT(vc.at("merger_offset").get<uint64_t>(), 0ULL);
+        EXPECT_GT(vc.at("merger_bytes").get<uint64_t>(), 0ULL);
+        EXPECT_GE(vc.at("encoder_borrow_pages").get<uint32_t>(), 1U);
+
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok());
+        size_t vis_count = 0U;
+        for (const WarpTensorDesc& d : idx_res.value->tensors) {
+            if (d.section == kSectionVision) {
+                ++vis_count;
+                EXPECT_EQ(d.codec, WarpCodec::BF16);
+                EXPECT_TRUE(d.name.starts_with("model.visual.")) << d.name;
+            }
+        }
+        EXPECT_EQ(vis_count, 333U);
+        ASSERT_NE(idx_res.value->find("model.visual.patch_embed.proj.weight"), nullptr);
+        ASSERT_NE(idx_res.value->find("model.visual.blocks.26.mlp.linear_fc2.bias"), nullptr);
+        ASSERT_NE(idx_res.value->find("model.visual.merger.linear_fc2.bias"), nullptr);
+
+        // Verify WarpVocabTable::load_from_warp decodes tiktoken + added_tokens_decoder from .warp.
+        auto vocab_res = WarpVocabTable::load_from_warp(wf);
+        ASSERT_TRUE(vocab_res.ok()) << vocab_res.error;
+        EXPECT_EQ(vocab_res.value->vocab_size(), 128U);
+        EXPECT_EQ(vocab_res.value->decode_piece(0), "!");
+        EXPECT_EQ(vocab_res.value->raw_piece(126), "<|im_start|>");
+        EXPECT_EQ(vocab_res.value->find_token_id("<|im_end|>"), 127);
+    }
+
+    // 2. Unprefixed visual.* checkpoint normalizes to canonical model.visual.*, uses default
+    //    edges when preprocessor_config.json is absent, and reads rope_parameters.rope_theta.
+    {
+        const auto ckpt_dir = tmp.path / "qwen4_mm_unprefixed";
+        write_multimodal_qwen4(ckpt_dir, "visual.", false);
+        nlohmann::json cfg_json = load_json_file(ckpt_dir / "config.json");
+        cfg_json["vision_config"]["rope_parameters"] = {{"rope_theta", 50000.0}};
+        write_text_file(ckpt_dir / "config.json", cfg_json.dump(2));
+
+        const auto out_warp = tmp.path / "qwen4_mm_unprefixed.warp";
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+
+        const auto conv = convert_hf_to_warp(opts, &ops);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+        const VerifyReport full = verify_warp_file(out_warp, VerifyOptions{.quick = false});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok());
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok());
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("vision_config").at("shortest_edge").get<uint64_t>(), 65536ULL);
+        EXPECT_EQ(meta.at("vision_config").at("longest_edge").get<uint64_t>(), 16777216ULL);
+        EXPECT_DOUBLE_EQ(meta.at("vision_config").at("rope_theta").get<double>(), 50000.0);
+        auto idx_res = wf_res.value->load_tensor_index();
+        ASSERT_TRUE(idx_res.ok());
+        EXPECT_NE(idx_res.value->find("model.visual.patch_embed.proj.weight"), nullptr);
+        EXPECT_EQ(idx_res.value->find("visual.patch_embed.proj.weight"), nullptr);
+    }
+
+    // 3. Negative red control: missing required merger tensor fails conversion cleanly.
+    {
+        const auto bad_dir = tmp.path / "qwen4_mm_missing_merger";
+        write_multimodal_qwen4(bad_dir, "model.visual.", false, "merger.linear_fc2.bias");
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "qwen4_mm_missing_merger.warp";
+        const auto res = convert_hf_to_warp(opts, &ops);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("merger.linear_fc2.bias"), std::string::npos) << res.error;
+    }
+
+    // 4. Negative red control: missing patch_embed.proj.weight when other model.visual.* tensors
+    //    exist MUST fail deterministically instead of silently producing a text-only .warp.
+    {
+        const auto bad_dir = tmp.path / "qwen4_mm_missing_patch_embed";
+        write_multimodal_qwen4(bad_dir, "model.visual.", false, "patch_embed.proj.weight");
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "qwen4_mm_missing_patch_embed.warp";
+        const auto res = convert_hf_to_warp(opts, &ops);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("patch_embed.proj.weight"), std::string::npos) << res.error;
+    }
+
+    // 5. Negative red control: visual tensors present without vision_config fail deterministically.
+    {
+        const auto bad_dir = tmp.path / "qwen4_mm_missing_vision_cfg";
+        write_multimodal_qwen4(bad_dir, "model.visual.", false);
+        nlohmann::json cfg_json = load_json_file(bad_dir / "config.json");
+        cfg_json.erase("vision_config");
+        write_text_file(bad_dir / "config.json", cfg_json.dump(2));
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "qwen4_mm_missing_vision_cfg.warp";
+        const auto res = convert_hf_to_warp(opts, &ops);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("vision_config"), std::string::npos) << res.error;
+    }
+
+    // 6. Negative red control: malformed preprocessor_config.json (shortest_edge > longest_edge).
+    {
+        const auto bad_dir = tmp.path / "qwen4_mm_bad_preprocessor_edges";
+        write_multimodal_qwen4(bad_dir, "model.visual.", false);
+        write_text_file(
+            bad_dir / "preprocessor_config.json",
+            R"({"size":{"shortest_edge":524288,"longest_edge":65536},"patch_size":2})");
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "qwen4_mm_bad_preprocessor_edges.warp";
+        const auto res = convert_hf_to_warp(opts, &ops);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("shortest_edge"), std::string::npos) << res.error;
+    }
+
+    // 7. Negative red control: non-perfect-square num_position_embeddings fails conversion cleanly.
+    {
+        const auto bad_dir = tmp.path / "qwen4_mm_nonsquare_pos";
+        write_multimodal_qwen4(bad_dir, "model.visual.", false);
+        nlohmann::json cfg_json = load_json_file(bad_dir / "config.json");
+        cfg_json["vision_config"]["num_position_embeddings"] = 15;
+        write_text_file(bad_dir / "config.json", cfg_json.dump(2));
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "qwen4_mm_nonsquare_pos.warp";
+        const auto res = convert_hf_to_warp(opts, &ops);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("perfect square"), std::string::npos) << res.error;
+    }
+
+    // 8. Negative red control: mixed model.visual.* and visual.* prefixes fail conversion cleanly.
+    {
+        const auto bad_dir = tmp.path / "qwen4_mm_mixed_prefix";
+        SyntheticQwen4Config cfg{};
+        cfg.include_mtp = false;
+        cfg.ple_shard_count = 2U;
+        cfg.ple_rows_per_shard = 16ULL;
+        std::vector<float> tags;
+        std::vector<SyntheticTensor> tensors = build_synthetic_qwen4_tensors(cfg, tags);
+        append_synthetic_qwen_vit_tensors(tensors, "model.visual.", kVisDepth, kVisHidden,
+                                          kVisInter, kOutHidden, kPatchSize, kMergeSize,
+                                          kTemporalPatch, kNumPosEmb);
+        tensors.push_back(make_bf16_tensor("visual.extra.weight", {kVisHidden}, 999U));
+        write_synthetic_qwen4_checkpoint(bad_dir, cfg, tensors);
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "qwen4_mm_mixed_prefix.warp";
+        const auto res = convert_hf_to_warp(opts, &ops);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("mixes"), std::string::npos) << res.error;
     }
 }
 

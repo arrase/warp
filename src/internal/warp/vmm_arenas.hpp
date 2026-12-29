@@ -302,7 +302,7 @@ class KvArena {
 
 using KvPageTable = KvArena;
 
-inline constexpr uint64_t kDefaultPersistentScratchBytes = 8ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kDefaultPersistentScratchBytes = 24ULL * 1024ULL * 1024ULL;
 
 struct ScratchArenaConfig {
     uint64_t slab_bytes = kVaScratchBytes;

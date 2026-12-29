@@ -25,7 +25,7 @@ using vmm_test::VmmOp;
 // 1. Partitioned ScratchArena: Persistent Slice Coalescing & Transient Isolation
 // ============================================================================
 
-TEST(VmmCoreScratchPartitionTest, Default224MiBSlabPartitions8MiBPersistentAnd216MiBTransient) {
+TEST(VmmCoreScratchPartitionTest, Default224MiBSlabPartitions24MiBPersistentAnd200MiBTransient) {
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
     {

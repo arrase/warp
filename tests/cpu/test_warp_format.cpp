@@ -2220,6 +2220,166 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
             .ok());
 }
 
+TEST(WarpVocabTableTest, ParsesTiktokenWithCrlfNulBackticksAddedTokensAndRejectsMalformed) {
+    auto b64_encode = [](std::string_view raw) -> std::string {
+        static constexpr char kAlphabet[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve(((raw.size() + 2U) / 3U) * 4U);
+        size_t i = 0U;
+        while (i + 3U <= raw.size()) {
+            const uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(raw[i])) << 16U) |
+                               (static_cast<uint32_t>(static_cast<uint8_t>(raw[i + 1U])) << 8U) |
+                               static_cast<uint32_t>(static_cast<uint8_t>(raw[i + 2U]));
+            out.push_back(kAlphabet[(v >> 18U) & 0x3FU]);
+            out.push_back(kAlphabet[(v >> 12U) & 0x3FU]);
+            out.push_back(kAlphabet[(v >> 6U) & 0x3FU]);
+            out.push_back(kAlphabet[v & 0x3FU]);
+            i += 3U;
+        }
+        if (const size_t rem = raw.size() - i; rem == 1U) {
+            const uint32_t v = static_cast<uint32_t>(static_cast<uint8_t>(raw[i])) << 16U;
+            out.push_back(kAlphabet[(v >> 18U) & 0x3FU]);
+            out.push_back(kAlphabet[(v >> 12U) & 0x3FU]);
+            out.push_back('=');
+            out.push_back('=');
+        } else if (rem == 2U) {
+            const uint32_t v = (static_cast<uint32_t>(static_cast<uint8_t>(raw[i])) << 16U) |
+                               (static_cast<uint32_t>(static_cast<uint8_t>(raw[i + 1U])) << 8U);
+            out.push_back(kAlphabet[(v >> 18U) & 0x3FU]);
+            out.push_back(kAlphabet[(v >> 12U) & 0x3FU]);
+            out.push_back(kAlphabet[(v >> 6U) & 0x3FU]);
+            out.push_back('=');
+        }
+        return out;
+    };
+
+    // Build contiguous 0..191 tiktoken payload mixing CRLF and LF lines:
+    // - id 0..187: single bytes + key code-fence / metaspace / UTF-8 test pieces
+    // - id 188: raw NUL byte 0x00 ("AA== 188") matching upstream tiktoken.model!
+    std::string tiktoken;
+    for (int id = 0; id < 192; ++id) {
+        std::string piece;
+        if (id == 0) {
+            piece = "!";
+        } else if (id == 1) {
+            piece = "```";
+        } else if (id == 2) {
+            piece = "```python\n";
+        } else if (id == 3) {
+            piece = "`";
+        } else if (id == 4) {
+            piece = "\xE2\x96\x81literal"; // SentencePiece metaspace must NOT become space!
+        } else if (id == 5) {
+            piece = "<0x0A>"; // Must NOT be rewritten to '\n'!
+        } else if (id == 6) {
+            piece = std::string(1U, static_cast<char>(0xC3U)); // 2-byte UTF-8 lead
+        } else if (id == 7) {
+            piece = std::string(1U, static_cast<char>(0xA9U)); // UTF-8 continuation
+        } else if (id == 188) {
+            piece = std::string(1U, '\0'); // Raw NUL byte
+        } else {
+            piece = "tok_" + std::to_string(id);
+        }
+        tiktoken += b64_encode(piece) + " " + std::to_string(id);
+        tiktoken += ((id % 2) == 0) ? "\r\n" : "\n";
+    }
+
+    const std::string meta_json = R"({
+        "tokenizer_format": "tiktoken",
+        "model_dims": {"vocab_size": 200},
+        "tokenizer_config": {
+            "added_tokens_decoder": {
+                "192": {"content": "<|endoftext|>", "special": true},
+                "193": {"content": "<|im_start|>", "special": true},
+                "194": {"content": "<|im_end|>", "special": true}
+            }
+        }
+    })";
+
+    const auto parsed = WarpVocabTable::parse_tiktoken(tiktoken, meta_json);
+    ASSERT_TRUE(parsed.ok()) << parsed.error;
+    const WarpVocabTable& vocab = *parsed.value;
+
+    EXPECT_EQ(vocab.vocab_size(), 200U);
+    EXPECT_EQ(vocab.raw_piece(0), "!");
+    EXPECT_EQ(vocab.decode_piece(0), "!");
+
+    // Raw NUL byte preserved at id = 188.
+    const std::string_view nul_sv("\0", 1U);
+    EXPECT_EQ(vocab.raw_piece(188).size(), 1U);
+    EXPECT_EQ(vocab.raw_piece(188), nul_sv);
+    EXPECT_EQ(vocab.decode_piece(188), std::string("\0", 1U));
+    EXPECT_EQ(vocab.find_token_id(nul_sv), 188);
+
+    // No SentencePiece metaspace or <0xHH> rewriting on tiktoken raw byte pieces.
+    EXPECT_EQ(vocab.decode_piece(4), "\xE2\x96\x81literal");
+    EXPECT_EQ(vocab.decode_piece(5), "<0x0A>");
+    EXPECT_EQ(vocab.decode_tokens(std::array<int32_t, 2>{6, 7}), "\xC3\xA9");
+
+    // Added tokens merged cleanly.
+    EXPECT_EQ(vocab.raw_piece(192), "<|endoftext|>");
+    EXPECT_EQ(vocab.find_token_id("<|im_start|>"), 193);
+    EXPECT_EQ(vocab.find_token_id("<|im_end|>"), 194);
+    EXPECT_TRUE(vocab.raw_piece(199).empty());
+
+    // Precomputed VocabTokenFlags directly on raw decoded bytes.
+    const auto flags = vocab.token_flags();
+    ASSERT_EQ(flags.size(), 200U);
+    EXPECT_EQ(flags[0].ends_sentence_or_newline, 1U);
+    EXPECT_EQ(flags[1].fence_count, 1U);
+    EXPECT_EQ(flags[1].leading_backticks, 3U);
+    EXPECT_EQ(flags[1].is_all_backticks, 1U);
+    EXPECT_EQ(flags[2].leading_backticks, 3U);
+    EXPECT_EQ(flags[2].ends_sentence_or_newline, 1U);
+    EXPECT_EQ(flags[3].leading_backticks, 1U);
+    EXPECT_EQ(flags[3].is_all_backticks, 1U);
+    EXPECT_EQ(flags[5].ends_sentence_or_newline, 0U);
+    EXPECT_EQ(flags[6].utf8_incomplete_tail, 1U);
+    EXPECT_EQ(flags[7].is_all_utf8_continuation, 1U);
+    EXPECT_EQ(flags[188].utf8_incomplete_tail, 0U);
+
+    // load_from_warp dispatches to parse_tiktoken when meta["tokenizer_format"] == "tiktoken".
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto warp_path = tmp.path / "vocab_tiktoken_test.warp";
+    {
+        auto w = WarpWriter::create(warp_path, WarpArchId::QWEN4EXP);
+        ASSERT_TRUE(w.ok()) << w.error;
+        ASSERT_TRUE(w.value
+                        ->write_section("meta", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(meta_json)))
+                        .ok());
+        ASSERT_TRUE(w.value
+                        ->write_section("tokenizer", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(tiktoken)))
+                        .ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+    }
+    auto wf = WarpFile::open(warp_path);
+    ASSERT_TRUE(wf.ok()) << wf.error;
+    auto loaded = WarpVocabTable::load_from_warp(*wf.value);
+    ASSERT_TRUE(loaded.ok()) << loaded.error;
+    EXPECT_EQ(loaded.value->vocab_size(), 200U);
+    EXPECT_EQ(loaded.value->decode_piece(188), std::string("\0", 1U));
+    EXPECT_EQ(loaded.value->find_token_id("<|im_end|>"), 194);
+
+    // Negative controls: malformed base64, non-canonical padding, gaps, duplicates, conflicts.
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("", "").ok());
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ= 0\n", "").ok());     // non-multiple of 4
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("I@== 0\n", "").ok());    // illegal char
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IR== 0\n", "").ok());    // non-zero pad bits
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("==AA 0\n", "").ok());    // pad in pos 0/1
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== -1\n", "").ok());   // negative rank
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 1\n", "").ok());    // non-contiguous
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 0\nIg== 0\n", "").ok()); // duplicate
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 0\nIg== 2\n", "").ok()); // gap
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 0 extra\n", "").ok());   // extra col
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken(
+                     "IQ== 0\n",
+                     R"({"tokenizer_config":{"added_tokens_decoder":{"0":{"content":"?"}}}})")
+                     .ok());
+}
+
 TEST(WarpFormatCShimTest, OpenHeaderReadSectionAndErrorPaths) {
     const ScopedTempDir tmp(std::filesystem::temp_directory_path());
     const std::filesystem::path warp_path = tmp.path / "shim_test.warp";

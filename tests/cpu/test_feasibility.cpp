@@ -374,14 +374,14 @@ TEST(FeasibilityExactLayoutTest, ZeroDriftKvPagesGdnBytesAndPersistentScratchOve
               qsa::compute_qsa_kv_vram_bytes(qsa_fp4_cfg, 10U, 1048576ULL, 1U) +
                   (2ULL * kVmmPageBytes));
 
-    // Verify 8 MiB persistent VA_Scratch overflow rejection (B=64, ctx=262144 on 96 GB GPU!).
+    // Verify 24 MiB persistent VA_Scratch overflow rejection (B=128, ctx=262144 on 96 GB GPU!).
     const BudgetSnapshot b96 = make_budget(94000ULL, 1376ULL, 128ULL, 64ULL);
     warp_model_config_t overflow_cfg{};
     overflow_cfg.struct_size = sizeof(overflow_cfg);
-    overflow_cfg.max_batch = 64U;
+    overflow_cfg.max_batch = 128U;
     overflow_cfg.max_context_tokens = 262144U;
     const uint64_t pers_bytes =
-        MemoryGovernorCore::estimate_persistent_scratch_bytes(gemma, 64U, 262144U, 512U, 64U);
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(gemma, 128U, 262144U, 512U, 64U);
     EXPECT_GT(pers_bytes, kDefaultPersistentScratchBytes);
     const warp_feasibility_t ov_f =
         MemoryGovernorCore::evaluate_feasibility(gemma, b96, &overflow_cfg);
@@ -441,6 +441,7 @@ TEST(FeasibilityInspectTest, SafetensorsDirectoryReadoutFastPathAndNonReadout) {
                                   {"language_model.embed_tokens.weight", 8192ULL},
                                   {"language_model.layers.0.weight", 65536ULL},
                                   {"visual.patch_embed.weight", 131072ULL},
+                                  {"model.visual.pos_embed.weight", 65536ULL},
                                   {"mtp.layers.0.weight", 65536ULL},
                                   {"language_model.lm_head.weight", 32768ULL},
                               });
@@ -457,6 +458,8 @@ TEST(FeasibilityInspectTest, SafetensorsDirectoryReadoutFastPathAndNonReadout) {
     EXPECT_EQ(spec.weights.pinned_embed_bytes, align_up_u64(8192ULL, kPageAlign4K));
     // Visual, MTP, and lm_head excluded; only layers.0 (65536) + readout (4096) aligned up to 2 MiB.
     EXPECT_EQ(spec.weights.vram_bytes, kVmmPageBytes);
+    EXPECT_EQ(spec.vision.bytes, 0ULL);
+    EXPECT_EQ(spec.vision.encoder_borrow_pages, 0U);
     EXPECT_EQ(spec.kv.global_layers, 8U);
     EXPECT_EQ(spec.gdn.layers, 24U);
     EXPECT_EQ(spec.kv.global_rotary_pairs, 32U);
@@ -2428,6 +2431,324 @@ TEST(FeasibilityPlePlacementAndQwen4MetaTest,
         bad_res.reserved_ple = 1U;
         EXPECT_EQ(warp_feasibility_evaluate(&c_q4, &c_budget, &bad_res, &out),
                   WARP_ERR_INVALID_ARG);
+    }
+}
+
+TEST(FeasibilityQwen4Phase22FixesTest,
+     OneMillionContextBatch1To16ZeroFalseScratchQwenVitBorrowAndSafetensorsVisual) {
+    const ModelFootprintSpec q4 = make_qwen4exp_qsa_spec();
+
+    // 1. Bug 1: QWEN4EXP persistent scratch omits INT4 d_tma_slots (~5.25 MiB) and rope_hi
+    //    (1 MiB @ 1M), accurately accounts QSA tail states + PLE conv state/stage, and NEVER trips
+    //    false WARP_INFEASIBLE_PERSISTENT_SCRATCH across B=1,4,8,16 at 1M ctx (INT8 & NVFP4).
+    {
+        ModelFootprintSpec q4_no_moe = q4;
+        q4_no_moe.moe = MoeSpec{};
+        const uint64_t pers_with_moe = MemoryGovernorCore::estimate_persistent_scratch_bytes(
+            q4, 1U, 1048576U, 512U, 64U, WARP_KV_CODEC_INT8);
+        const uint64_t pers_no_moe = MemoryGovernorCore::estimate_persistent_scratch_bytes(
+            q4_no_moe, 1U, 1048576U, 512U, 64U, WARP_KV_CODEC_INT8);
+        // NVFP4_PLANES MoE metadata only: d_expert_slot (40960) + d_online_counts (40960) +
+        // d_stream_ptrs[2] (4096) = 86,016 B (NO 5.25 MiB INT4 d_tma_slots!).
+        EXPECT_EQ(pers_with_moe - pers_no_moe, 86016ULL);
+
+        // Verify PLE conv_state + conv_stage delta matches libwarp_ple_host.a bit-for-bit.
+        ModelFootprintSpec q4_no_ple = q4;
+        q4_no_ple.ple = PleSpec{};
+        const uint64_t pers_no_ple = MemoryGovernorCore::estimate_persistent_scratch_bytes(
+            q4_no_ple, 4U, 1048576U, 512U, 64U, WARP_KV_CODEC_INT8);
+        const uint64_t pers_with_ple = MemoryGovernorCore::estimate_persistent_scratch_bytes(
+            q4, 4U, 1048576U, 512U, 64U, WARP_KV_CODEC_INT8);
+        ple::PleConfig ple_cfg{};
+        const uint64_t expected_ple_delta =
+            ple::compute_ple_conv_state_bytes(ple_cfg, 4U) +
+            ple::compute_ple_conv_stage_bytes(ple_cfg, 4U, ple::kPleMaxSpecWindow);
+        EXPECT_EQ(pers_with_ple - pers_no_ple, expected_ple_delta);
+
+        // Verify QSA tail state delta matches libwarp_qsa_host.a bit-for-bit (via 1-block ctx=1).
+        qsa::QsaConfig qsa_cfg{};
+        qsa_cfg.kv_codec = qsa::QsaKvCodec::Int8;
+        const uint64_t expected_qsa_tail_b4 =
+            qsa::compute_qsa_tail_state_bytes(qsa_cfg, 4U, 10U, qsa::kQsaMaxSpecWindow);
+        EXPECT_EQ(expected_qsa_tail_b4, 4ULL * 10ULL * 11008ULL);
+
+        // Verify 1M ctx across B={1, 4, 8, 16} for BOTH INT8 (56 tok/blk) and NVFP4+FWHT256
+        // (96 tok/blk) on 96 GB GPU AND ample-VRAM budget: zero false PERSISTENT_SCRATCH!
+        const BudgetSnapshot b96 = make_budget(94000ULL, 1376ULL, 128ULL, 64ULL, 128ULL);
+        const BudgetSnapshot b256 = make_budget(250000ULL, 1376ULL, 256ULL, 128ULL, 256ULL);
+        for (const uint32_t batch : {1U, 4U, 8U, 16U}) {
+            for (const warp_kv_codec_t codec :
+                 {WARP_KV_CODEC_INT8, WARP_KV_CODEC_NVFP4_FWHT256}) {
+                warp_model_config_t cfg{};
+                cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+                cfg.max_batch = batch;
+                cfg.max_context_tokens = 1048576U;
+                cfg.max_chunk_tokens = 512U;
+                cfg.kv_codec = static_cast<uint32_t>(codec);
+                cfg.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+
+                const warp_feasibility_t f256 =
+                    MemoryGovernorCore::evaluate_feasibility(q4, b256, &cfg);
+                EXPECT_EQ(f256.feasible, 1U)
+                    << "B=" << batch << " codec=" << static_cast<uint32_t>(codec)
+                    << " reason=" << f256.infeasible_reason;
+                EXPECT_EQ(f256.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_NONE));
+
+                const warp_feasibility_t f96 =
+                    MemoryGovernorCore::evaluate_feasibility(q4, b96, &cfg);
+                EXPECT_NE(f96.infeasible_reason,
+                          static_cast<uint32_t>(WARP_INFEASIBLE_PERSISTENT_SCRATCH))
+                    << "B=" << batch << " codec=" << static_cast<uint32_t>(codec);
+                EXPECT_EQ(f96.max_achievable_context_tokens,
+                          binary_search_reference_solver(q4, b96, cfg, f96.recommended_kv_codec))
+                    << "B=" << batch << " codec=" << static_cast<uint32_t>(codec);
+            }
+        }
+
+        // On 96 GB GPU @ B=8, 1M ctx, AUTO must cleanly fall through INT8 (113 GiB VRAM) ->
+        // NVFP4_FWHT256 (75 GiB VRAM) and succeed!
+        warp_model_config_t auto_b8{};
+        auto_b8.struct_size = static_cast<uint32_t>(sizeof(auto_b8));
+        auto_b8.max_batch = 8U;
+        auto_b8.max_context_tokens = 1048576U;
+        auto_b8.kv_codec = WARP_KV_CODEC_AUTO;
+        auto_b8.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+        const warp_feasibility_t f_auto_b8 =
+            MemoryGovernorCore::evaluate_feasibility(q4, b96, &auto_b8);
+        EXPECT_EQ(f_auto_b8.feasible, 1U);
+        EXPECT_EQ(f_auto_b8.recommended_kv_codec,
+                  static_cast<uint32_t>(WARP_KV_CODEC_NVFP4_FWHT256));
+
+        // Strict monotonic explicit cap: passing an explicit 8 MiB cap MUST reject a > 8 MiB
+        // QWEN4EXP config (zero arch-specific override).
+        BudgetSnapshot explicit_8m = b256;
+        explicit_8m.persistent_scratch_capacity_bytes = 8ULL * kMiB;
+        warp_model_config_t int8_b16{};
+        int8_b16.struct_size = static_cast<uint32_t>(sizeof(int8_b16));
+        int8_b16.max_batch = 16U;
+        int8_b16.max_context_tokens = 1048576U;
+        int8_b16.kv_codec = WARP_KV_CODEC_INT8;
+        int8_b16.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+        EXPECT_GT(MemoryGovernorCore::estimate_persistent_scratch_bytes(
+                      q4, 16U, 1048576U, 512U, 64U, WARP_KV_CODEC_INT8),
+                  8ULL * kMiB);
+        const warp_feasibility_t f_8m =
+            MemoryGovernorCore::evaluate_feasibility(q4, explicit_8m, &int8_b16);
+        EXPECT_EQ(f_8m.feasible, 0U);
+        EXPECT_EQ(f_8m.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_PERSISTENT_SCRATCH));
+    }
+
+    // 2. Bug 2: qwen_vit vision_config borrow pages support up to 680 pages (exact 456 pages for
+    //    production Qwen4-35B-A3B QwenViT), while Gemma 4 remains capped at 180 pages.
+    {
+        const nlohmann::json qwen_vis_meta = {
+            {"arch", "qwen4_moe"},
+            {"pipeline", "A"},
+            {"embed_placement", "pinned_ram"},
+            {"capabilities", {{"chat", true}, {"vision", true}, {"moe", true}, {"ple", true}}},
+            {"hf_config",
+             {
+                 {"model_type", "qwen4_moe"},
+                 {"text_config",
+                  {
+                      {"vocab_size", 248320},
+                      {"hidden_size", 2048},
+                      {"num_hidden_layers", 40},
+                      {"num_attention_heads", 16},
+                      {"num_key_value_heads", 2},
+                      {"head_dim", 256},
+                      {"max_position_embeddings", 1048576},
+                  }},
+             }},
+            {"footprint", {{"dense", 4096}, {"vision", 893145088ULL}}},
+            {"vision_config",
+             {
+                 {"vision_arch", "qwen_vit"},
+                 {"num_layers", 27U},
+                 {"hidden_size", 1152U},
+                 {"num_heads", 16U},
+                 {"head_dim", 72U},
+                 {"intermediate_size", 4304U},
+                 {"out_hidden_size", 2048U},
+                 {"patch_size", 16U},
+                 {"spatial_merge_size", 2U},
+                 {"temporal_patch_size", 2U},
+                 {"num_position_embeddings", 2304U},
+                 {"longest_edge", 16777216ULL},
+                 {"non_layer_bytes", 8849664ULL},
+                 {"max_layer_bytes", 30479104ULL},
+                 {"merger_offset", 831785472ULL},
+                 {"merger_bytes", 61359616ULL},
+             }},
+        };
+
+        // Computed fallback without explicit encoder_borrow_pages -> exact 456 pages!
+        const auto parsed_calc = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::QWEN4EXP), qwen_vis_meta.dump());
+        ASSERT_TRUE(parsed_calc.ok()) << parsed_calc.error;
+        EXPECT_EQ(parsed_calc.value->vision.bytes, round_up_u64(893145088ULL, kVmmPageBytes));
+        EXPECT_EQ(parsed_calc.value->vision.encoder_borrow_pages, 456U);
+
+        // Explicit encoder_borrow_pages honored up to 680 and clamped above 680.
+        nlohmann::json explicit_meta = qwen_vis_meta;
+        explicit_meta["vision_config"]["encoder_borrow_pages"] = 512U;
+        const auto parsed_512 = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::QWEN4EXP), explicit_meta.dump());
+        ASSERT_TRUE(parsed_512.ok()) << parsed_512.error;
+        EXPECT_EQ(parsed_512.value->vision.encoder_borrow_pages, 512U);
+
+        explicit_meta["vision_config"]["encoder_borrow_pages"] = 999U;
+        const auto parsed_clamped = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::QWEN4EXP), explicit_meta.dump());
+        ASSERT_TRUE(parsed_clamped.ok()) << parsed_clamped.error;
+        EXPECT_EQ(parsed_clamped.value->vision.encoder_borrow_pages, 680U);
+
+        // Overflow guard: near-UINT64_MAX head_dim in qwen_vit clamps cleanly to 680 pages.
+        nlohmann::json overflow_hd_meta = qwen_vis_meta;
+        overflow_hd_meta["vision_config"]["head_dim"] =
+            std::numeric_limits<uint64_t>::max() - 4ULL;
+        const auto parsed_ov = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::QWEN4EXP), overflow_hd_meta.dump());
+        ASSERT_TRUE(parsed_ov.ok()) << parsed_ov.error;
+        EXPECT_EQ(parsed_ov.value->vision.encoder_borrow_pages, 680U);
+
+        // Gemma 4 vision borrow pages remain clamped at 180 even with encoder_borrow_pages = 500
+        // or huge activation dimensions.
+        const nlohmann::json gemma_huge_vis_meta = {
+            {"arch", "gemma4"},
+            {"pipeline", "A"},
+            {"embed_placement", "vram"},
+            {"capabilities", {{"chat", true}, {"vision", true}, {"moe", true}}},
+            {"hf_config",
+             {
+                 {"model_type", "gemma4"},
+                 {"vocab_size", 262144},
+                 {"hidden_size", 2816},
+                 {"num_hidden_layers", 30},
+                 {"num_attention_heads", 16},
+                 {"num_key_value_heads", 8},
+                 {"head_dim", 256},
+                 {"max_position_embeddings", 262144},
+             }},
+            {"footprint", {{"dense", 4096}, {"vision", 1145594880ULL}}},
+            {"vision_config",
+             {
+                 {"num_layers", 27U},
+                 {"hidden_size", 65536U},
+                 {"intermediate_size", 131072U},
+                 {"pooling_kernel_size", 4U},
+                 {"max_soft_tokens", 100000U},
+                 {"non_layer_bytes", 512ULL * kMiB},
+                 {"max_layer_bytes", 512ULL * kMiB},
+                 {"encoder_borrow_pages", 500U},
+             }},
+        };
+        const auto parsed_gemma_huge = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::GEMMA4), gemma_huge_vis_meta.dump());
+        ASSERT_TRUE(parsed_gemma_huge.ok()) << parsed_gemma_huge.error;
+        EXPECT_EQ(parsed_gemma_huge.value->vision.encoder_borrow_pages, 180U);
+    }
+
+    // 3. Bug 3: Safetensors directory inspection for QWEN4EXP routes model.visual.* / visual.*
+    //    into vision_bytes (with 456 borrow pages) while still skipping mtp.*.
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "warp_test_feas_st_qwen4_visual";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        ASSERT_TRUE(std::filesystem::create_directories(tmp_dir, ec));
+
+        const nlohmann::json cfg_json = {
+            {"model_type", "qwen4_moe"},
+            {"text_config",
+             {
+                 {"vocab_size", 248320},
+                 {"hidden_size", 2048},
+                 {"num_hidden_layers", 4},
+                 {"num_attention_heads", 16},
+                 {"num_key_value_heads", 2},
+                 {"head_dim", 256},
+                 {"linear_num_key_heads", 16},
+                 {"linear_num_value_heads", 32},
+                 {"linear_key_head_dim", 128},
+                 {"linear_value_head_dim", 128},
+                 {"linear_conv_kernel_dim", 4},
+                 {"max_position_embeddings", 1048576},
+                 {"layer_types",
+                  {"linear_attention", "linear_attention", "linear_attention", "full_attention"}},
+             }},
+        };
+        {
+            std::ofstream ofs(tmp_dir / "config.json");
+            ofs << cfg_json.dump(2);
+        }
+        write_minimal_safetensors(tmp_dir / "model.safetensors",
+                                  {
+                                      {"model.language_model.embed_tokens.weight", 8192ULL},
+                                      {"model.language_model.layers.0.weight", 65536ULL},
+                                      {"model.visual.patch_embed.proj.weight", 131072ULL},
+                                      {"visual.pos_embed.weight", 65536ULL},
+                                      {"mtp.fc_hidden.weight", 32768ULL},
+                                      {"model.mtp.norm.weight", 32768ULL},
+                                  });
+
+        const auto res = ModelFootprintSpec::from_path(tmp_dir);
+        std::filesystem::remove_all(tmp_dir, ec);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->arch_id, static_cast<uint32_t>(WarpArchId::QWEN4EXP));
+        EXPECT_EQ(res.value->vision.bytes, kVmmPageBytes);
+        EXPECT_EQ(res.value->vision.encoder_borrow_pages, 456U);
+        EXPECT_EQ(res.value->weights.vram_bytes, kVmmPageBytes);
+        EXPECT_EQ(res.value->weights.pinned_embed_bytes, 8192ULL);
+    }
+
+    // 4. Regression: qwen3_5 Safetensors inspection still skips visual.* and model.visual.*.
+    {
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "warp_test_feas_st_qwen35_skip_visual";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        ASSERT_TRUE(std::filesystem::create_directories(tmp_dir, ec));
+
+        const nlohmann::json cfg_json = {
+            {"model_type", "qwen3_5"},
+            {"text_config",
+             {
+                 {"vocab_size", 248320},
+                 {"hidden_size", 2560},
+                 {"num_hidden_layers", 4},
+                 {"num_attention_heads", 16},
+                 {"num_key_value_heads", 4},
+                 {"head_dim", 256},
+                 {"full_attention_interval", 4},
+                 {"linear_num_key_heads", 16},
+                 {"linear_num_value_heads", 32},
+                 {"linear_key_head_dim", 128},
+                 {"linear_value_head_dim", 128},
+                 {"linear_conv_kernel_dim", 4},
+                 {"max_position_embeddings", 262144},
+             }},
+        };
+        {
+            std::ofstream ofs(tmp_dir / "config.json");
+            ofs << cfg_json.dump(2);
+        }
+        write_minimal_safetensors(tmp_dir / "model.safetensors",
+                                  {
+                                      {"model.language_model.embed_tokens.weight", 8192ULL},
+                                      {"model.language_model.layers.0.weight", 65536ULL},
+                                      {"model.visual.patch_embed.proj.weight", 131072ULL},
+                                      {"visual.pos_embed.weight", 65536ULL},
+                                  });
+
+        const auto res = ModelFootprintSpec::from_path(tmp_dir);
+        std::filesystem::remove_all(tmp_dir, ec);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->arch_id, static_cast<uint32_t>(WarpArchId::QWEN3_5));
+        EXPECT_EQ(res.value->vision.bytes, 0ULL);
+        EXPECT_EQ(res.value->vision.encoder_borrow_pages, 0U);
+        EXPECT_EQ(res.value->weights.vram_bytes, kVmmPageBytes);
     }
 }
 

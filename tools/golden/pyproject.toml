@@ -21,6 +21,7 @@ hf = [
     "torch",
     "transformers",
     "torchaudio",
+    "tiktoken",
 ]
 
 [project.scripts]

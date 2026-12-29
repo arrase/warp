@@ -557,10 +557,22 @@ void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry
 }
 
 struct VerifiedVisionMeta {
+    std::string vision_arch = "gemma4_vit";
     uint64_t num_layers = 0ULL;
+    uint64_t hidden_size = 0ULL;
+    uint64_t intermediate_size = 0ULL;
+    uint64_t out_hidden_size = 0ULL;
+    uint64_t in_channels = 3ULL;
+    uint64_t patch_size = 0ULL;
+    uint64_t spatial_merge_size = 0ULL;
+    uint64_t temporal_patch_size = 0ULL;
+    uint64_t num_position_embeddings = 0ULL;
     uint64_t non_layer_bytes = 0ULL;
     uint64_t position_embedding_size = 0ULL;
     bool standardize = false;
+    uint64_t merger_offset = 0ULL;
+    uint64_t merger_bytes = 0ULL;
+    uint32_t encoder_borrow_pages = 0U;
     std::vector<uint64_t> layer_offsets;
     std::vector<uint64_t> layer_sizes;
 };
@@ -1057,9 +1069,216 @@ bool verify_meta_vision_config_scalars(const nlohmann::json& vc, std::vector<std
     return dims_ok && std_ok && fused_ok;
 }
 
+[[nodiscard]] bool is_positive_perfect_square_u64(uint64_t n) noexcept {
+    if (n == 0ULL) {
+        return false;
+    }
+    uint64_t lo = 1ULL;
+    uint64_t hi = std::min<uint64_t>(n, 4294967295ULL);
+    while (lo <= hi) {
+        const uint64_t mid = lo + ((hi - lo) / 2ULL);
+        const uint64_t sq = mid * mid;
+        if (sq == n) {
+            return true;
+        }
+        if (sq < n) {
+            lo = mid + 1ULL;
+        } else {
+            hi = mid - 1ULL;
+        }
+    }
+    return false;
+}
+
+bool verify_meta_qwen_vit_scalars(const nlohmann::json& vc, std::vector<std::string>& errors) {
+    constexpr std::array<std::string_view, 15> kPosU64Keys = {
+        "num_layers",        "hidden_size",        "num_heads",
+        "head_dim",          "intermediate_size",  "out_hidden_size",
+        "patch_size",        "spatial_merge_size", "temporal_patch_size",
+        "num_position_embeddings", "non_layer_bytes", "max_layer_bytes",
+        "merger_offset",     "merger_bytes",       "encoder_borrow_pages",
+    };
+    bool ok = true;
+    for (const std::string_view key : kPosU64Keys) {
+        if (!has_valid_u64(vc, key, true)) {
+            errors.push_back(
+                std::format("meta section vision_config.{} must be a positive integer", key));
+            ok = false;
+        }
+    }
+    if (const auto ch_it = vc.find("in_channels");
+        ch_it != vc.end() && !ch_it->is_null() && !has_valid_u64(vc, "in_channels", true)) {
+        errors.emplace_back("meta section vision_config.in_channels must be a positive integer");
+        ok = false;
+    }
+    if (const auto rt_it = vc.find("rope_theta");
+        rt_it != vc.end() && !rt_it->is_null() && !has_valid_positive_f64(vc, "rope_theta")) {
+        errors.emplace_back(
+            "meta section vision_config.rope_theta must be a finite positive number");
+        ok = false;
+    }
+    uint64_t shortest_edge = 0ULL;
+    uint64_t longest_edge = 0ULL;
+    bool has_short = false;
+    bool has_long = false;
+    if (const auto it = vc.find("shortest_edge"); it != vc.end() && !it->is_null()) {
+        if (!parse_u64(*it, shortest_edge) || shortest_edge == 0ULL) {
+            errors.emplace_back(
+                "meta section vision_config.shortest_edge must be a positive integer");
+            ok = false;
+        } else {
+            has_short = true;
+        }
+    }
+    if (const auto it = vc.find("longest_edge"); it != vc.end() && !it->is_null()) {
+        if (!parse_u64(*it, longest_edge) || longest_edge == 0ULL) {
+            errors.emplace_back(
+                "meta section vision_config.longest_edge must be a positive integer");
+            ok = false;
+        } else {
+            has_long = true;
+        }
+    }
+    if (has_short && has_long && shortest_edge > longest_edge) {
+        errors.emplace_back(
+            "meta section vision_config.shortest_edge must be <= vision_config.longest_edge");
+        ok = false;
+    }
+    for (const std::string_view key :
+         {"vision_start_token_id", "vision_end_token_id", "image_token_id"}) {
+        if (const auto it = vc.find(key);
+            it != vc.end() && !it->is_null() && !has_valid_u64(vc, key, false)) {
+            errors.push_back(
+                std::format("meta section vision_config.{} must be a non-negative integer", key));
+            ok = false;
+        }
+    }
+    if (!ok) {
+        return false;
+    }
+
+    uint64_t hidden_size = 0ULL;
+    uint64_t num_heads = 0ULL;
+    uint64_t head_dim = 0ULL;
+    uint64_t num_pos_emb = 0ULL;
+    uint64_t borrow_pages = 0ULL;
+    (void)parse_u64(vc.at("hidden_size"), hidden_size);
+    (void)parse_u64(vc.at("num_heads"), num_heads);
+    (void)parse_u64(vc.at("head_dim"), head_dim);
+    (void)parse_u64(vc.at("num_position_embeddings"), num_pos_emb);
+    (void)parse_u64(vc.at("encoder_borrow_pages"), borrow_pages);
+    uint64_t expected_hidden = 0ULL;
+    if (!checked_mul_u64(num_heads, head_dim, expected_hidden) || expected_hidden != hidden_size ||
+        (head_dim % 4ULL) != 0ULL) {
+        errors.emplace_back(
+            "meta section vision_config requires num_heads * head_dim == hidden_size and "
+            "head_dim % 4 == 0");
+        return false;
+    }
+    if (!is_positive_perfect_square_u64(num_pos_emb)) {
+        errors.push_back(std::format(
+            "meta section vision_config.num_position_embeddings ({}) must be a positive perfect "
+            "square",
+            num_pos_emb));
+        return false;
+    }
+    if (borrow_pages > std::numeric_limits<uint32_t>::max()) {
+        errors.emplace_back("meta section vision_config.encoder_borrow_pages exceeds uint32");
+        return false;
+    }
+    return true;
+}
+
+void verify_meta_qwen_vit(const nlohmann::json& vc, const SectionEntry& vision_sec,
+                          std::optional<VerifiedVisionMeta>& out_vision_meta,
+                          std::vector<std::string>& errors) {
+    if (!verify_meta_qwen_vit_scalars(vc, errors)) {
+        return;
+    }
+
+    uint64_t num_layers = 0ULL;
+    uint64_t hidden_size = 0ULL;
+    uint64_t intermediate_size = 0ULL;
+    uint64_t out_hidden_size = 0ULL;
+    uint64_t in_channels = 3ULL;
+    uint64_t patch_size = 0ULL;
+    uint64_t spatial_merge_size = 0ULL;
+    uint64_t temporal_patch_size = 0ULL;
+    uint64_t num_position_embeddings = 0ULL;
+    uint64_t non_layer_bytes = 0ULL;
+    uint64_t max_layer_bytes = 0ULL;
+    uint64_t merger_offset = 0ULL;
+    uint64_t merger_bytes = 0ULL;
+    uint64_t borrow_pages = 0ULL;
+    (void)parse_u64(vc.at("num_layers"), num_layers);
+    (void)parse_u64(vc.at("hidden_size"), hidden_size);
+    (void)parse_u64(vc.at("intermediate_size"), intermediate_size);
+    (void)parse_u64(vc.at("out_hidden_size"), out_hidden_size);
+    if (const auto ch_it = vc.find("in_channels"); ch_it != vc.end() && !ch_it->is_null()) {
+        (void)parse_u64(*ch_it, in_channels);
+    }
+    (void)parse_u64(vc.at("patch_size"), patch_size);
+    (void)parse_u64(vc.at("spatial_merge_size"), spatial_merge_size);
+    (void)parse_u64(vc.at("temporal_patch_size"), temporal_patch_size);
+    (void)parse_u64(vc.at("num_position_embeddings"), num_position_embeddings);
+    (void)parse_u64(vc.at("non_layer_bytes"), non_layer_bytes);
+    (void)parse_u64(vc.at("max_layer_bytes"), max_layer_bytes);
+    (void)parse_u64(vc.at("merger_offset"), merger_offset);
+    (void)parse_u64(vc.at("merger_bytes"), merger_bytes);
+    (void)parse_u64(vc.at("encoder_borrow_pages"), borrow_pages);
+
+    if ((non_layer_bytes % kWarpPlaneAlign) != 0ULL || non_layer_bytes > vision_sec.size) {
+        errors.push_back(std::format(
+            "meta section vision_config.non_layer_bytes ({}) must be 256-byte aligned and <= "
+            "vision section size ({})",
+            non_layer_bytes, vision_sec.size));
+        return;
+    }
+
+    VerifiedVisionMeta parsed;
+    parsed.vision_arch = "qwen_vit";
+    parsed.num_layers = num_layers;
+    parsed.hidden_size = hidden_size;
+    parsed.intermediate_size = intermediate_size;
+    parsed.out_hidden_size = out_hidden_size;
+    parsed.in_channels = in_channels;
+    parsed.patch_size = patch_size;
+    parsed.spatial_merge_size = spatial_merge_size;
+    parsed.temporal_patch_size = temporal_patch_size;
+    parsed.num_position_embeddings = num_position_embeddings;
+    parsed.non_layer_bytes = non_layer_bytes;
+    parsed.merger_offset = merger_offset;
+    parsed.merger_bytes = merger_bytes;
+    parsed.encoder_borrow_pages = static_cast<uint32_t>(borrow_pages);
+
+    const size_t prev_err_count = errors.size();
+    verify_meta_vision_slabs(vc, vision_sec.size, num_layers, non_layer_bytes, max_layer_bytes,
+                             parsed, errors);
+    if (errors.size() != prev_err_count) {
+        return;
+    }
+
+    const uint64_t last_layer_end = parsed.layer_offsets.back() + parsed.layer_sizes.back();
+    if ((merger_offset % kWarpPlaneAlign) != 0ULL || (merger_bytes % kWarpPlaneAlign) != 0ULL) {
+        errors.emplace_back(
+            "meta section vision_config merger_offset/merger_bytes must be 256-byte aligned");
+        return;
+    }
+    if (merger_offset < last_layer_end || merger_offset > vision_sec.size ||
+        merger_bytes > vision_sec.size - merger_offset) {
+        errors.push_back(std::format(
+            "meta section vision_config merger slab [{}, {}) is out of bounds or overlapping "
+            "(last layer end {}, section size {})",
+            merger_offset, merger_offset + merger_bytes, last_layer_end, vision_sec.size));
+        return;
+    }
+    out_vision_meta = std::move(parsed);
+}
+
 // Validates optional vision/audio metadata against 'vision'/'audio' or
 // 'gemma4_unified' (UnifiedEmbedder), rejecting files that mix them.
-void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+void verify_meta_vision(const nlohmann::json& doc, uint32_t arch_id,
+                        std::span<const SectionEntry> active_sections,
                         std::optional<VerifiedVisionMeta>& out_vision_meta,
                         std::optional<VerifiedAudioMeta>& out_audio_meta,
                         std::optional<VerifiedGemma4UnifiedMeta>& out_unified_meta,
@@ -1099,6 +1318,33 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
     }
     const nlohmann::json& vc = *vc_it;
 
+    std::string vision_arch = "gemma4_vit";
+    if (const auto va_it = vc.find("vision_arch"); va_it != vc.end() && !va_it->is_null()) {
+        if (!va_it->is_string()) {
+            errors.emplace_back("meta section vision_config.vision_arch must be a string");
+            return;
+        }
+        vision_arch = va_it->get<std::string>();
+    }
+
+    const bool is_qwen4 = (arch_id == static_cast<uint32_t>(WarpArchId::QWEN4EXP));
+    if (is_qwen4) {
+        if (vision_arch != "qwen_vit") {
+            errors.push_back(std::format(
+                "meta section vision_config.vision_arch '{}' must be 'qwen_vit' for arch '{}'",
+                vision_arch, warp_arch_name(WarpArchId::QWEN4EXP)));
+            return;
+        }
+        verify_meta_qwen_vit(vc, *vision_sec, out_vision_meta, errors);
+        return;
+    }
+    if (vision_arch != "gemma4_vit") {
+        errors.push_back(
+            std::format("meta section vision_config.vision_arch '{}' is unsupported for arch '{}'",
+                        vision_arch, warp_arch_name(static_cast<WarpArchId>(arch_id))));
+        return;
+    }
+
     bool standardize = false;
     if (!verify_meta_vision_config_scalars(vc, errors, standardize)) {
         return;
@@ -1128,6 +1374,7 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
     }
 
     VerifiedVisionMeta parsed;
+    parsed.vision_arch = "gemma4_vit";
     parsed.num_layers = num_layers;
     parsed.non_layer_bytes = non_layer_bytes;
     parsed.position_embedding_size = pos_emb_size;
@@ -1352,7 +1599,7 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
     verify_meta_tokenizer(doc, active_sections, errors);
     verify_meta_embed_and_readout(doc, active_sections, out_meta.readout_code_count, errors);
     verify_meta_drafter(doc, active_sections, errors);
-    verify_meta_vision(doc, active_sections, out_meta.vision_meta, out_meta.audio_meta,
+    verify_meta_vision(doc, arch_id, active_sections, out_meta.vision_meta, out_meta.audio_meta,
                        out_meta.unified_meta, errors);
     verify_meta_ple(doc, active_sections, out_meta.ple_meta, errors);
     const auto fp_it = doc.find("footprint");
@@ -1862,8 +2109,120 @@ void verify_drafter_mtp_section(std::span<const SectionEntry> active_sections,
     }
 }
 
+void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const VerifiedVisionMeta& vm,
+                                      size_t actual_tensor_count,
+                                      std::vector<std::string>& errors) {
+    uint64_t qkv_rows = 0ULL;
+    uint64_t merge_area = 0ULL;
+    uint64_t merged_hidden = 0ULL;
+    if (!checked_mul_u64(vm.hidden_size, 3ULL, qkv_rows) ||
+        !checked_mul_u64(vm.spatial_merge_size, vm.spatial_merge_size, merge_area) ||
+        !checked_mul_u64(vm.hidden_size, merge_area, merged_hidden)) {
+        errors.emplace_back("meta section vision_config qwen_vit derived dimensions overflow");
+        return;
+    }
+
+    auto require_tensor = [&](std::string_view name, uint64_t range_lo, uint64_t range_hi,
+                              std::span<const uint64_t> expected_shape) {
+        const WarpTensorDesc* desc = index.find(name);
+        if (desc == nullptr || desc->section != kSectionVision) {
+            errors.push_back(std::format("vision section is missing required tensor '{}'", name));
+            return;
+        }
+        if (desc->data_offset < range_lo || desc->data_offset > range_hi ||
+            desc->data_size > range_hi - desc->data_offset) {
+            errors.push_back(std::format(
+                "vision tensor '{}' (offset {}, size {}) lies outside expected slab [{}, {})", name,
+                desc->data_offset, desc->data_size, range_lo, range_hi));
+        }
+        if (!desc->fused_slices.empty()) {
+            errors.push_back(
+                std::format("vision tensor '{}' must not have fused_slices", desc->name));
+        }
+        if (!std::ranges::equal(desc->shape, expected_shape)) {
+            errors.push_back(std::format(
+                "vision tensor '{}' shape does not match qwen_vit vision_config", desc->name));
+        }
+    };
+
+    const std::array<uint64_t, 5> patch_w_shape{
+        vm.hidden_size, vm.in_channels, vm.temporal_patch_size, vm.patch_size, vm.patch_size,
+    };
+    const std::array<uint64_t, 1> hidden_1d{vm.hidden_size};
+    const std::array<uint64_t, 2> pos_shape{vm.num_position_embeddings, vm.hidden_size};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 3> kNonLayerSpecs{{
+        {"model.visual.patch_embed.proj.weight", patch_w_shape},
+        {"model.visual.patch_embed.proj.bias", hidden_1d},
+        {"model.visual.pos_embed.weight", pos_shape},
+    }};
+    for (const auto& [name, shape] : kNonLayerSpecs) {
+        require_tensor(name, 0ULL, vm.non_layer_bytes, shape);
+    }
+
+    const std::array<uint64_t, 2> qkv_w{qkv_rows, vm.hidden_size};
+    const std::array<uint64_t, 1> qkv_b{qkv_rows};
+    const std::array<uint64_t, 2> proj_w{vm.hidden_size, vm.hidden_size};
+    const std::array<uint64_t, 2> fc1_w{vm.intermediate_size, vm.hidden_size};
+    const std::array<uint64_t, 1> fc1_b{vm.intermediate_size};
+    const std::array<uint64_t, 2> fc2_w{vm.hidden_size, vm.intermediate_size};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 12> kBlockSpecs{{
+        {"norm1.weight", hidden_1d},
+        {"norm1.bias", hidden_1d},
+        {"attn.qkv.weight", qkv_w},
+        {"attn.qkv.bias", qkv_b},
+        {"attn.proj.weight", proj_w},
+        {"attn.proj.bias", hidden_1d},
+        {"norm2.weight", hidden_1d},
+        {"norm2.bias", hidden_1d},
+        {"mlp.linear_fc1.weight", fc1_w},
+        {"mlp.linear_fc1.bias", fc1_b},
+        {"mlp.linear_fc2.weight", fc2_w},
+        {"mlp.linear_fc2.bias", hidden_1d},
+    }};
+    for (uint64_t l = 0ULL; l < vm.num_layers; ++l) {
+        const uint64_t lo = vm.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t hi = lo + vm.layer_sizes[static_cast<size_t>(l)];
+        const std::string p = std::format("model.visual.blocks.{}.", l);
+        for (const auto& [suffix, shape] : kBlockSpecs) {
+            require_tensor(p + std::string(suffix), lo, hi, shape);
+        }
+    }
+
+    const std::array<uint64_t, 2> merger_fc1_w{merged_hidden, merged_hidden};
+    const std::array<uint64_t, 1> merger_fc1_b{merged_hidden};
+    const std::array<uint64_t, 2> merger_fc2_w{vm.out_hidden_size, merged_hidden};
+    const std::array<uint64_t, 1> merger_fc2_b{vm.out_hidden_size};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 6> kMergerSpecs{{
+        {"model.visual.merger.norm.weight", hidden_1d},
+        {"model.visual.merger.norm.bias", hidden_1d},
+        {"model.visual.merger.linear_fc1.weight", merger_fc1_w},
+        {"model.visual.merger.linear_fc1.bias", merger_fc1_b},
+        {"model.visual.merger.linear_fc2.weight", merger_fc2_w},
+        {"model.visual.merger.linear_fc2.bias", merger_fc2_b},
+    }};
+    const uint64_t merger_hi = vm.merger_offset + vm.merger_bytes;
+    for (const auto& [name, shape] : kMergerSpecs) {
+        require_tensor(name, vm.merger_offset, merger_hi, shape);
+    }
+
+    const size_t expected_count =
+        kNonLayerSpecs.size() + (static_cast<size_t>(vm.num_layers) * kBlockSpecs.size()) +
+        kMergerSpecs.size();
+    if (actual_tensor_count != expected_count) {
+        errors.push_back(
+            std::format("vision section tensor count ({}) does not match expected qwen_vit "
+                        "coverage ({})",
+                        actual_tensor_count, expected_count));
+    }
+}
+
 void verify_vision_required_tensors(const WarpTensorIndex& index, const VerifiedVisionMeta& vm,
-                                    std::vector<std::string>& errors) {
+                                    size_t actual_tensor_count, std::vector<std::string>& errors) {
+    if (vm.vision_arch == "qwen_vit") {
+        verify_qwen_vit_required_tensors(index, vm, actual_tensor_count, errors);
+        return;
+    }
+
     auto require_vision_tensor = [&](std::string_view name, uint64_t range_lo, uint64_t range_hi,
                                      size_t expected_fused_slices = 0U) {
         const WarpTensorDesc* desc = index.find(name);
@@ -1975,14 +2334,27 @@ void verify_vision_section(int fd, std::span<const SectionEntry> active_sections
     }
 
     size_t vision_tensor_count = 0U;
+    std::vector<const WarpTensorDesc*> vision_descs;
     for (const WarpTensorDesc& desc : index->tensors) {
         if (desc.section != kSectionVision) {
             continue;
         }
         ++vision_tensor_count;
+        vision_descs.push_back(&desc);
         if (desc.codec != WarpCodec::BF16) {
             errors.push_back(std::format("vision tensor '{}' must have codec BF16 (got '{}')",
                                          desc.name, warp_codec_name(desc.codec)));
+        }
+        if ((desc.data_offset % kWarpPlaneAlign) != 0ULL) {
+            errors.push_back(std::format("vision tensor '{}' offset {} is not 256-byte aligned",
+                                         desc.name, desc.data_offset));
+        }
+        if (desc.data_offset > vision_sec->size ||
+            desc.data_size > vision_sec->size - desc.data_offset) {
+            errors.push_back(
+                std::format("vision tensor '{}' [{}, {}) lies outside vision section size {}",
+                            desc.name, desc.data_offset, desc.data_offset + desc.data_size,
+                            vision_sec->size));
         }
     }
     if (vision_tensor_count == 0U) {
@@ -1990,8 +2362,25 @@ void verify_vision_section(int fd, std::span<const SectionEntry> active_sections
         return;
     }
 
+    std::ranges::sort(vision_descs, [](const WarpTensorDesc* a, const WarpTensorDesc* b) noexcept {
+        return a->data_offset < b->data_offset;
+    });
+    uint64_t prev_end = 0ULL;
+    for (const WarpTensorDesc* desc : vision_descs) {
+        if (desc->data_offset < prev_end) {
+            errors.push_back(std::format(
+                "vision tensor '{}' [{}, {}) overlaps previous tensor ending at {}", desc->name,
+                desc->data_offset, desc->data_offset + desc->data_size, prev_end));
+            break;
+        }
+        if (desc->data_offset <= vision_sec->size &&
+            desc->data_size <= vision_sec->size - desc->data_offset) {
+            prev_end = desc->data_offset + desc->data_size;
+        }
+    }
+
     if (vision_meta.has_value()) {
-        verify_vision_required_tensors(*index, *vision_meta, errors);
+        verify_vision_required_tensors(*index, *vision_meta, vision_tensor_count, errors);
     }
 
     if (full_mode) {

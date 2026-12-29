@@ -49,6 +49,11 @@ constexpr uint32_t kStatelessReadoutBit = 1U << 0U;
 constexpr uint32_t kStatelessQuantizedScalesBit = 1U << 1U;
 constexpr uint32_t kDefaultVisionEncoderBorrowPages = 180U;
 constexpr uint32_t kMaxVisionEncoderBorrowPages = 180U;
+constexpr uint32_t kDefaultQwenVisionEncoderBorrowPages = 456U;
+constexpr uint32_t kMaxQwenVisionEncoderBorrowPages = 680U;
+constexpr uint64_t kDefaultQwenVisLongestEdge = 16777216ULL;
+constexpr uint64_t kQwenVisActChunkPatches = 4096ULL;
+constexpr uint64_t kQwenVisDpAlign = 16ULL;
 constexpr uint32_t kDefaultAudioEncoderBorrowPages = 180U;
 constexpr uint32_t kMaxAudioEncoderBorrowPages = 180U;
 constexpr uint64_t kAutoVisionVramMinKvCushionBytes = 2ULL * kGiB;
@@ -223,9 +228,12 @@ void read_unit_interval_f64(const nlohmann::json& obj, std::string_view key, dou
     return std::filesystem::is_regular_file(path, ec) && !ec;
 }
 
-[[nodiscard]] bool is_visual_or_mtp_tensor(std::string_view name) noexcept {
-    return name.starts_with("visual.") || name.starts_with("model.visual.") ||
-           name.starts_with("mtp.") || name.starts_with("model.mtp.");
+[[nodiscard]] bool is_qwen_visual_tensor(std::string_view name) noexcept {
+    return name.starts_with("visual.") || name.starts_with("model.visual.");
+}
+
+[[nodiscard]] bool is_mtp_tensor(std::string_view name) noexcept {
+    return name.starts_with("mtp.") || name.starts_with("model.mtp.");
 }
 
 [[nodiscard]] bool is_vision_tower_tensor(std::string_view name) noexcept {
@@ -554,16 +562,107 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     return dense_tied_vram + embed_vram;
 }
 
+[[nodiscard]] uint32_t parse_qwen_vision_borrow_pages(const nlohmann::json& vc) {
+    if (uint64_t explicit_pages = 0ULL;
+        read_json_u64(vc, "encoder_borrow_pages", explicit_pages) && explicit_pages > 0ULL) {
+        return static_cast<uint32_t>(std::clamp<uint64_t>(
+            explicit_pages, 1ULL, static_cast<uint64_t>(kMaxQwenVisionEncoderBorrowPages)));
+    }
+
+    uint64_t max_layer_bytes = 0ULL;
+    uint64_t non_layer_bytes = 0ULL;
+    if (!read_json_u64(vc, "max_layer_bytes", max_layer_bytes) || max_layer_bytes == 0ULL ||
+        !read_json_u64(vc, "non_layer_bytes", non_layer_bytes) || non_layer_bytes == 0ULL) {
+        return kDefaultQwenVisionEncoderBorrowPages;
+    }
+
+    uint64_t merger_bytes = 0ULL;
+    (void)read_json_u64(vc, "merger_bytes", merger_bytes);
+    uint64_t two_layers = 0ULL;
+    uint64_t working_bytes = 0ULL;
+    if (!checked_mul_u64(max_layer_bytes, 2ULL, two_layers) ||
+        !checked_add_u64(non_layer_bytes, std::max(two_layers, merger_bytes), working_bytes)) {
+        return kMaxQwenVisionEncoderBorrowPages;
+    }
+
+    uint64_t hidden_size = 0ULL;
+    uint64_t num_heads = 0ULL;
+    uint64_t head_dim = 0ULL;
+    uint64_t intermediate_size = 0ULL;
+    uint64_t patch_size = 0ULL;
+    if (read_json_u64(vc, "hidden_size", hidden_size) && hidden_size > 0ULL &&
+        read_json_u64(vc, "num_heads", num_heads) && num_heads > 0ULL &&
+        read_json_u64(vc, "intermediate_size", intermediate_size) && intermediate_size > 0ULL &&
+        read_json_u64(vc, "patch_size", patch_size) && patch_size > 0ULL) {
+        if (!read_json_u64(vc, "head_dim", head_dim) || head_dim == 0ULL) {
+            head_dim = hidden_size / num_heads;
+        }
+        uint64_t longest_edge = kDefaultQwenVisLongestEdge;
+        if (uint64_t le = 0ULL; read_json_u64(vc, "longest_edge", le) && le > 0ULL) {
+            longest_edge = le;
+        }
+        uint64_t patch_area = 0ULL;
+        if (head_dim > 0ULL && checked_mul_u64(patch_size, patch_size, patch_area) &&
+            patch_area > 0ULL) {
+            if (head_dim > std::numeric_limits<uint64_t>::max() - (kQwenVisDpAlign - 1ULL)) {
+                return kMaxQwenVisionEncoderBorrowPages;
+            }
+            const uint64_t max_patches = std::max<uint64_t>(1ULL, longest_edge / patch_area);
+            const uint64_t dp = round_up_u64(head_dim, kQwenVisDpAlign);
+            const uint64_t m_chunk = std::min<uint64_t>(max_patches, kQwenVisActChunkPatches);
+            uint64_t x_stride = 0ULL;
+            uint64_t qkv_o_stride = 0ULL;
+            uint64_t qkv_c_stride = 0ULL;
+            uint64_t mlp_c_stride = 0ULL;
+            uint64_t x_bytes = 0ULL;
+            uint64_t qkv_o_dp_bytes = 0ULL;
+            uint64_t qkv_chunk_bytes = 0ULL;
+            uint64_t mlp_chunk_bytes = 0ULL;
+            uint64_t act_bytes = 0ULL;
+            if (!checked_mul_u64(hidden_size, 2ULL, x_stride) ||
+                !checked_mul_u64(max_patches, x_stride, x_bytes) ||
+                !checked_mul_u64(num_heads, dp, qkv_o_stride) ||
+                !checked_mul_u64(qkv_o_stride, 8ULL, qkv_o_stride) ||
+                !checked_mul_u64(max_patches, qkv_o_stride, qkv_o_dp_bytes) ||
+                !checked_mul_u64(hidden_size, 6ULL, qkv_c_stride) ||
+                !checked_mul_u64(m_chunk, qkv_c_stride, qkv_chunk_bytes) ||
+                !checked_mul_u64(intermediate_size, 2ULL, mlp_c_stride) ||
+                !checked_mul_u64(m_chunk, mlp_c_stride, mlp_chunk_bytes) ||
+                !checked_add_u64(x_bytes, qkv_o_dp_bytes, act_bytes) ||
+                !checked_add_u64(act_bytes, qkv_chunk_bytes, act_bytes) ||
+                !checked_add_u64(act_bytes, mlp_chunk_bytes, act_bytes) ||
+                !checked_add_u64(working_bytes, act_bytes, working_bytes)) {
+                return kMaxQwenVisionEncoderBorrowPages;
+            }
+        }
+    }
+
+    const uint64_t pages = ceil_div_u64(working_bytes, kVmmPageBytes);
+    return static_cast<uint32_t>(
+        std::clamp<uint64_t>(pages, 1ULL, static_cast<uint64_t>(kMaxQwenVisionEncoderBorrowPages)));
+}
+
 [[nodiscard]] uint32_t parse_vision_encoder_borrow_pages(const nlohmann::json& meta,
-                                                         uint64_t vision_bytes) {
+                                                         uint64_t vision_bytes,
+                                                         uint32_t arch_id) {
     if (vision_bytes == 0ULL) {
         return 0U;
     }
+    const bool is_qwen4_arch = (arch_id == static_cast<uint32_t>(warp::WarpArchId::QWEN4EXP));
     const auto vc_it = meta.find("vision_config");
     if (vc_it == meta.end() || !vc_it->is_object()) {
-        return kDefaultVisionEncoderBorrowPages;
+        return is_qwen4_arch ? kDefaultQwenVisionEncoderBorrowPages
+                             : kDefaultVisionEncoderBorrowPages;
     }
     const nlohmann::json& vc = *vc_it;
+    const auto va_it = vc.find("vision_arch");
+    if (const bool is_qwen_vit =
+            is_qwen4_arch || (va_it != vc.end() && va_it->is_string() &&
+                              va_it->get_ref<const std::string&>() == "qwen_vit");
+        is_qwen_vit) {
+        return parse_qwen_vision_borrow_pages(vc);
+    }
+
     uint64_t max_layer_bytes = 0ULL;
     uint64_t non_layer_bytes = 0ULL;
     if (!read_json_u64(vc, "max_layer_bytes", max_layer_bytes) || max_layer_bytes == 0ULL ||
@@ -767,8 +866,9 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprint
     }
 
     spec.vision.encoder_borrow_pages =
-        spec.vision.always_resident ? 0U
-                                    : parse_vision_encoder_borrow_pages(meta, spec.vision.bytes);
+        spec.vision.always_resident
+            ? 0U
+            : parse_vision_encoder_borrow_pages(meta, spec.vision.bytes, spec.arch_id);
     spec.audio.encoder_borrow_pages = parse_audio_encoder_borrow_pages(meta, spec.audio.bytes);
     spec.weights.host_ram_bytes = fp.host_ram;
     spec.ple.table_bytes = fp.ple;
@@ -1013,6 +1113,52 @@ struct PersistentAndStagingSizes {
     return align_up_u64(raw, kStageFieldAlign);
 }
 
+[[nodiscard]] uint64_t compute_qwen4_qsa_tail_persistent_bytes(const ModelFootprintSpec& spec,
+                                                               uint32_t batch) noexcept {
+    if (spec.kv.global_layers == 0U) {
+        return 0ULL;
+    }
+    qsa::QsaConfig qsa_cfg{};
+    qsa_cfg.num_q_heads = std::max(1U, spec.kv.global_kv_heads);
+    qsa_cfg.num_kv_heads = std::max(1U, spec.kv.global_kv_heads);
+    qsa_cfg.head_dim = (spec.kv.global_head_dim > 0U) ? spec.kv.global_head_dim : qsa_cfg.head_dim;
+    qsa_cfg.indexer_head_dim = (spec.kv.qsa_indexer_head_dim > 0U) ? spec.kv.qsa_indexer_head_dim
+                                                                   : qsa_cfg.indexer_head_dim;
+    qsa_cfg.indexer_compress_ratio = (spec.kv.qsa_indexer_compress_ratio > 0U)
+                                         ? spec.kv.qsa_indexer_compress_ratio
+                                         : qsa::kQsaDefaultCompressRatio;
+    qsa_cfg.indexer_budget = qsa_cfg.indexer_compress_ratio * qsa::kQsaDefaultTopKGroups;
+    const uint32_t raw_rotary = (spec.kv.global_rotary_pairs > 0U)
+                                    ? (spec.kv.global_rotary_pairs * 2U)
+                                    : qsa_cfg.rotary_dim;
+    const uint32_t min_dim = std::min(qsa_cfg.head_dim, qsa_cfg.indexer_head_dim);
+    qsa_cfg.rotary_dim = std::min(raw_rotary, min_dim);
+    qsa_cfg.mrope_section = {qsa_cfg.rotary_dim / 2U, 0U, 0U};
+    qsa_cfg.mrope_interleaved = false;
+    qsa_cfg.kv_codec = qsa::QsaKvCodec::Int8;
+    return align_up_u64(
+        static_cast<uint64_t>(qsa::compute_qsa_tail_state_bytes(
+            qsa_cfg, batch, spec.kv.global_layers, qsa::kQsaMaxSpecWindow)),
+        kStageFieldAlign);
+}
+
+[[nodiscard]] uint64_t compute_qwen4_ple_conv_persistent_bytes(const ModelFootprintSpec& spec,
+                                                               uint32_t batch) noexcept {
+    if (!spec.has_ple()) {
+        return 0ULL;
+    }
+    ple::PleConfig ple_cfg{};
+    if (spec.vocab_size > 0U) {
+        ple_cfg.vocab_size = spec.vocab_size;
+    }
+    if (spec.hidden_size > 0U) {
+        ple_cfg.hidden_size = spec.hidden_size;
+    }
+    return align_up_u64(ple::compute_ple_conv_state_bytes(ple_cfg, batch), kStageFieldAlign) +
+           align_up_u64(ple::compute_ple_conv_stage_bytes(ple_cfg, batch, ple::kPleMaxSpecWindow),
+                        kStageFieldAlign);
+}
+
 [[nodiscard]] PersistentAndStagingSizes
 compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeometry& kv_geom,
                                uint32_t max_batch, uint32_t max_context_tokens,
@@ -1023,6 +1169,7 @@ compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeom
     const uint32_t ctx = std::max(1U, max_context_tokens);
     const uint32_t chunk = std::max(1U, max_chunk_tokens);
     const uint32_t eval_mb = std::max(1U, eval_lm_head_micro_batch);
+    const bool is_qwen4 = (spec.arch_id == static_cast<uint32_t>(warp::WarpArchId::QWEN4EXP));
 
     uint32_t swa_rp = 0U;
     if (spec.kv.swa_layers > 0U) {
@@ -1030,7 +1177,7 @@ compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeom
                                                  : (spec.kv.swa_head_dim / 2U);
     }
     uint32_t global_rp = 0U;
-    if (spec.kv.global_layers > 0U) {
+    if (!is_qwen4 && spec.kv.global_layers > 0U) {
         global_rp = (spec.kv.global_rotary_pairs > 0U) ? spec.kv.global_rotary_pairs
                                                        : (spec.kv.global_head_dim / 2U);
     }
@@ -1131,29 +1278,40 @@ compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeom
 
     uint64_t moe_persistent_bytes = 0ULL;
     if (spec.is_moe() && spec.moe.layers > 0U && spec.moe.num_experts > 0U) {
-        // Match Gemma4_26bWeights persistent MoE metadata in ScopedPersistentScratch:
-        // d_expert_slot + d_online_counts + d_stream_ptrs[2] + d_tma_bank[2] + d_tma_slots.
+        // Match persistent MoE metadata in ScopedPersistentScratch:
+        // d_expert_slot + d_online_counts + d_stream_ptrs[2]; INT4_SYM_G32 MoE (non-QWEN4EXP)
+        // additionally allocates d_tma_bank[2] + d_tma_slots.
         constexpr uint64_t kMoeSlotTmaDescBytes = 512ULL;
         const auto num_experts = static_cast<uint64_t>(spec.moe.num_experts);
         const uint64_t total_experts = static_cast<uint64_t>(spec.moe.layers) * num_experts;
         moe_persistent_bytes =
             align_up_u64(total_experts * sizeof(int32_t), kStageFieldAlign) +
             align_up_u64(total_experts * sizeof(uint32_t), kStageFieldAlign) +
-            align_up_u64(2ULL * num_experts * sizeof(uint64_t), kStageFieldAlign) +
-            align_up_u64(2ULL * num_experts * kMoeSlotTmaDescBytes, kStageFieldAlign) +
-            align_up_u64(total_experts * kMoeSlotTmaDescBytes, kStageFieldAlign);
+            align_up_u64(2ULL * num_experts * sizeof(uint64_t), kStageFieldAlign);
+        if (!is_qwen4) {
+            moe_persistent_bytes +=
+                align_up_u64(2ULL * num_experts * kMoeSlotTmaDescBytes, kStageFieldAlign) +
+                align_up_u64(total_experts * kMoeSlotTmaDescBytes, kStageFieldAlign);
+        }
+    }
+
+    uint64_t qsa_ple_persistent_bytes = 0ULL;
+    if (is_qwen4) {
+        qsa_ple_persistent_bytes = compute_qwen4_qsa_tail_persistent_bytes(spec, batch) +
+                                   compute_qwen4_ple_conv_persistent_bytes(spec, batch);
     }
 
     uint64_t vision_persistent_bytes = 0ULL;
-    if (spec.has_vision()) {
+    if (!is_qwen4 && spec.has_vision()) {
         vision_persistent_bytes = align_up_u64(
             static_cast<uint64_t>(scheduler::kMaxMultimodalSpans) * sizeof(attn::AttnBidirSpan),
             kStageFieldAlign);
     }
 
     const uint64_t fixed_non_stage_persistent =
-        rope_lo + moe_persistent_bytes + vision_persistent_bytes + total_mask_bytes +
-        res_scratch_aligned + samp_scratch_bytes + forced_targets_bytes + forced_outputs_bytes;
+        rope_lo + moe_persistent_bytes + qsa_ple_persistent_bytes + vision_persistent_bytes +
+        total_mask_bytes + res_scratch_aligned + samp_scratch_bytes + forced_targets_bytes +
+        forced_outputs_bytes;
     out.stage_fixed_bytes = stage_before_global;
     out.persistent_fixed_bytes = fixed_non_stage_persistent + stage_before_global;
     out.persistent_scratch_bytes = fixed_non_stage_persistent + rope_hi + stage_total;
@@ -1241,9 +1399,10 @@ struct ActiveEvalParams {
     res.vram_deficit = sat_sub_u64(res.vram_total_required, p.vram_available);
     res.vram_ok = (res.vram_deficit == 0ULL);
 
-    res.persistent_ok = (p.budget.persistent_scratch_capacity_bytes == 0ULL) ||
-                        ((p.budget.persistent_scratch_used_bytes + res.persistent_scratch_bytes) <=
-                         p.budget.persistent_scratch_capacity_bytes);
+    const uint64_t pers_cap = p.budget.persistent_scratch_capacity_bytes;
+    res.persistent_ok =
+        (pers_cap == 0ULL) ||
+        ((p.budget.persistent_scratch_used_bytes + res.persistent_scratch_bytes) <= pers_cap);
 
     if (p.budget.host.pinned_budget_bytes > 0ULL) {
         const uint64_t total_pinned =
@@ -1319,12 +1478,12 @@ struct ActiveEvalParams {
 [[nodiscard]] uint32_t solve_scratch_ctx_upper_bound(const ActiveEvalParams& p,
                                                      const PersistentAndStagingSizes& ps1,
                                                      uint32_t native_ctx) noexcept {
-    if (p.budget.persistent_scratch_capacity_bytes == 0ULL) {
+    const uint64_t pers_cap = p.budget.persistent_scratch_capacity_bytes;
+    if (pers_cap == 0ULL) {
         return native_ctx;
     }
     const uint64_t avail_pers =
-        sat_sub_u64(p.budget.persistent_scratch_capacity_bytes,
-                    p.budget.persistent_scratch_used_bytes + ps1.persistent_fixed_bytes);
+        sat_sub_u64(pers_cap, p.budget.persistent_scratch_used_bytes + ps1.persistent_fixed_bytes);
     const uint64_t rope_bytes_per_hi_row =
         static_cast<uint64_t>(ps1.swa_rotary_pairs + ps1.global_rotary_pairs) * 2ULL *
         sizeof(float);
@@ -1923,10 +2082,10 @@ void evaluate_ram_parked_feasibility(const ModelFootprintSpec& spec, const Budge
         budget.vram_reserved_runtime_overhead_bytes + out.vram_mmu_overhead_bytes;
     out.vram_deficit_bytes = sat_sub_u64(out.vram_total_required_bytes, avail.vram_avail_with_park);
 
+    const uint64_t pers_cap = budget.persistent_scratch_capacity_bytes;
     const bool persistent_ok =
-        (budget.persistent_scratch_capacity_bytes == 0ULL) ||
-        ((budget.persistent_scratch_used_bytes + ps.persistent_scratch_bytes) <=
-         budget.persistent_scratch_capacity_bytes);
+        (pers_cap == 0ULL) ||
+        ((budget.persistent_scratch_used_bytes + ps.persistent_scratch_bytes) <= pers_cap);
     uint64_t pinned_deficit = 0ULL;
     if (budget.host.pinned_budget_bytes > 0ULL) {
         const uint64_t need_pinned = budget.host.pinned_used_bytes + out.pinned_ram_bytes +
@@ -2511,15 +2670,26 @@ struct SafetensorsSum {
     uint64_t audio_bytes = 0ULL;
 };
 
-[[nodiscard]] bool sum_safetensors_weights(const SafetensorsCheckpoint& ckpt,
+[[nodiscard]] bool sum_safetensors_weights(const SafetensorsCheckpoint& ckpt, uint32_t arch_id,
                                            bool stateless_readout, SafetensorsSum& out) noexcept {
     out = {};
+    const bool is_qwen4 = (arch_id == static_cast<uint32_t>(warp::WarpArchId::QWEN4EXP));
     for (const std::string& name : ckpt.tensor_names()) {
-        if (is_visual_or_mtp_tensor(name) || (stateless_readout && is_lm_head_tensor(name))) {
+        if (is_mtp_tensor(name) || (stateless_readout && is_lm_head_tensor(name))) {
             continue;
         }
         const TensorInfo* info = ckpt.find(name);
         if (info == nullptr) {
+            continue;
+        }
+        if (is_qwen_visual_tensor(name)) {
+            if (!is_qwen4) {
+                continue;
+            }
+            out.vision_bytes = round_up_u64(out.vision_bytes, kWarpPlaneAlign);
+            if (!checked_add_u64(out.vision_bytes, info->nbytes, out.vision_bytes)) {
+                return false;
+            }
             continue;
         }
         if (is_embed_tokens_tensor(name)) {
@@ -2594,7 +2764,10 @@ void populate_safetensors_footprint_bytes(const SafetensorsSum& sum, bool tie_wo
     }
     if (sum.vision_bytes > 0ULL) {
         spec.vision.bytes = round_up_u64(sum.vision_bytes, kVmmPageBytes);
-        spec.vision.encoder_borrow_pages = kDefaultVisionEncoderBorrowPages;
+        spec.vision.encoder_borrow_pages =
+            (spec.arch_id == static_cast<uint32_t>(warp::WarpArchId::QWEN4EXP))
+                ? kDefaultQwenVisionEncoderBorrowPages
+                : kDefaultVisionEncoderBorrowPages;
     }
     if (sum.audio_bytes > 0ULL) {
         spec.audio.bytes = round_up_u64(sum.audio_bytes, kVmmPageBytes);
@@ -2638,7 +2811,7 @@ inspect_safetensors_dir(const std::filesystem::path& path) {
     }
 
     SafetensorsSum sum{};
-    if (!sum_safetensors_weights(*ckpt_res.value, spec.stateless_readout, sum)) {
+    if (!sum_safetensors_weights(*ckpt_res.value, spec.arch_id, spec.stateless_readout, sum)) {
         return Result<ModelFootprintSpec>::failure("overflow summing Safetensors VRAM bytes");
     }
     if (*readout_res.value > 0ULL) {
@@ -3225,7 +3398,8 @@ warp_feasibility_t MemoryGovernorCore::evaluate_feasibility(const ModelFootprint
     if (req.req_codec == static_cast<uint32_t>(WARP_KV_CODEC_AUTO) &&
         req.resolved_codec == WARP_KV_CODEC_INT8 &&
         (mask & WARP_KV_CODEC_MASK_NVFP4_FWHT256) != 0U && primary.feasible == 0U &&
-        primary.infeasible_reason == static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET)) {
+        (primary.infeasible_reason == static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET) ||
+         primary.infeasible_reason == static_cast<uint32_t>(WARP_INFEASIBLE_PERSISTENT_SCRATCH))) {
         FeasibilityRequest fp4_req = req;
         fp4_req.resolved_codec = WARP_KV_CODEC_NVFP4_FWHT256;
         KvPageCounts fp4_pages{};

@@ -336,7 +336,7 @@ TEST(QsaHostTest, ScratchPlanFitsWithinVaScratchAt1MContext) {
     constexpr uint32_t kCtx1M = 1048576U;
     constexpr uint32_t kSmCount36 = 36U;
     constexpr uint32_t kSmCount170 = 170U;
-    constexpr size_t kTransientVaScratchBytes = 216ULL * kMiB;
+    constexpr size_t kTransientVaScratchBytes = 200ULL * kMiB;
 
     const auto check_phase_disjoint = [](const std::vector<std::pair<size_t, size_t>>& raw_slices,
                                          size_t total_bytes) {
@@ -445,9 +445,9 @@ TEST(QsaHostTest, ScratchPlanFitsWithinVaScratchAt1MContext) {
         EXPECT_EQ(p_big_gpu.num_splits, 8U);
 
         if (q_tile == kQsaDefaultIndexerQTile) {
-            // Default q_tile = 16: < 70 MiB, leaving > 145 MiB of 216 MiB transient VA_Scratch.
+            // Default q_tile = 16: < 70 MiB, leaving > 130 MiB of 200 MiB transient VA_Scratch.
             EXPECT_LT(p_pre.total_scratch_bytes, 70ULL * kMiB);
-            EXPECT_GT(kTransientVaScratchBytes - p_pre.total_scratch_bytes, 145ULL * kMiB);
+            EXPECT_GT(kTransientVaScratchBytes - p_pre.total_scratch_bytes, 130ULL * kMiB);
         }
         if (q_tile == 64U) {
             // q_tile = 64: overlaid footprint <= 140 MiB (down from 196.4 MiB un-overlaid).

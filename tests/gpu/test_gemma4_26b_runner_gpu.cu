@@ -353,7 +353,7 @@ TEST(Gemma4_26bRunnerGpuTest, StageTracesGoldenParityAndScratchBudget) {
               << " persistent_scratch=" << pair.backend->memory_stats().persistent_scratch_bytes
               << "B\n";
 
-    EXPECT_GE(sb.transient_capacity_bytes, 216ULL * kMiB);
+    EXPECT_GE(sb.transient_capacity_bytes, kVaScratchBytes - kDefaultPersistentScratchBytes);
     EXPECT_LE(sb.peak_bytes, sb.transient_capacity_bytes);
     EXPECT_GE(sb.remaining_margin_bytes, 16ULL * kMiB);
     EXPECT_GE(sb.prefill_stream_batch_slots, 16U);

@@ -2758,5 +2758,408 @@ TEST(WarpVerifyQwen4PleTest, PositiveAndNegativePleScalePaddingTruncationAndTikt
     }
 }
 
+TEST(WarpVerifyQwen4VisionTest, Valid333TensorQwenVitPassesAndTamperedVisionRedControlsFail) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    constexpr uint32_t kVisDepth = 27U;
+    constexpr uint64_t kVisHidden = 16ULL;
+    constexpr uint64_t kVisHeads = 4ULL;
+    constexpr uint64_t kVisHeadDim = 4ULL;
+    constexpr uint64_t kVisInter = 32ULL;
+    constexpr uint64_t kOutHidden = 64ULL;
+    constexpr uint64_t kPatchSize = 2ULL;
+    constexpr uint64_t kMergeSize = 2ULL;
+    constexpr uint64_t kTemporalPatch = 2ULL;
+    constexpr uint64_t kNumPosEmb = 16ULL;
+    constexpr uint64_t kMergedHidden = kVisHidden * kMergeSize * kMergeSize;
+
+    // Build a minimal valid QWEN4EXP .warp with a full 27-block (333 BF16 tensor) qwen_vit
+    // vision section.
+    std::vector<std::byte> vision_bytes;
+    WarpTensorIndex idx;
+    idx.schema_version = 1U;
+
+    std::vector<std::byte> emb_bytes(16ULL * kOutHidden * 2ULL, std::byte{0x00U});
+    std::vector<std::byte> dense_bytes(kOutHidden * 2ULL, std::byte{0x00U});
+    {
+        WarpTensorDesc emb;
+        emb.name = "model.language_model.embed_tokens.weight";
+        emb.section = "embeddings";
+        emb.codec = WarpCodec::BF16;
+        emb.shape = {16ULL, kOutHidden};
+        emb.data_offset = 0ULL;
+        emb.data_size = emb_bytes.size();
+        idx.tensors.push_back(std::move(emb));
+
+        WarpTensorDesc dn;
+        dn.name = "model.language_model.hyper_connection_mixer.hc_norm.weight";
+        dn.section = "dense";
+        dn.codec = WarpCodec::BF16;
+        dn.shape = {kOutHidden};
+        dn.data_offset = 0ULL;
+        dn.data_size = dense_bytes.size();
+        idx.tensors.push_back(std::move(dn));
+    }
+
+    auto append_vis_bf16 = [&](std::string name, std::vector<uint64_t> shape) -> uint64_t {
+        uint64_t numel = 1ULL;
+        for (const uint64_t d : shape) {
+            numel *= d;
+        }
+        const uint64_t nbytes = numel * sizeof(uint16_t);
+        const uint64_t off = round_up_u64(vision_bytes.size(), kWarpPlaneAlign);
+        vision_bytes.resize(static_cast<size_t>(off + nbytes), std::byte{0x00U});
+        // Fill finite non-zero BF16 1.0 (0x3F80) so sentinel anti-zeroing is active.
+        for (uint64_t i = 0ULL; i < numel; ++i) {
+            const size_t pos = static_cast<size_t>(off + (i * 2ULL));
+            vision_bytes[pos] = std::byte{0x80U};
+            vision_bytes[pos + 1U] = std::byte{0x3FU};
+        }
+        WarpTensorDesc d;
+        d.name = std::move(name);
+        d.section = std::string(kSectionVision);
+        d.codec = WarpCodec::BF16;
+        d.shape = std::move(shape);
+        d.data_offset = off;
+        d.data_size = nbytes;
+        idx.tensors.push_back(std::move(d));
+        return off;
+    };
+
+    const uint64_t patch_off = append_vis_bf16(
+        "model.visual.patch_embed.proj.weight",
+        {kVisHidden, 3ULL, kTemporalPatch, kPatchSize, kPatchSize});
+    (void)append_vis_bf16("model.visual.patch_embed.proj.bias", {kVisHidden});
+    (void)append_vis_bf16("model.visual.pos_embed.weight", {kNumPosEmb, kVisHidden});
+    const uint64_t non_layer_bytes = round_up_u64(vision_bytes.size(), kWarpPlaneAlign);
+    vision_bytes.resize(static_cast<size_t>(non_layer_bytes), std::byte{0x00U});
+
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+    uint64_t max_layer_bytes = 0ULL;
+    for (uint32_t l = 0U; l < kVisDepth; ++l) {
+        const uint64_t lo = vision_bytes.size();
+        const std::string bp = std::format("model.visual.blocks.{}.", l);
+        (void)append_vis_bf16(bp + "norm1.weight", {kVisHidden});
+        (void)append_vis_bf16(bp + "norm1.bias", {kVisHidden});
+        (void)append_vis_bf16(bp + "attn.qkv.weight", {3ULL * kVisHidden, kVisHidden});
+        (void)append_vis_bf16(bp + "attn.qkv.bias", {3ULL * kVisHidden});
+        (void)append_vis_bf16(bp + "attn.proj.weight", {kVisHidden, kVisHidden});
+        (void)append_vis_bf16(bp + "attn.proj.bias", {kVisHidden});
+        (void)append_vis_bf16(bp + "norm2.weight", {kVisHidden});
+        (void)append_vis_bf16(bp + "norm2.bias", {kVisHidden});
+        (void)append_vis_bf16(bp + "mlp.linear_fc1.weight", {kVisInter, kVisHidden});
+        (void)append_vis_bf16(bp + "mlp.linear_fc1.bias", {kVisInter});
+        (void)append_vis_bf16(bp + "mlp.linear_fc2.weight", {kVisHidden, kVisInter});
+        (void)append_vis_bf16(bp + "mlp.linear_fc2.bias", {kVisHidden});
+        const uint64_t hi = round_up_u64(vision_bytes.size(), kWarpPlaneAlign);
+        vision_bytes.resize(static_cast<size_t>(hi), std::byte{0x00U});
+        layer_offsets.push_back(lo);
+        layer_sizes.push_back(hi - lo);
+        max_layer_bytes = std::max(max_layer_bytes, hi - lo);
+    }
+
+    const uint64_t merger_offset = vision_bytes.size();
+    (void)append_vis_bf16("model.visual.merger.norm.weight", {kVisHidden});
+    (void)append_vis_bf16("model.visual.merger.norm.bias", {kVisHidden});
+    (void)append_vis_bf16("model.visual.merger.linear_fc1.weight", {kMergedHidden, kMergedHidden});
+    (void)append_vis_bf16("model.visual.merger.linear_fc1.bias", {kMergedHidden});
+    (void)append_vis_bf16("model.visual.merger.linear_fc2.weight", {kOutHidden, kMergedHidden});
+    (void)append_vis_bf16("model.visual.merger.linear_fc2.bias", {kOutHidden});
+    const uint64_t merger_end = round_up_u64(vision_bytes.size(), kWarpPlaneAlign);
+    vision_bytes.resize(static_cast<size_t>(merger_end), std::byte{0x00U});
+    const uint64_t merger_bytes = merger_end - merger_offset;
+
+    const std::string idx_text = serialize_tensor_index(idx);
+    const std::string tok_payload = "IQ== 0\nIg== 1\n";
+
+    nlohmann::json meta_doc{
+        {"schema_version", 1},
+        {"model_id", "qwen4-vit-verify-test"},
+        {"arch", warp_arch_name(WarpArchId::QWEN4EXP)},
+        {"embed_placement", "pinned_ram"},
+        {"tokenizer_format", "tiktoken"},
+        {"modalities", nlohmann::json::array({"text", "image"})},
+        {"capabilities", {{"vision", true}, {"moe", false}, {"ple", false}}},
+        {"vision_config",
+         {
+             {"vision_arch", "qwen_vit"},
+             {"num_layers", kVisDepth},
+             {"hidden_size", kVisHidden},
+             {"num_heads", kVisHeads},
+             {"head_dim", kVisHeadDim},
+             {"intermediate_size", kVisInter},
+             {"out_hidden_size", kOutHidden},
+             {"patch_size", kPatchSize},
+             {"spatial_merge_size", kMergeSize},
+             {"temporal_patch_size", kTemporalPatch},
+             {"num_position_embeddings", kNumPosEmb},
+             {"rope_theta", 10000.0},
+             {"shortest_edge", 65536ULL},
+             {"longest_edge", 16777216ULL},
+             {"vision_start_token_id", 248053U},
+             {"vision_end_token_id", 248054U},
+             {"image_token_id", 248056U},
+             {"non_layer_bytes", non_layer_bytes},
+             {"max_layer_bytes", max_layer_bytes},
+             {"merger_offset", merger_offset},
+             {"merger_bytes", merger_bytes},
+             {"layer_offsets", layer_offsets},
+             {"layer_sizes", layer_sizes},
+             {"encoder_borrow_pages", 456U},
+         }},
+        {"footprint",
+         {
+             {"meta", 0ULL},
+             {"tokenizer", tok_payload.size()},
+             {"tensors.index", idx_text.size()},
+             {"embeddings", emb_bytes.size()},
+             {"dense", dense_bytes.size()},
+             {std::string(kSectionVision), vision_bytes.size()},
+         }},
+    };
+
+    auto finalize_meta = [](nlohmann::json doc) -> std::string {
+        std::string text;
+        uint64_t sz = 0ULL;
+        for (int iter = 0; iter < 8; ++iter) {
+            doc["footprint"]["meta"] = sz;
+            text = doc.dump(2) + "\n";
+            if (text.size() == sz) {
+                break;
+            }
+            sz = text.size();
+        }
+        return text;
+    };
+    const std::string meta_text = finalize_meta(meta_doc);
+
+    const auto base_path = tmp.path / "qwen4_vit_valid.warp";
+    {
+        auto w = WarpWriter::create(base_path, WarpArchId::QWEN4EXP);
+        ASSERT_TRUE(w.ok()) << w.error;
+        ASSERT_TRUE(w.value
+                        ->write_section("meta", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(meta_text)))
+                        .ok());
+        ASSERT_TRUE(w.value
+                        ->write_section("tokenizer", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(tok_payload)))
+                        .ok());
+        ASSERT_TRUE(w.value
+                        ->write_section("tensors.index", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(idx_text)))
+                        .ok());
+        ASSERT_TRUE(w.value->write_section("embeddings", kWarpAlign2M, emb_bytes).ok());
+        ASSERT_TRUE(w.value->write_section("dense", kWarpAlign2M, dense_bytes).ok());
+        ASSERT_TRUE(w.value->write_section(kSectionVision, kWarpAlign2M, vision_bytes).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+    }
+
+    // 1. Valid 333-tensor qwen_vit passes both quick and full verification.
+    const VerifyReport quick_ok = verify_warp_file(base_path, VerifyOptions{.quick = true});
+    ASSERT_TRUE(quick_ok.valid) << verify_report_to_text(quick_ok);
+    const VerifyReport full_ok =
+        verify_warp_file(base_path, VerifyOptions{.quick = false, .num_threads = 2U});
+    ASSERT_TRUE(full_ok.valid) << verify_report_to_text(full_ok);
+
+    // 2. Red control: tampered BF16 NaN (0x7FC0) inside vision tensor (with re-signed SHA-256)
+    //    must fail --full verification deterministically!
+    {
+        std::vector<std::byte> mutated = vision_bytes;
+        mutated[static_cast<size_t>(patch_off)] = std::byte{0xC0U};
+        mutated[static_cast<size_t>(patch_off + 1ULL)] = std::byte{0x7FU};
+        const auto p = tmp.path / "qwen4_vit_nan.warp";
+        rewrite_warp_replacing_section(base_path, p, kSectionVision, mutated);
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("non-finite BF16"), std::string::npos) << full.errors[0];
+    }
+
+    // 3. Red control: raw byte tamper in vision section without re-signing fails SHA-256.
+    {
+        const auto p = tmp.path / "qwen4_vit_raw_tamper.warp";
+        std::filesystem::copy_file(base_path, p);
+        auto wf_res = WarpFile::open(p);
+        ASSERT_TRUE(wf_res.ok());
+        const SectionEntry* vis_sec = wf_res.value->find_section(kSectionVision);
+        ASSERT_NE(vis_sec, nullptr);
+        std::fstream fs(p, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(fs.is_open());
+        fs.seekp(static_cast<std::streamoff>(vis_sec->offset + patch_off));
+        const char bad = 0x55;
+        fs.write(&bad, 1);
+        ASSERT_TRUE(fs.good());
+        fs.close();
+
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("SHA-256"), std::string::npos) << full.errors[0];
+    }
+
+    // 4. Red control: wrong vision_arch ("gemma4_vit") on QWEN4EXP fails quick & full.
+    {
+        nlohmann::json bad_meta = meta_doc;
+        bad_meta["vision_config"]["vision_arch"] = "gemma4_vit";
+        const std::string text = finalize_meta(bad_meta);
+        const auto p = tmp.path / "qwen4_vit_bad_arch.warp";
+        rewrite_warp_replacing_section(base_path, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("qwen_vit"), std::string::npos) << quick.errors[0];
+    }
+
+    // 5. Red control: missing required merger tensor in tensors.index fails quick & full.
+    {
+        WarpTensorIndex bad_idx = idx;
+        std::erase_if(bad_idx.tensors, [](const WarpTensorDesc& d) {
+            return d.name == "model.visual.merger.linear_fc2.bias";
+        });
+        const std::string bad_idx_text = serialize_tensor_index(bad_idx);
+        const auto p = tmp.path / "qwen4_vit_missing_merger.warp";
+        rewrite_warp_replacing_section(base_path, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(bad_idx_text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("merger.linear_fc2.bias"), std::string::npos)
+            << quick.errors[0];
+    }
+
+    // 6. Red control: tampered qwen_vit tensor shape (transposed dims preserving exact data_size)
+    //    fails quick verification cleanly.
+    {
+        WarpTensorIndex bad_idx = idx;
+        for (WarpTensorDesc& d : bad_idx.tensors) {
+            if (d.name == "model.visual.blocks.0.attn.qkv.weight") {
+                d.shape = {kVisHidden, 3ULL * kVisHidden};
+                break;
+            }
+        }
+        const std::string bad_idx_text = serialize_tensor_index(bad_idx);
+        const auto p = tmp.path / "qwen4_vit_bad_shape.warp";
+        rewrite_warp_replacing_section(base_path, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(bad_idx_text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("shape"), std::string::npos) << quick.errors[0];
+    }
+
+    // 7. Red control: unaligned vision tensor offset fails quick verification.
+    {
+        WarpTensorIndex bad_idx = idx;
+        for (WarpTensorDesc& d : bad_idx.tensors) {
+            if (d.name == "model.visual.pos_embed.weight") {
+                d.data_offset += 64ULL;
+                break;
+            }
+        }
+        const std::string bad_idx_text = serialize_tensor_index(bad_idx);
+        const auto p = tmp.path / "qwen4_vit_unaligned_offset.warp";
+        rewrite_warp_replacing_section(base_path, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(bad_idx_text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("256-byte aligned"), std::string::npos) << quick.errors[0];
+    }
+
+    // 8. Red control: overlapping vision tensor offsets fail quick verification.
+    {
+        WarpTensorIndex bad_idx = idx;
+        for (WarpTensorDesc& d : bad_idx.tensors) {
+            if (d.name == "model.visual.pos_embed.weight") {
+                d.data_offset = patch_off;
+                break;
+            }
+        }
+        const std::string bad_idx_text = serialize_tensor_index(bad_idx);
+        const auto p = tmp.path / "qwen4_vit_overlap.warp";
+        rewrite_warp_replacing_section(base_path, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(bad_idx_text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("overlaps"), std::string::npos) << quick.errors[0];
+    }
+
+    // 9. Red control: merger_offset < last_layer_end fails quick verification.
+    {
+        nlohmann::json bad_meta = meta_doc;
+        bad_meta["vision_config"]["merger_offset"] = layer_offsets.back();
+        const std::string text = finalize_meta(bad_meta);
+        const auto p = tmp.path / "qwen4_vit_merger_before_layer_end.warp";
+        rewrite_warp_replacing_section(base_path, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("merger slab"), std::string::npos) << quick.errors[0];
+    }
+
+    // 10. Red control: extra unexpected tensor in vision section fails quick verification.
+    {
+        std::vector<std::byte> ext_vis = vision_bytes;
+        const uint64_t extra_off = round_up_u64(ext_vis.size(), kWarpPlaneAlign);
+        const uint64_t extra_bytes = kVisHidden * sizeof(uint16_t);
+        ext_vis.resize(static_cast<size_t>(round_up_u64(extra_off + extra_bytes, kWarpPlaneAlign)),
+                       std::byte{0x00U});
+        WarpTensorIndex ext_idx = idx;
+        WarpTensorDesc extra;
+        extra.name = "model.visual.unexpected_extra.weight";
+        extra.section = std::string(kSectionVision);
+        extra.codec = WarpCodec::BF16;
+        extra.shape = {kVisHidden};
+        extra.data_offset = extra_off;
+        extra.data_size = extra_bytes;
+        ext_idx.tensors.push_back(std::move(extra));
+        const std::string ext_idx_text = serialize_tensor_index(ext_idx);
+
+        const auto p_step = tmp.path / "qwen4_vit_extra_step.warp";
+        const auto p = tmp.path / "qwen4_vit_extra_tensor.warp";
+        rewrite_warp_replacing_section(base_path, p_step, kSectionVision, ext_vis);
+        rewrite_warp_replacing_section(p_step, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(ext_idx_text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("tensor count"), std::string::npos) << quick.errors[0];
+    }
+
+    // 11. Red control: non-perfect-square num_position_embeddings & head_dim % 4 != 0 rejected.
+    {
+        nlohmann::json bad_pos = meta_doc;
+        bad_pos["vision_config"]["num_position_embeddings"] = 15ULL;
+        const std::string text = finalize_meta(bad_pos);
+        const auto p = tmp.path / "qwen4_vit_nonsquare_pos.warp";
+        rewrite_warp_replacing_section(base_path, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("perfect square"), std::string::npos) << quick.errors[0];
+    }
+    {
+        nlohmann::json bad_hd = meta_doc;
+        bad_hd["vision_config"]["hidden_size"] = 12ULL;
+        bad_hd["vision_config"]["num_heads"] = 2ULL;
+        bad_hd["vision_config"]["head_dim"] = 6ULL;
+        const std::string text = finalize_meta(bad_hd);
+        const auto p = tmp.path / "qwen4_vit_bad_head_dim.warp";
+        rewrite_warp_replacing_section(base_path, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("head_dim % 4"), std::string::npos) << quick.errors[0];
+    }
+}
+
 } // namespace
 } // namespace warp

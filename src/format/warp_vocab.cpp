@@ -3,6 +3,7 @@
 #include "json_parse.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <nlohmann/json.hpp>
@@ -272,6 +273,228 @@ Result<bool> collect_added_tokens(const nlohmann::json& doc, std::vector<ParsedV
     return Result<bool>::success(true);
 }
 
+[[nodiscard]] int8_t base64_sextet(char ch) noexcept {
+    if (ch >= 'A' && ch <= 'Z') {
+        return static_cast<int8_t>(ch - 'A');
+    }
+    if (ch >= 'a' && ch <= 'z') {
+        return static_cast<int8_t>(26 + (ch - 'a'));
+    }
+    if (ch >= '0' && ch <= '9') {
+        return static_cast<int8_t>(52 + (ch - '0'));
+    }
+    if (ch == '+') {
+        return 62;
+    }
+    if (ch == '/') {
+        return 63;
+    }
+    return -1;
+}
+
+Result<std::string> decode_base64_strict(std::string_view input) {
+    if (input.empty() || (input.size() % 4U) != 0U) {
+        return Result<std::string>::failure("malformed base64 token in tiktoken vocabulary");
+    }
+
+    size_t pad = 0U;
+    if (input[input.size() - 1U] == '=') {
+        ++pad;
+        if (input[input.size() - 2U] == '=') {
+            ++pad;
+        }
+    }
+
+    std::string out;
+    out.reserve(((input.size() / 4U) * 3U) - pad);
+
+    for (size_t i = 0U; i < input.size(); i += 4U) {
+        const bool is_last = (i + 4U == input.size());
+        const int8_t v0 = base64_sextet(input[i]);
+        const int8_t v1 = base64_sextet(input[i + 1U]);
+        if (v0 < 0 || v1 < 0) {
+            return Result<std::string>::failure("invalid base64 character in tiktoken vocabulary");
+        }
+
+        const char c2 = input[i + 2U];
+        const char c3 = input[i + 3U];
+        if (is_last && pad == 2U) {
+            if (c2 != '=' || c3 != '=' || (v1 & 0x0F) != 0) {
+                return Result<std::string>::failure(
+                    "invalid base64 padding in tiktoken vocabulary");
+            }
+            out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
+                                            (static_cast<unsigned int>(v1) >> 4U)));
+            break;
+        }
+
+        const int8_t v2 = base64_sextet(c2);
+        if (v2 < 0) {
+            return Result<std::string>::failure("invalid base64 character in tiktoken vocabulary");
+        }
+        if (is_last && pad == 1U) {
+            if (c3 != '=' || (v2 & 0x03) != 0) {
+                return Result<std::string>::failure(
+                    "invalid base64 padding in tiktoken vocabulary");
+            }
+            out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
+                                            (static_cast<unsigned int>(v1) >> 4U)));
+            out.push_back(static_cast<char>(((static_cast<unsigned int>(v1) & 0x0FU) << 4U) |
+                                            (static_cast<unsigned int>(v2) >> 2U)));
+            break;
+        }
+
+        const int8_t v3 = base64_sextet(c3);
+        if (v3 < 0) {
+            return Result<std::string>::failure("invalid base64 character in tiktoken vocabulary");
+        }
+        out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
+                                        (static_cast<unsigned int>(v1) >> 4U)));
+        out.push_back(static_cast<char>(((static_cast<unsigned int>(v1) & 0x0FU) << 4U) |
+                                        (static_cast<unsigned int>(v2) >> 2U)));
+        out.push_back(static_cast<char>(((static_cast<unsigned int>(v2) & 0x03U) << 6U) |
+                                        static_cast<unsigned int>(v3)));
+    }
+    return Result<std::string>::success(std::move(out));
+}
+
+[[nodiscard]] bool parse_decimal_u64(std::string_view sv, uint64_t& out) noexcept {
+    if (sv.empty()) {
+        return false;
+    }
+    const char* begin = sv.data();
+    const char* end = begin + sv.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, out);
+    return ec == std::errc{} && ptr == end;
+}
+
+Result<bool> collect_tiktoken_base_entries(std::string_view tiktoken_text,
+                                           std::vector<ParsedVocabEntry>& entries,
+                                           uint64_t& max_id) {
+    size_t pos = 0U;
+    while (pos < tiktoken_text.size()) {
+        const size_t nl = tiktoken_text.find('\n', pos);
+        const size_t line_end = (nl == std::string_view::npos) ? tiktoken_text.size() : nl;
+        std::string_view line = tiktoken_text.substr(pos, line_end - pos);
+        pos = (nl == std::string_view::npos) ? tiktoken_text.size() : (nl + 1U);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1U);
+        }
+        if (line.empty()) {
+            continue;
+        }
+
+        const size_t sep = line.find(' ');
+        if (sep == std::string_view::npos || sep == 0U || sep + 1U >= line.size() ||
+            line.find(' ', sep + 1U) != std::string_view::npos) {
+            return Result<bool>::failure(
+                "malformed line in tiktoken vocabulary (expected '<base64> <rank>')");
+        }
+        uint64_t rank = 0ULL;
+        if (!parse_decimal_u64(line.substr(sep + 1U), rank) || rank >= kMaxVocabSize) {
+            return Result<bool>::failure("invalid rank in tiktoken vocabulary");
+        }
+        auto decoded = decode_base64_strict(line.substr(0U, sep));
+        if (!decoded.ok()) {
+            return Result<bool>::failure(std::move(decoded.error));
+        }
+        max_id = entries.empty() ? rank : std::max(max_id, rank);
+        entries.push_back(ParsedVocabEntry{.id = rank, .piece = std::move(*decoded.value)});
+    }
+    if (entries.empty()) {
+        return Result<bool>::failure("tiktoken vocabulary contains no entries");
+    }
+    if (max_id + 1ULL != static_cast<uint64_t>(entries.size())) {
+        return Result<bool>::failure("tiktoken vocabulary ranks must be contiguous starting at 0");
+    }
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] std::optional<uint64_t> extract_meta_vocab_size(const nlohmann::json& meta) {
+    auto read_vs = [](const nlohmann::json& obj) -> std::optional<uint64_t> {
+        const auto it = obj.find("vocab_size");
+        uint64_t v = 0ULL;
+        if (it != obj.end() && parse_u64(*it, v) && v > 0ULL) {
+            return v;
+        }
+        return std::nullopt;
+    };
+    if (const auto md = meta.find("model_dims"); md != meta.end() && md->is_object()) {
+        if (const auto v = read_vs(*md); v.has_value()) {
+            return v;
+        }
+    }
+    if (const auto hf = meta.find("hf_config"); hf != meta.end() && hf->is_object()) {
+        if (const auto tc = hf->find("text_config"); tc != hf->end() && tc->is_object()) {
+            if (const auto v = read_vs(*tc); v.has_value()) {
+                return v;
+            }
+        }
+        if (const auto v = read_vs(*hf); v.has_value()) {
+            return v;
+        }
+    }
+    return std::nullopt;
+}
+
+Result<bool> collect_tiktoken_meta_entries(std::string_view meta_json_text,
+                                           std::vector<ParsedVocabEntry>& added_entries,
+                                           uint64_t& max_id, uint64_t& meta_vocab_size) {
+    if (meta_json_text.empty()) {
+        return Result<bool>::success(true);
+    }
+    const nlohmann::json meta = nlohmann::json::parse(meta_json_text, nullptr, false);
+    if (meta.is_discarded() || !meta.is_object()) {
+        return Result<bool>::failure("malformed meta JSON for tiktoken vocabulary");
+    }
+
+    if (const auto vs = extract_meta_vocab_size(meta); vs.has_value()) {
+        if (*vs > kMaxVocabSize) {
+            return Result<bool>::failure(
+                "meta vocab_size exceeds maximum supported vocabulary size");
+        }
+        meta_vocab_size = *vs;
+    }
+
+    const auto tc_it = meta.find("tokenizer_config");
+    if (tc_it == meta.end() || tc_it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!tc_it->is_object()) {
+        return Result<bool>::failure("meta 'tokenizer_config' must be a JSON object");
+    }
+    const auto atd_it = tc_it->find("added_tokens_decoder");
+    if (atd_it == tc_it->end() || atd_it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!atd_it->is_object()) {
+        return Result<bool>::failure(
+            "meta 'tokenizer_config.added_tokens_decoder' must be a JSON object");
+    }
+
+    added_entries.reserve(atd_it->size());
+    for (const auto& [id_str, item] : atd_it->items()) {
+        uint64_t id = 0ULL;
+        if (!parse_decimal_u64(id_str, id) || id >= kMaxVocabSize) {
+            return Result<bool>::failure(
+                "invalid token id in meta 'tokenizer_config.added_tokens_decoder'");
+        }
+        if (!item.is_object()) {
+            return Result<bool>::failure(
+                "entry in 'added_tokens_decoder' must be a JSON object");
+        }
+        const auto content_it = item.find("content");
+        if (content_it == item.end() || !content_it->is_string()) {
+            return Result<bool>::failure(
+                "entry in 'added_tokens_decoder' missing string 'content'");
+        }
+        max_id = std::max(max_id, id);
+        added_entries.push_back(
+            ParsedVocabEntry{.id = id, .piece = content_it->get<std::string>()});
+    }
+    return Result<bool>::success(true);
+}
+
 } // namespace
 
 Result<WarpVocabTable> WarpVocabTable::load_from_warp(const WarpFile& file) {
@@ -279,7 +502,76 @@ Result<WarpVocabTable> WarpVocabTable::load_from_warp(const WarpFile& file) {
     if (!tok_text.ok()) {
         return Result<WarpVocabTable>::failure(std::move(tok_text.error));
     }
+    if (file.find_section("meta") != nullptr) {
+        auto meta_text = file.read_section_text("meta");
+        if (!meta_text.ok()) {
+            return Result<WarpVocabTable>::failure(std::move(meta_text.error));
+        }
+        if (const nlohmann::json meta = nlohmann::json::parse(*meta_text.value, nullptr, false);
+            !meta.is_discarded() && meta.is_object()) {
+            if (const auto fmt_it = meta.find("tokenizer_format");
+                fmt_it != meta.end() && fmt_it->is_string() &&
+                fmt_it->get_ref<const std::string&>() == "tiktoken") {
+                return parse_tiktoken(*tok_text.value, *meta_text.value);
+            }
+        }
+    }
     return parse_tokenizer_json(*tok_text.value);
+}
+
+Result<WarpVocabTable> WarpVocabTable::parse_tiktoken(std::string_view tiktoken_text,
+                                                      std::string_view meta_json_text) {
+    std::vector<ParsedVocabEntry> base_entries;
+    std::vector<ParsedVocabEntry> added_entries;
+    uint64_t max_id = 0ULL;
+    uint64_t meta_vocab_size = 0ULL;
+
+    if (auto res = collect_tiktoken_base_entries(tiktoken_text, base_entries, max_id); !res.ok()) {
+        return Result<WarpVocabTable>::failure(std::move(res.error));
+    }
+    if (auto res =
+            collect_tiktoken_meta_entries(meta_json_text, added_entries, max_id, meta_vocab_size);
+        !res.ok()) {
+        return Result<WarpVocabTable>::failure(std::move(res.error));
+    }
+
+    const auto count = static_cast<size_t>(std::max<uint64_t>(max_id + uint64_t{1}, meta_vocab_size));
+    WarpVocabTable table;
+    table.pieces_.resize(count);
+    table.flags_.resize(count);
+    table.raw_byte_pieces_ = true;
+    std::vector<uint8_t> seen(count, 0U);
+
+    for (ParsedVocabEntry& entry : base_entries) {
+        const auto idx = static_cast<size_t>(entry.id);
+        if (seen[idx] != 0U) {
+            return Result<WarpVocabTable>::failure("duplicate rank in tiktoken vocabulary");
+        }
+        seen[idx] = 1U;
+        table.pieces_[idx] = std::move(entry.piece);
+    }
+    for (ParsedVocabEntry& entry : added_entries) {
+        const auto idx = static_cast<size_t>(entry.id);
+        if (seen[idx] != 0U) {
+            if (table.pieces_[idx] != entry.piece) {
+                return Result<WarpVocabTable>::failure(
+                    "conflicting token piece for id in 'added_tokens_decoder'");
+            }
+            continue;
+        }
+        seen[idx] = 1U;
+        table.pieces_[idx] = std::move(entry.piece);
+    }
+
+    table.piece_to_id_.reserve(count);
+    for (size_t i = 0U; i < count; ++i) {
+        const std::string& piece = table.pieces_[i];
+        if (!piece.empty()) {
+            table.piece_to_id_.try_emplace(piece, static_cast<int32_t>(i));
+            table.flags_[i] = compute_token_flags(piece);
+        }
+    }
+    return Result<WarpVocabTable>::success(std::move(table));
 }
 
 Result<WarpVocabTable> WarpVocabTable::parse_tokenizer_json(std::string_view json_text) {
@@ -354,6 +646,9 @@ std::string WarpVocabTable::decode_piece(int32_t id) const {
     const std::string_view piece = raw_piece(id);
     if (piece.empty()) {
         return {};
+    }
+    if (raw_byte_pieces_) {
+        return std::string(piece);
     }
     return decode_raw_piece(piece);
 }
