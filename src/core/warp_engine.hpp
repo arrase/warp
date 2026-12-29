@@ -627,7 +627,6 @@ class WarpEngine {
 
     struct SafePointCoordinator {
         std::mutex encoder_owner_mu;
-        mutable std::mutex accounting_mu;
         std::mutex pipe_b_yield_mu;
         std::condition_variable pipe_b_yield_cv;
         std::mutex mu;
@@ -636,11 +635,6 @@ class WarpEngine {
         std::atomic<bool> pending{false};
         std::atomic<bool> worker_a_alive{false};
         std::thread::id worker_a_thread_id;
-    };
-
-    struct AdmissionDir {
-        mutable std::shared_mutex mu;
-        std::vector<std::shared_ptr<ModelAdmissionRecord>> records;
     };
 
     struct WorkerThreads {
@@ -662,12 +656,14 @@ class WarpEngine {
     RuntimeSubsystems rt_;
     EngineConfig config_;
     SafePointCoordinator sync_;
+    mutable std::mutex accounting_mu_;
 
     detail::LoadedModelMap models_;
     detail::LoadedModelMap models_b_;
     WorkerState worker_state_;
     WorkerBState worker_b_state_;
-    AdmissionDir admission_dir_;
+    mutable std::shared_mutex admission_dir_mu_;
+    std::vector<std::shared_ptr<ModelAdmissionRecord>> admission_dir_;
     mutable std::mutex state_mu_;
     SharedState shared_;
     WorkerThreads workers_;

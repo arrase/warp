@@ -480,8 +480,7 @@ inline constexpr int kExpectedAudioFeat = 128;
     if (!vc_it->is_string()) {
         return Result<bool>::failure(".warp meta variant_codec must be a string");
     }
-    const std::string_view vc = vc_it->get_ref<const std::string&>();
-    if (vc == "bf16") {
+    if (const std::string_view vc = vc_it->get_ref<const std::string&>(); vc == "bf16") {
         out = BF16;
     } else if (vc == "fp8") {
         out = FP8;
