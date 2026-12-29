@@ -441,7 +441,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
-          cmake --build build --target warp_core
+          cmake --build build --target warp_core_archives
           ccache -s
 
       - name: Rust host checks, tests, and linkage invariants

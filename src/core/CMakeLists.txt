@@ -149,3 +149,47 @@ system_lib=rt\n\
 system_lib=m\n\
 system_lib=stdc++\n"
 )
+
+add_custom_target(warp_core_archives
+  DEPENDS
+    warp_core
+    warp_core_host
+    warp_model_gemma4_12b
+    warp_unified_embedder
+    warp_model_gemma4_26b
+    warp_pipe_b_embgemma2
+    warp_pipe_b_embgemma2_config
+    warp_gemma4_vit
+    warp_usm_conformer
+    warp_model_pplx_decider
+    warp_speculative_mtp
+    warp_pipeline_a_runtime
+    warp_pipeline_b_runtime
+    warp_scheduler
+    warp_scheduler_core
+    warp_speculative_core
+    warp_llg_controller
+    warp_sampling_gpu
+    warp_sampling_core
+    warp_loader
+    warp_kernels_moe_sm120a
+    warp_kernels_moe_gpu
+    warp_kernels_cpu
+    warp_format
+    warp_cublaslt_executor
+    warp_cublaslt_plan
+    warp_cublaslt
+    warp_attn
+    warp_attn_nonpaged
+    warp_attn_host
+    warp_gdn
+    warp_gdn_host
+    warp_kernels_sm120a
+    warp_kernels_dense_int4
+    warp_kernels_host
+    warp_vmm
+    warp_vmm_core
+    warp_prober
+    warp_prober_core
+    warp_platform
+)
