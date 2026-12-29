@@ -280,6 +280,79 @@ struct PleIoStats {
     uint64_t inflight_cancels = 0ULL;
 };
 
+namespace detail {
+
+inline constexpr uint64_t kPleCancelUserDataBit = 1ULL << 63U;
+
+struct PleUniqueMiss {
+    uint64_t row_id = 0ULL;
+    int32_t first_out_idx = -1;
+    bool completed = false;
+};
+
+struct PleInflightSlot {
+    uint32_t miss_idx = 0U;
+    PleDiskReadSpan span{};
+    uint64_t user_data = 0ULL;
+    bool active = false;
+};
+
+struct PleDedupEntry {
+    uint64_t row_id = 0ULL;
+    uint32_t miss_idx = 0U;
+    uint32_t gen = 0U;
+};
+
+struct PleAtomicCounters {
+    std::atomic<bool> cancel_requested{false};
+    std::atomic<uint64_t> batches_submitted{0ULL};
+    std::atomic<uint64_t> rows_requested{0ULL};
+    std::atomic<uint64_t> cache_hits{0ULL};
+    std::atomic<uint64_t> batch_dedup_hits{0ULL};
+    std::atomic<uint64_t> disk_reads_issued{0ULL};
+    std::atomic<uint64_t> short_read_retries{0ULL};
+    std::atomic<uint64_t> direct_fallback_events{0ULL};
+    std::atomic<uint64_t> cancelled_reads{0ULL};
+    std::atomic<uint64_t> keepalive_pulses{0ULL};
+    std::atomic<uint64_t> inflight_sqes{0ULL};
+    std::atomic<uint64_t> inflight_cancels{0ULL};
+};
+
+struct PleRingRuntime {
+    [[nodiscard]] uint64_t alloc_sqe_tag() noexcept;
+    [[nodiscard]] uint32_t find_active_slot(uint64_t user_data) const noexcept;
+    [[nodiscard]] uint32_t find_free_slot() const noexcept;
+    void sync_inflight_stats(PleAtomicCounters& counters) const noexcept;
+
+    int fd = -1;
+    std::unique_ptr<PleIoUringRing> ring;
+    bool direct_io = false;
+    bool fixed_file_registered = false;
+    bool use_pread_fallback = false;
+    std::vector<PleAlignedPage> bounce_pages;
+    uint32_t queue_depth = 0U;
+    uint32_t keepalive_buf_index = 0U;
+    uint64_t next_tag = 1ULL;
+    std::vector<PleInflightSlot> slots;
+    uint64_t keepalive_user_data = 0ULL;
+    bool keepalive_active = false;
+    uint32_t inflight_reads = 0U;
+    uint32_t inflight_cancels = 0U;
+};
+
+struct PleBatchDedupScratch {
+    void reset(size_t num_rows);
+    void scatter_completed(uint32_t miss_idx, std::span<const std::byte, kPleRowBytes> row_data,
+                           PleRowCache* row_cache, uint8_t* dst_rows_72b) noexcept;
+
+    std::vector<PleUniqueMiss> unique_misses;
+    std::vector<int32_t> next_out_idx;
+    std::vector<PleDedupEntry> dedup_table;
+    uint32_t dedup_gen = 0U;
+};
+
+} // namespace detail
+
 // Single-issuer O_DIRECT liburing engine with registered fixed buffers/file, automatic
 // EINVAL fallback to buffered pread + POSIX_FADV_DONTNEED, in-batch deduplication, and
 // strict CQE draining on error or cancellation.
@@ -321,70 +394,8 @@ class PleIoUringEngine {
     [[nodiscard]] PleIoStats stats() const noexcept;
 
   private:
-    struct UniqueMiss {
-        uint64_t row_id = 0ULL;
-        int32_t first_out_idx = -1;
-        bool completed = false;
-    };
-
-    struct InflightSlot {
-        uint32_t miss_idx = 0U;
-        PleDiskReadSpan span{};
-        uint64_t user_data = 0ULL;
-        bool active = false;
-    };
-
-    struct DedupEntry {
-        uint64_t row_id = 0ULL;
-        uint32_t miss_idx = 0U;
-        uint32_t gen = 0U;
-    };
-
-    struct RingRuntime {
-        int fd = -1;
-        std::unique_ptr<PleIoUringRing> ring;
-        bool direct_io = false;
-        bool fixed_file_registered = false;
-        bool use_pread_fallback = false;
-        std::vector<PleAlignedPage> bounce_pages;
-        uint32_t queue_depth = 0U;
-        uint32_t keepalive_buf_index = 0U;
-        uint64_t next_tag = 1ULL;
-        std::vector<InflightSlot> slots;
-        uint64_t keepalive_user_data = 0ULL;
-        bool keepalive_active = false;
-        uint32_t inflight_reads = 0U;
-        uint32_t inflight_cancels = 0U;
-    };
-
-    struct BatchDedupScratch {
-        std::vector<UniqueMiss> unique_misses;
-        std::vector<int32_t> next_out_idx;
-        std::vector<DedupEntry> dedup_table;
-        uint32_t dedup_gen = 0U;
-    };
-
-    struct AtomicCounters {
-        std::atomic<bool> cancel_requested{false};
-        std::atomic<uint64_t> batches_submitted{0ULL};
-        std::atomic<uint64_t> rows_requested{0ULL};
-        std::atomic<uint64_t> cache_hits{0ULL};
-        std::atomic<uint64_t> batch_dedup_hits{0ULL};
-        std::atomic<uint64_t> disk_reads_issued{0ULL};
-        std::atomic<uint64_t> short_read_retries{0ULL};
-        std::atomic<uint64_t> direct_fallback_events{0ULL};
-        std::atomic<uint64_t> cancelled_reads{0ULL};
-        std::atomic<uint64_t> keepalive_pulses{0ULL};
-        std::atomic<uint64_t> inflight_sqes{0ULL};
-        std::atomic<uint64_t> inflight_cancels{0ULL};
-    };
-
-    static constexpr uint64_t kCancelUserDataBit = 1ULL << 63U;
     static constexpr uint32_t kMaxShortReadRetries = 4U;
 
-    [[nodiscard]] uint64_t alloc_sqe_tag() noexcept;
-    [[nodiscard]] uint32_t find_active_slot(uint64_t user_data) const noexcept;
-    [[nodiscard]] uint32_t find_free_slot() const noexcept;
     [[nodiscard]] uint32_t queue_inflight_cancels() noexcept;
     void consume_cancel_cqe(const PleIoCqe& cqe) noexcept;
     [[nodiscard]] warp_status_t open_backing_fd() noexcept;
@@ -394,8 +405,6 @@ class PleIoUringEngine {
     [[nodiscard]] warp_status_t submit_uring_slot(uint32_t slot_idx) noexcept;
     [[nodiscard]] warp_status_t fill_uring_sqes(uint32_t& next_miss,
                                                 uint32_t total_misses) noexcept;
-    void record_uring_cqe_error(int32_t res, warp_status_t& first_error,
-                                bool& need_direct_fallback) noexcept;
     void handle_uring_cqe(const PleIoCqe& cqe, uint8_t* dst_rows_72b, warp_status_t& first_error,
                           bool& need_direct_fallback) noexcept;
     void drain_ready_cqes(uint8_t* dst_rows_72b, warp_status_t& first_error,
@@ -403,22 +412,17 @@ class PleIoUringEngine {
     [[nodiscard]] warp_status_t fetch_misses_via_uring(uint8_t* dst_rows_72b) noexcept;
     [[nodiscard]] warp_status_t pread_exact_span(const PleDiskReadSpan& span,
                                                  std::byte* buf) noexcept;
-    void reset_dedup_table(size_t num_rows);
-    void collect_batch_misses(const uint64_t* row_ids, size_t num_rows, uint8_t* dst_rows_72b);
+    void collect_batch_misses(std::span<const uint64_t> row_ids, uint8_t* dst_rows_72b);
     [[nodiscard]] warp_status_t run_keepalive_via_uring(std::byte* ka_buf, uint64_t offset,
                                                         bool& fell_back_to_pread) noexcept;
-    void scatter_completed_miss(uint32_t miss_idx,
-                                std::span<const std::byte, kPleRowBytes> row_data,
-                                uint8_t* dst_rows_72b) noexcept;
     void teardown_ring() noexcept;
-    void record_stats_inflight() noexcept;
 
     PleIoUringConfig cfg_{};
     PleIoUringOps ops_{};
     PleRowCache* row_cache_ = nullptr;
-    RingRuntime io_{};
-    BatchDedupScratch batch_{};
-    AtomicCounters counters_{};
+    detail::PleRingRuntime io_{};
+    detail::PleBatchDedupScratch batch_{};
+    detail::PleAtomicCounters counters_{};
 };
 
 // Dedicated single-issuer std::jthread owning a PleIoUringEngine: satisfies

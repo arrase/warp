@@ -336,7 +336,7 @@ warp_status_t PleIoUringEngine::open(const PleIoUringConfig& cfg, PleRowCache* r
         static_assert(kPleBounceSlotBytes == kPlePageBytes);
         static_assert(kPleKeepAliveBufBytes == kPlePageBytes);
         io_.bounce_pages.assign(static_cast<size_t>(io_.queue_depth) + 1U, PleAlignedPage{});
-        io_.slots.assign(io_.queue_depth, InflightSlot{});
+        io_.slots.assign(io_.queue_depth, detail::PleInflightSlot{});
 
         if (const warp_status_t fd_status = open_backing_fd(); fd_status != WARP_OK) {
             close();
@@ -360,34 +360,39 @@ void PleIoUringEngine::teardown_ring() noexcept {
     io_.keepalive_user_data = 0ULL;
     io_.inflight_reads = 0U;
     io_.inflight_cancels = 0U;
-    record_stats_inflight();
+    io_.sync_inflight_stats(counters_);
 }
 
-uint64_t PleIoUringEngine::alloc_sqe_tag() noexcept {
-    uint64_t tag = io_.next_tag++;
-    if ((tag & kCancelUserDataBit) != 0ULL || tag == 0ULL) {
-        io_.next_tag = 1ULL;
-        tag = io_.next_tag++;
+uint64_t detail::PleRingRuntime::alloc_sqe_tag() noexcept {
+    uint64_t tag = next_tag++;
+    if ((tag & kPleCancelUserDataBit) != 0ULL || tag == 0ULL) {
+        next_tag = 1ULL;
+        tag = next_tag++;
     }
     return tag;
 }
 
-uint32_t PleIoUringEngine::find_active_slot(uint64_t user_data) const noexcept {
-    for (uint32_t s = 0U; s < io_.queue_depth; ++s) {
-        if (io_.slots[s].active && io_.slots[s].user_data == user_data) {
+uint32_t detail::PleRingRuntime::find_active_slot(uint64_t user_data) const noexcept {
+    for (uint32_t s = 0U; s < queue_depth; ++s) {
+        if (slots[s].active && slots[s].user_data == user_data) {
             return s;
         }
     }
-    return io_.queue_depth;
+    return queue_depth;
 }
 
-uint32_t PleIoUringEngine::find_free_slot() const noexcept {
-    for (uint32_t s = 0U; s < io_.queue_depth; ++s) {
-        if (!io_.slots[s].active) {
+uint32_t detail::PleRingRuntime::find_free_slot() const noexcept {
+    for (uint32_t s = 0U; s < queue_depth; ++s) {
+        if (!slots[s].active) {
             return s;
         }
     }
-    return io_.queue_depth;
+    return queue_depth;
+}
+
+void detail::PleRingRuntime::sync_inflight_stats(PleAtomicCounters& counters) const noexcept {
+    counters.inflight_sqes.store(inflight_reads);
+    counters.inflight_cancels.store(inflight_cancels);
 }
 
 void PleIoUringEngine::close() noexcept {
@@ -404,18 +409,13 @@ void PleIoUringEngine::close() noexcept {
     io_.keepalive_buf_index = 0U;
 }
 
-void PleIoUringEngine::record_stats_inflight() noexcept {
-    counters_.inflight_sqes.store(io_.inflight_reads);
-    counters_.inflight_cancels.store(io_.inflight_cancels);
-}
-
 uint32_t PleIoUringEngine::queue_inflight_cancels() noexcept {
     uint32_t queued_cancels = 0U;
     for (uint32_t s = 0U; s < io_.queue_depth; ++s) {
         if (!io_.slots[s].active) {
             continue;
         }
-        if (const uint64_t cancel_tag = kCancelUserDataBit | static_cast<uint64_t>(s);
+        if (const uint64_t cancel_tag = detail::kPleCancelUserDataBit | static_cast<uint64_t>(s);
             ops_.prep_cancel_fn(ops_.ctx, io_.ring.get(), io_.slots[s].user_data, cancel_tag, 0U) ==
             0) {
             ++io_.inflight_cancels;
@@ -424,19 +424,19 @@ uint32_t PleIoUringEngine::queue_inflight_cancels() noexcept {
     }
     if (io_.keepalive_active) {
         if (const uint64_t cancel_tag =
-                kCancelUserDataBit | static_cast<uint64_t>(io_.keepalive_buf_index);
+                detail::kPleCancelUserDataBit | static_cast<uint64_t>(io_.keepalive_buf_index);
             ops_.prep_cancel_fn(ops_.ctx, io_.ring.get(), io_.keepalive_user_data, cancel_tag,
                                 0U) == 0) {
             ++io_.inflight_cancels;
             ++queued_cancels;
         }
     }
-    record_stats_inflight();
+    io_.sync_inflight_stats(counters_);
     return queued_cancels;
 }
 
 void PleIoUringEngine::consume_cancel_cqe(const PleIoCqe& cqe) noexcept {
-    if ((cqe.user_data & kCancelUserDataBit) != 0ULL) {
+    if ((cqe.user_data & detail::kPleCancelUserDataBit) != 0ULL) {
         if (io_.inflight_cancels > 0U) {
             --io_.inflight_cancels;
         }
@@ -453,7 +453,7 @@ void PleIoUringEngine::consume_cancel_cqe(const PleIoCqe& cqe) noexcept {
         }
         return;
     }
-    if (const uint32_t slot_idx = find_active_slot(cqe.user_data); slot_idx < io_.queue_depth) {
+    if (const uint32_t slot_idx = io_.find_active_slot(cqe.user_data); slot_idx < io_.queue_depth) {
         io_.slots[slot_idx].active = false;
         if (io_.inflight_reads > 0U) {
             --io_.inflight_reads;
@@ -486,7 +486,7 @@ void PleIoUringEngine::cancel_inflight() noexcept {
         }
         ops_.cqe_seen_fn(ops_.ctx, io_.ring.get());
         consume_cancel_cqe(cqe);
-        record_stats_inflight();
+        io_.sync_inflight_stats(counters_);
     }
 }
 
@@ -507,20 +507,20 @@ warp_status_t PleIoUringEngine::switch_to_buffered_pread() noexcept {
     return WARP_OK;
 }
 
-void PleIoUringEngine::scatter_completed_miss(uint32_t miss_idx,
-                                              std::span<const std::byte, kPleRowBytes> row_data,
-                                              uint8_t* dst_rows_72b) noexcept {
-    UniqueMiss& miss = batch_.unique_misses[miss_idx];
-    if (row_cache_ != nullptr) {
+void detail::PleBatchDedupScratch::scatter_completed(
+    uint32_t miss_idx, std::span<const std::byte, kPleRowBytes> row_data, PleRowCache* row_cache,
+    uint8_t* dst_rows_72b) noexcept {
+    PleUniqueMiss& miss = unique_misses[miss_idx];
+    if (row_cache != nullptr) {
         std::array<uint8_t, kPleRowBytes> row_u8{};
         std::memcpy(row_u8.data(), row_data.data(), kPleRowBytes);
-        row_cache_->insert(miss.row_id, row_u8);
+        row_cache->insert(miss.row_id, row_u8);
     }
     int32_t out_idx = miss.first_out_idx;
     while (out_idx >= 0) {
         std::memcpy(dst_rows_72b + (static_cast<size_t>(out_idx) * kPleRowBytes), row_data.data(),
                     kPleRowBytes);
-        out_idx = batch_.next_out_idx[static_cast<size_t>(out_idx)];
+        out_idx = next_out_idx[static_cast<size_t>(out_idx)];
     }
     miss.completed = true;
 }
@@ -572,15 +572,15 @@ warp_status_t PleIoUringEngine::fetch_misses_via_pread(uint8_t* dst_rows_72b) no
         if (const warp_status_t st = pread_exact_span(span, buf); st != WARP_OK) {
             return st;
         }
-        scatter_completed_miss(
+        batch_.scatter_completed(
             m, std::span<const std::byte, kPleRowBytes>{buf + span.intra_offset, kPleRowBytes},
-            dst_rows_72b);
+            row_cache_, dst_rows_72b);
     }
     return WARP_OK;
 }
 
 warp_status_t PleIoUringEngine::submit_uring_slot(uint32_t slot_idx) noexcept {
-    InflightSlot& slot = io_.slots[slot_idx];
+    detail::PleInflightSlot& slot = io_.slots[slot_idx];
     if (const PleIoReadOp op{
             .fd_index = io_.fixed_file_registered ? 0 : io_.fd,
             .fixed_file = io_.fixed_file_registered,
@@ -595,7 +595,7 @@ warp_status_t PleIoUringEngine::submit_uring_slot(uint32_t slot_idx) noexcept {
     }
     slot.active = true;
     ++io_.inflight_reads;
-    record_stats_inflight();
+    io_.sync_inflight_stats(counters_);
     return WARP_OK;
 }
 
@@ -606,16 +606,16 @@ warp_status_t PleIoUringEngine::fill_uring_sqes(uint32_t& next_miss,
             ++next_miss;
             continue;
         }
-        const uint32_t free_slot = find_free_slot();
+        const uint32_t free_slot = io_.find_free_slot();
         if (free_slot == io_.queue_depth) {
             return WARP_OK;
         }
 
-        InflightSlot& slot = io_.slots[free_slot];
+        detail::PleInflightSlot& slot = io_.slots[free_slot];
         slot.miss_idx = next_miss;
         slot.span = compute_ple_disk_read_span(cfg_.section_file_offset,
                                                batch_.unique_misses[next_miss].row_id);
-        slot.user_data = alloc_sqe_tag();
+        slot.user_data = io_.alloc_sqe_tag();
 
         counters_.disk_reads_issued.fetch_add(1ULL);
         if (const warp_status_t sub_st = submit_uring_slot(free_slot); sub_st != WARP_OK) {
@@ -626,14 +626,16 @@ warp_status_t PleIoUringEngine::fill_uring_sqes(uint32_t& next_miss,
     return WARP_OK;
 }
 
-void PleIoUringEngine::record_uring_cqe_error(int32_t res, warp_status_t& first_error,
-                                              bool& need_direct_fallback) noexcept {
-    if (res == -EINVAL && io_.direct_io) {
+namespace {
+
+void record_uring_cqe_error(int32_t res, bool direct_io, std::atomic<uint64_t>& cancelled_reads,
+                            warp_status_t& first_error, bool& need_direct_fallback) noexcept {
+    if (res == -EINVAL && direct_io) {
         need_direct_fallback = true;
         return;
     }
     if (res == -ECANCELED) {
-        counters_.cancelled_reads.fetch_add(1ULL);
+        cancelled_reads.fetch_add(1ULL);
         if (first_error == WARP_OK) {
             first_error = WARP_ERR_CANCELLED;
         }
@@ -644,21 +646,24 @@ void PleIoUringEngine::record_uring_cqe_error(int32_t res, warp_status_t& first_
     }
 }
 
+} // namespace
+
 void PleIoUringEngine::handle_uring_cqe(const PleIoCqe& cqe, uint8_t* dst_rows_72b,
                                         warp_status_t& first_error,
                                         bool& need_direct_fallback) noexcept {
-    const uint32_t slot_idx = find_active_slot(cqe.user_data);
+    const uint32_t slot_idx = io_.find_active_slot(cqe.user_data);
     if (slot_idx == io_.queue_depth) {
         return;
     }
 
-    InflightSlot& slot = io_.slots[slot_idx];
+    detail::PleInflightSlot& slot = io_.slots[slot_idx];
     slot.active = false;
     --io_.inflight_reads;
-    record_stats_inflight();
+    io_.sync_inflight_stats(counters_);
 
     if (cqe.res < 0) {
-        record_uring_cqe_error(cqe.res, first_error, need_direct_fallback);
+        record_uring_cqe_error(cqe.res, io_.direct_io, counters_.cancelled_reads, first_error,
+                               need_direct_fallback);
         return;
     }
     // PagePacked56Per4K reads a single aligned 4 KiB page under O_DIRECT; any EOF or
@@ -672,9 +677,9 @@ void PleIoUringEngine::handle_uring_cqe(const PleIoCqe& cqe, uint8_t* dst_rows_7
 
     const std::byte* const row_ptr =
         io_.bounce_pages[slot_idx].bytes.data() + slot.span.intra_offset;
-    scatter_completed_miss(slot.miss_idx,
-                           std::span<const std::byte, kPleRowBytes>{row_ptr, kPleRowBytes},
-                           dst_rows_72b);
+    batch_.scatter_completed(slot.miss_idx,
+                             std::span<const std::byte, kPleRowBytes>{row_ptr, kPleRowBytes},
+                             row_cache_, dst_rows_72b);
 }
 
 void PleIoUringEngine::drain_ready_cqes(uint8_t* dst_rows_72b, warp_status_t& first_error,
@@ -737,33 +742,33 @@ warp_status_t PleIoUringEngine::fetch_misses_via_uring(uint8_t* dst_rows_72b) no
     return WARP_OK;
 }
 
-void PleIoUringEngine::reset_dedup_table(size_t num_rows) {
-    batch_.unique_misses.clear();
-    batch_.unique_misses.reserve(num_rows);
-    batch_.next_out_idx.assign(num_rows, -1);
+void detail::PleBatchDedupScratch::reset(size_t num_rows) {
+    unique_misses.clear();
+    unique_misses.reserve(num_rows);
+    next_out_idx.assign(num_rows, -1);
 
     // num_rows <= kPleMaxBatchRows (2^20) guarantees 2 * num_rows <= 2^21 and load factor <= 0.5.
     if (const size_t min_table = std::max<size_t>(256U, std::bit_ceil(num_rows * 2U));
-        batch_.dedup_table.size() < min_table) {
-        batch_.dedup_table.assign(min_table, DedupEntry{});
-        batch_.dedup_gen = 1U;
+        dedup_table.size() < min_table) {
+        dedup_table.assign(min_table, PleDedupEntry{});
+        dedup_gen = 1U;
         return;
     }
-    ++batch_.dedup_gen;
-    if (batch_.dedup_gen == 0U) {
-        for (DedupEntry& entry : batch_.dedup_table) {
+    ++dedup_gen;
+    if (dedup_gen == 0U) {
+        for (PleDedupEntry& entry : dedup_table) {
             entry.gen = 0U;
         }
-        batch_.dedup_gen = 1U;
+        dedup_gen = 1U;
     }
 }
 
-void PleIoUringEngine::collect_batch_misses(const uint64_t* row_ids, size_t num_rows,
+void PleIoUringEngine::collect_batch_misses(std::span<const uint64_t> row_ids,
                                             uint8_t* dst_rows_72b) {
     const size_t table_mask = batch_.dedup_table.size() - 1U;
     uint64_t hits = 0ULL;
     uint64_t dedups = 0ULL;
-    for (size_t i = 0U; i < num_rows; ++i) {
+    for (size_t i = 0U; i < row_ids.size(); ++i) {
         const uint64_t row_id = row_ids[i];
         if (uint8_t* const out_ptr = dst_rows_72b + (i * kPleRowBytes);
             row_cache_ != nullptr &&
@@ -784,9 +789,12 @@ void PleIoUringEngine::collect_batch_misses(const uint64_t* row_ids, size_t num_
             ++dedups;
         } else {
             const auto miss_idx = static_cast<uint32_t>(batch_.unique_misses.size());
-            batch_.dedup_table[pos] =
-                DedupEntry{.row_id = row_id, .miss_idx = miss_idx, .gen = batch_.dedup_gen};
-            batch_.unique_misses.push_back(UniqueMiss{
+            batch_.dedup_table[pos] = detail::PleDedupEntry{
+                .row_id = row_id,
+                .miss_idx = miss_idx,
+                .gen = batch_.dedup_gen,
+            };
+            batch_.unique_misses.push_back(detail::PleUniqueMiss{
                 .row_id = row_id,
                 .first_out_idx = static_cast<int32_t>(i),
                 .completed = false,
@@ -831,8 +839,8 @@ warp_status_t PleIoUringEngine::fetch_rows(const uint64_t* row_ids, size_t num_r
     counters_.batches_submitted.fetch_add(1ULL);
     counters_.rows_requested.fetch_add(num_rows);
 
-    reset_dedup_table(num_rows);
-    collect_batch_misses(row_ids, num_rows, dst_rows_72b);
+    batch_.reset(num_rows);
+    collect_batch_misses(std::span{row_ids, num_rows}, dst_rows_72b);
 
     warp_status_t status = WARP_OK;
     if (!batch_.unique_misses.empty()) {
@@ -847,7 +855,7 @@ warp_status_t PleIoUringEngine::fetch_rows(const uint64_t* row_ids, size_t num_r
 warp_status_t PleIoUringEngine::run_keepalive_via_uring(std::byte* ka_buf, uint64_t offset,
                                                         bool& fell_back_to_pread) noexcept {
     fell_back_to_pread = false;
-    const uint64_t tag = alloc_sqe_tag();
+    const uint64_t tag = io_.alloc_sqe_tag();
     if (const PleIoReadOp op{
             .fd_index = io_.fixed_file_registered ? 0 : io_.fd,
             .fixed_file = io_.fixed_file_registered,
@@ -863,7 +871,7 @@ warp_status_t PleIoUringEngine::run_keepalive_via_uring(std::byte* ka_buf, uint6
     io_.keepalive_user_data = tag;
     io_.keepalive_active = true;
     ++io_.inflight_reads;
-    record_stats_inflight();
+    io_.sync_inflight_stats(counters_);
 
     if (ops_.submit_and_wait_fn(ops_.ctx, io_.ring.get(), 1U) < 0) {
         cancel_inflight();
@@ -884,7 +892,7 @@ warp_status_t PleIoUringEngine::run_keepalive_via_uring(std::byte* ka_buf, uint6
     if (io_.inflight_reads > 0U) {
         --io_.inflight_reads;
     }
-    record_stats_inflight();
+    io_.sync_inflight_stats(counters_);
 
     if (cqe.res == -EINVAL && io_.direct_io) {
         if (switch_to_buffered_pread() != WARP_OK) {

@@ -101,8 +101,7 @@ Result<uint64_t> parse_eos_token_id(const nlohmann::json& text_cfg, const nlohma
 }
 
 Result<bool> read_optional_pos_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out) {
-    const auto it = obj.find(key);
-    if (it == obj.end() || it->is_null()) {
+    if (const auto it = obj.find(key); it == obj.end() || it->is_null()) {
         return Result<bool>::success(true);
     }
     if (!read_pos_u32(obj, key, out)) {

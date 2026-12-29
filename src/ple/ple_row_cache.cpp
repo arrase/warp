@@ -61,8 +61,8 @@ warp_status_t PleRowCache::init(uint32_t cache_rows) {
 
     try {
         std::vector<uint8_t> new_payload(payload_bytes, 0U);
-        std::vector<uint64_t> new_tags(cache_rows, kEmptyTag);
-        std::vector<uint32_t> new_lru(num_sets, kInitialLruOrderWay8);
+        std::vector new_tags(cache_rows, kEmptyTag);
+        std::vector new_lru(num_sets, kInitialLruOrderWay8);
 
         payload_ = std::move(new_payload);
         tags_ = std::move(new_tags);
