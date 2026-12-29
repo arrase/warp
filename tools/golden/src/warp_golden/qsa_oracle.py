@@ -7,10 +7,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import ml_dtypes
 import numpy as np
 
-from warp_golden.package import GoldenError, write_package
+from warp_golden.package import (
+    GoldenError,
+    write_package,
+)
+from warp_golden.package import (
+    sigmoid_f64 as _sigmoid_f64,
+)
+from warp_golden.package import (
+    to_bf16 as _to_bf16,
+)
+from warp_golden.package import (
+    to_f64_finite as _to_f64_finite,
+)
 from warp_golden.quant_oracle import (
     E2M1_MAX_FINITE,
     E4M3_MAX_FINITE,
@@ -217,24 +228,6 @@ class QsaAttentionStepResult:
     o_gated_f64: np.ndarray
     o_proj_f64: np.ndarray
     next_kv_state: QsaKvState
-
-
-def _to_f64_finite(arr: np.ndarray, name: str) -> np.ndarray:
-    out = np.ascontiguousarray(arr, dtype=np.float64)
-    if not bool(np.isfinite(out).all()):
-        raise GoldenError(f"{name} contains non-finite values")
-    return out
-
-
-def _to_bf16(arr: np.ndarray) -> np.ndarray:
-    return np.ascontiguousarray(arr, dtype=ml_dtypes.bfloat16)
-
-
-def _sigmoid_f64(x: np.ndarray) -> np.ndarray:
-    pos = x >= 0.0
-    exp_neg = np.exp(np.where(pos, -x, 0.0))
-    exp_pos = np.exp(np.where(pos, 0.0, x))
-    return np.asarray(np.where(pos, 1.0 / (1.0 + exp_neg), exp_pos / (1.0 + exp_pos)), dtype=np.float64)
 
 
 def _validate_qsa_config(config: QsaConfig) -> None:

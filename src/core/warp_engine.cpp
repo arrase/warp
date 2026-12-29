@@ -107,8 +107,14 @@ compute_kv_admission_geometry(const ModelFootprintSpec& spec, uint32_t max_chunk
     if (spec.kv.swa_layers > 0U) {
         uint32_t bt = 0U;
         uint32_t ids = 1U;
-        if (compute_codec_block_tokens(spec.kv.swa_kv_heads, spec.kv.swa_head_dim, false, kv_codec,
-                                       bt, ids)) {
+        if (compute_codec_block_tokens(
+                CodecBlockQuery{
+                    .kv_heads = spec.kv.swa_kv_heads,
+                    .head_dim = spec.kv.swa_head_dim,
+                    .k_eq_v = false,
+                    .codec = kv_codec,
+                },
+                bt, ids)) {
             out.swa_layers = spec.kv.swa_layers;
             out.swa_block_tokens = bt;
             out.swa_ids_per_logical = ids;
@@ -118,8 +124,15 @@ compute_kv_admission_geometry(const ModelFootprintSpec& spec, uint32_t max_chunk
         uint32_t bt = 0U;
         uint32_t ids = 1U;
         if (compute_codec_block_tokens(
-                spec.kv.global_kv_heads, spec.kv.global_head_dim, spec.kv.global_k_eq_v, kv_codec,
-                bt, ids, spec.kv.qsa_indexer_head_dim, spec.kv.qsa_indexer_compress_ratio)) {
+                CodecBlockQuery{
+                    .kv_heads = spec.kv.global_kv_heads,
+                    .head_dim = spec.kv.global_head_dim,
+                    .k_eq_v = spec.kv.global_k_eq_v,
+                    .codec = kv_codec,
+                    .qsa_indexer_head_dim = spec.kv.qsa_indexer_head_dim,
+                    .qsa_indexer_compress_ratio = spec.kv.qsa_indexer_compress_ratio,
+                },
+                bt, ids)) {
             out.global_layers = spec.kv.global_layers;
             out.global_block_tokens = bt;
             out.global_ids_per_logical = ids;
@@ -504,9 +517,9 @@ void sync_residency_from_manager(const ModelResidencyManager* mgr,
     if (const std::optional<ResidencyModelInfo> rinfo = mgr->query(entry.model_id);
         rinfo.has_value()) {
         entry.residency = rinfo->residency;
-        entry.mem.host_parked_bytes = rinfo->host_parked_bytes;
-        entry.mem.host_mlocked_bytes = rinfo->host_mlocked_bytes;
-        entry.mem.is_mlocked = rinfo->is_mlocked;
+        entry.mem.host.parked_bytes = rinfo->host_parked_bytes;
+        entry.mem.host.mlocked_bytes = rinfo->host_mlocked_bytes;
+        entry.mem.host.is_mlocked = rinfo->is_mlocked;
     }
 }
 
@@ -544,7 +557,7 @@ make_scheduler_config_from_entry(const detail::LoadedModelEntry& entry) noexcept
     cfg.enable_cuda_graphs = entry.active_config.cuda_graphs_enabled;
     cfg.speculative = entry.active_config.speculative;
     cfg.vision_mode = entry.active_config.vision_mode;
-    cfg.moe_vram_budget_bytes = entry.mem.vram_moe_budget_bytes;
+    cfg.moe_vram_budget_bytes = entry.mem.moe.vram_budget_bytes;
     cfg.moe_max_pages = static_cast<size_t>(entry.planned_moe_pages);
     cfg.is_hybrid_elastic = (entry.active_config.profile == WARP_PROFILE_HYBRID_ELASTIC);
     return cfg;
@@ -614,12 +627,12 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.last_active_ns = last_active_ns;
     rec.vram_weights_bytes = entry.mem.vram_weights_bytes;
     rec.moe.vram_budget_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_moe_budget_bytes : 0ULL;
+        (state != ModelLifecycleState::RamParked) ? entry.mem.moe.vram_budget_bytes : 0ULL;
     rec.moe.vram_mapped_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_moe_bytes : 0ULL;
+        (state != ModelLifecycleState::RamParked) ? entry.mem.moe.vram_bytes : 0ULL;
     rec.moe.hot_experts =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.moe_hot_experts : 0U;
-    rec.moe.total_experts = entry.mem.moe_total_experts;
+        (state != ModelLifecycleState::RamParked) ? entry.mem.moe.hot_experts : 0U;
+    rec.moe.total_experts = entry.mem.moe.total_experts;
     rec.vram_kv_budget_bytes = entry.mem.vram_kv_budget_bytes;
     if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
         state != ModelLifecycleState::RamParked) {
@@ -629,18 +642,18 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
     rec.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
     rec.vision.vram_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_vision_bytes : 0ULL;
+        (state != ModelLifecycleState::RamParked) ? entry.mem.vision.vram_bytes : 0ULL;
     rec.audio.vram_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_audio_bytes : 0ULL;
+        (state != ModelLifecycleState::RamParked) ? entry.mem.audio.vram_bytes : 0ULL;
     rec.persistent_scratch_bytes = entry.mem.persistent_scratch_bytes;
-    rec.vision.pinned_bytes = entry.mem.pinned_vision_bytes;
-    rec.audio.pinned_bytes = entry.mem.pinned_audio_bytes;
-    rec.host.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
-    rec.host.parked_bytes = entry.mem.host_parked_bytes;
-    rec.host.mlocked_bytes = entry.mem.host_mlocked_bytes;
+    rec.vision.pinned_bytes = entry.mem.vision.pinned_bytes;
+    rec.audio.pinned_bytes = entry.mem.audio.pinned_bytes;
+    rec.host.pinned_ram_bytes = entry.mem.host.pinned_ram_bytes;
+    rec.host.parked_bytes = entry.mem.host.parked_bytes;
+    rec.host.mlocked_bytes = entry.mem.host.mlocked_bytes;
     rec.host.ram_bytes = entry.spec.weights.host_ram_bytes;
-    rec.host.ple_bytes = entry.mem.host_ple_bytes;
-    rec.host.is_mlocked = entry.mem.is_mlocked;
+    rec.host.ple_bytes = entry.mem.host.ple_bytes;
+    rec.host.is_mlocked = entry.mem.host.is_mlocked;
     return rec;
 }
 
@@ -1783,18 +1796,18 @@ void populate_embed_model_entry(const ResolvedModelConfig& resolved,
     entry.active_config.vision_mode = spec.vision_mode;
     entry.active_config.audio_mode = spec.audio_mode;
     entry.mem.vram_weights_bytes = spec.vram_weights_bytes;
-    entry.mem.vram_vision_bytes = spec.vram_vision_bytes;
-    entry.mem.pinned_vision_bytes = spec.pinned_vision_bytes;
-    entry.mem.vram_audio_bytes = spec.vram_audio_bytes;
-    entry.mem.pinned_audio_bytes = spec.pinned_audio_bytes;
+    entry.mem.vision.vram_bytes = spec.vram_vision_bytes;
+    entry.mem.vision.pinned_bytes = spec.pinned_vision_bytes;
+    entry.mem.audio.vram_bytes = spec.vram_audio_bytes;
+    entry.mem.audio.pinned_bytes = spec.pinned_audio_bytes;
     entry.mem.vram_kv_budget_bytes = 0ULL;
     entry.mem.vram_gdn_bytes = 0ULL;
     entry.mem.vram_graphs_bytes = entry.embed_facade->graphs_reserved_bytes();
     entry.mem.persistent_scratch_bytes = entry.embed_facade->persistent_scratch_bytes();
-    entry.mem.has_vision = spec.supports_vision;
-    entry.mem.has_audio = spec.supports_audio;
-    if (entry.mem.pinned_ram_bytes == 0ULL && spec.pinned_ram_bytes > 0ULL) {
-        entry.mem.pinned_ram_bytes = spec.pinned_ram_bytes;
+    entry.mem.vision.present = spec.supports_vision;
+    entry.mem.audio.present = spec.supports_audio;
+    if (entry.mem.host.pinned_ram_bytes == 0ULL && spec.pinned_ram_bytes > 0ULL) {
+        entry.mem.host.pinned_ram_bytes = spec.pinned_ram_bytes;
     }
     entry.max_batch = std::max(1U, (resolved.max_batch > 0U) ? resolved.max_batch : spec.max_batch);
     entry.max_context_tokens =
@@ -1833,11 +1846,11 @@ void sync_entry_media_presence(detail::LoadedModelEntry& entry,
     }
     const bool always_res_disabled = entry.spec.vision.always_resident &&
                                      (entry.active_config.vision_mode == WARP_VISION_MODE_DISABLED);
-    entry.mem.has_vision =
+    entry.mem.vision.present =
         always_res_disabled ? false : (media_caps.vision.has_weights || entry.spec.has_vision());
-    entry.mem.has_audio =
+    entry.mem.audio.present =
         always_res_disabled ? false : (media_caps.audio.has_weights || entry.spec.vision.has_audio);
-    if (!entry.mem.has_vision) {
+    if (!entry.mem.vision.present) {
         entry.active_config.vision_mode = WARP_VISION_MODE_DISABLED;
     }
 }
@@ -1865,15 +1878,15 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     const scheduler::EngineMemorySnapshot mem = entry.chat_facade->memory_snapshot();
     const MoeArena* moe = entry.chat_facade->moe_arena();
     entry.mem.vram_weights_bytes = facade_total_vram_weights_bytes(*entry.chat_facade, mem);
-    entry.mem.vram_moe_bytes = facade_vram_moe_bytes(mem, moe);
-    entry.mem.moe_hot_experts = facade_moe_hot_experts(mem, moe);
+    entry.mem.moe.vram_bytes = facade_vram_moe_bytes(mem, moe);
+    entry.mem.moe.hot_experts = facade_moe_hot_experts(mem, moe);
     if (const uint32_t total_exp = facade_moe_total_experts(mem, moe); total_exp > 0U) {
-        entry.mem.moe_total_experts = total_exp;
+        entry.mem.moe.total_experts = total_exp;
     }
     entry.active_config.speculative = entry.chat_facade->active_speculative_mode();
     const scheduler::MediaCapabilities media_caps = entry.chat_facade->media_capabilities();
-    entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
-    entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
+    entry.mem.vision.vram_bytes = mem.vram_vision_bytes;
+    entry.mem.vision.pinned_bytes = mem.pinned_vision_bytes;
     sync_entry_media_presence(entry, media_caps);
     if (mem.kv_budget_bytes > 0ULL) {
         entry.mem.vram_kv_budget_bytes = mem.kv_budget_bytes;
@@ -1904,17 +1917,17 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
     snap.max_logits_rows = entry.max_logits_rows;
     snap.mem.vram_weights_bytes = entry.mem.vram_weights_bytes;
-    snap.mem.vram_moe_bytes = entry.mem.vram_moe_bytes;
-    snap.mem.moe_hot_experts = entry.mem.moe_hot_experts;
-    snap.mem.moe_total_experts = entry.mem.moe_total_experts;
+    snap.mem.moe.vram_bytes = entry.mem.moe.vram_bytes;
+    snap.mem.moe.hot_experts = entry.mem.moe.hot_experts;
+    snap.mem.moe.total_experts = entry.mem.moe.total_experts;
     snap.mem.vram_kv_budget_bytes = entry.mem.vram_kv_budget_bytes;
     snap.mem.vram_kv_bytes = init_metrics.vram_kv_bytes;
     snap.mem.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
     snap.mem.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
-    snap.mem.vram_vision_bytes = entry.mem.vram_vision_bytes;
-    snap.mem.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
-    snap.mem.has_vision = entry.mem.has_vision;
-    snap.mem.has_audio = entry.mem.has_audio;
+    snap.mem.vision.vram_bytes = entry.mem.vision.vram_bytes;
+    snap.mem.vision.pinned_bytes = entry.mem.vision.pinned_bytes;
+    snap.mem.vision.present = entry.mem.vision.present;
+    snap.mem.audio.present = entry.mem.audio.present;
 
     scheduler::PipeAEngineFacade* raw_chat = entry.chat_facade.get();
     parkable_arenas = raw_chat->weight_arenas();
@@ -1974,26 +1987,26 @@ void sync_snapshot_from_entry_locked(detail::ModelSnapshot& snap,
     snap.max_logits_rows = entry.max_logits_rows;
     const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
     snap.mem.vram_weights_bytes = active ? entry.mem.vram_weights_bytes : 0ULL;
-    snap.mem.vram_moe_budget_bytes = active ? entry.mem.vram_moe_budget_bytes : 0ULL;
-    snap.mem.vram_moe_bytes = active ? entry.mem.vram_moe_bytes : 0ULL;
-    snap.mem.moe_hot_experts = active ? entry.mem.moe_hot_experts : 0U;
-    snap.mem.moe_total_experts = entry.mem.moe_total_experts;
+    snap.mem.moe.vram_budget_bytes = active ? entry.mem.moe.vram_budget_bytes : 0ULL;
+    snap.mem.moe.vram_bytes = active ? entry.mem.moe.vram_bytes : 0ULL;
+    snap.mem.moe.hot_experts = active ? entry.mem.moe.hot_experts : 0U;
+    snap.mem.moe.total_experts = entry.mem.moe.total_experts;
     snap.mem.vram_kv_budget_bytes = active ? entry.mem.vram_kv_budget_bytes : 0ULL;
     snap.mem.vram_gdn_bytes = active ? entry.mem.vram_gdn_bytes : 0ULL;
     snap.mem.vram_graphs_bytes = active ? entry.mem.vram_graphs_bytes : 0ULL;
-    snap.mem.vram_vision_bytes = active ? entry.mem.vram_vision_bytes : 0ULL;
-    snap.mem.vram_audio_bytes = active ? entry.mem.vram_audio_bytes : 0ULL;
-    snap.mem.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
-    snap.mem.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
-    snap.mem.pinned_audio_bytes = entry.mem.pinned_audio_bytes;
-    snap.mem.has_vision = entry.mem.has_vision;
-    snap.mem.has_audio = entry.mem.has_audio;
-    snap.mem.has_ple = entry.mem.has_ple;
-    snap.mem.host_ple_bytes = entry.mem.host_ple_bytes;
+    snap.mem.vision.vram_bytes = active ? entry.mem.vision.vram_bytes : 0ULL;
+    snap.mem.audio.vram_bytes = active ? entry.mem.audio.vram_bytes : 0ULL;
+    snap.mem.host.pinned_ram_bytes = entry.mem.host.pinned_ram_bytes;
+    snap.mem.vision.pinned_bytes = entry.mem.vision.pinned_bytes;
+    snap.mem.audio.pinned_bytes = entry.mem.audio.pinned_bytes;
+    snap.mem.vision.present = entry.mem.vision.present;
+    snap.mem.audio.present = entry.mem.audio.present;
+    snap.mem.host.has_ple = entry.mem.host.has_ple;
+    snap.mem.host.ple_bytes = entry.mem.host.ple_bytes;
     snap.embedding_dim = entry.embedding_dim;
-    snap.mem.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
-    snap.mem.host_parked_bytes = entry.mem.host_parked_bytes;
-    snap.mem.is_mlocked = entry.mem.is_mlocked;
+    snap.mem.host.mlocked_bytes = entry.mem.host.mlocked_bytes;
+    snap.mem.host.parked_bytes = entry.mem.host.parked_bytes;
+    snap.mem.host.is_mlocked = entry.mem.host.is_mlocked;
     if (!active) {
         snap.mem.vram_kv_bytes = 0ULL;
     }
@@ -2056,15 +2069,15 @@ void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
     const MoeArena* moe = facade.moe_arena();
     entry.mem.vram_weights_bytes = facade_total_vram_weights_bytes(facade, mem);
-    entry.mem.vram_moe_bytes = facade_vram_moe_bytes(mem, moe);
-    entry.mem.moe_hot_experts = facade_moe_hot_experts(mem, moe);
+    entry.mem.moe.vram_bytes = facade_vram_moe_bytes(mem, moe);
+    entry.mem.moe.hot_experts = facade_moe_hot_experts(mem, moe);
     if (const uint32_t total_exp = facade_moe_total_experts(mem, moe); total_exp > 0U) {
-        entry.mem.moe_total_experts = total_exp;
+        entry.mem.moe.total_experts = total_exp;
     }
     entry.active_config.speculative = facade.active_speculative_mode();
     const scheduler::MediaCapabilities media_caps = facade.media_capabilities();
-    entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
-    entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
+    entry.mem.vision.vram_bytes = mem.vram_vision_bytes;
+    entry.mem.vision.pinned_bytes = mem.pinned_vision_bytes;
     sync_entry_media_presence(entry, media_caps);
 }
 
@@ -2116,8 +2129,8 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
     } else {
         entry.mem.vram_kv_budget_bytes = 0ULL;
         entry.mem.vram_graphs_bytes = 0ULL;
-        entry.mem.vram_vision_bytes = 0ULL;
-        entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
+        entry.mem.vision.vram_bytes = 0ULL;
+        entry.mem.vision.pinned_bytes = mem.pinned_vision_bytes;
         sync_entry_media_presence(entry, facade.media_capabilities());
     }
 
@@ -2128,9 +2141,9 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
     const uint64_t embed_pin = entry.spec.effective_pinned_embed_bytes(entry.active_config.flags);
     if (const uint64_t moe_pin = compute_generate_pinned_moe_bytes(entry);
         staging_pin > 0ULL || embed_pin > 0ULL || moe_pin > 0ULL ||
-        entry.mem.pinned_vision_bytes > 0ULL) {
-        entry.mem.pinned_ram_bytes =
-            embed_pin + moe_pin + entry.mem.pinned_vision_bytes + staging_pin;
+        entry.mem.vision.pinned_bytes > 0ULL) {
+        entry.mem.host.pinned_ram_bytes =
+            embed_pin + moe_pin + entry.mem.vision.pinned_bytes + staging_pin;
     }
     if (const int facade_logits = facade.max_logits_rows(); facade_logits > 0) {
         entry.max_logits_rows = static_cast<uint32_t>(facade_logits);
@@ -2143,18 +2156,18 @@ void commit_reconfigured_entry(detail::LoadedModelEntry& entry, const LoadPlanOu
     entry.max_context_tokens = plan.resolved.max_context_tokens;
     entry.max_chunk_tokens = plan.resolved.max_chunk_tokens;
     entry.eval_lm_head_micro_batch = plan.resolved.eval_lm_head_micro_batch;
-    entry.mem.has_ple = entry.spec.has_ple();
-    entry.mem.host_ple_bytes = plan.planned_host_ple_bytes;
+    entry.mem.host.has_ple = entry.spec.has_ple();
+    entry.mem.host.ple_bytes = plan.planned_host_ple_bytes;
     const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
     if (active) {
         entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
         entry.planned_global_kv_pages = plan.planned_global_kv_pages;
         entry.planned_moe_pages = plan.planned_moe_pages;
-        entry.mem.vram_moe_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
+        entry.mem.moe.vram_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
     } else {
-        entry.mem.vram_moe_budget_bytes = 0ULL;
-        entry.mem.vram_moe_bytes = 0ULL;
-        entry.mem.moe_hot_experts = 0U;
+        entry.mem.moe.vram_budget_bytes = 0ULL;
+        entry.mem.moe.vram_bytes = 0ULL;
+        entry.mem.moe.hot_experts = 0U;
     }
 
     if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
@@ -2166,10 +2179,10 @@ void commit_reconfigured_entry(detail::LoadedModelEntry& entry, const LoadPlanOu
     } else if (entry.kind == ModelKind::Embed && entry.embed_facade != nullptr) {
         const EmbedModelSpec es = entry.embed_facade->spec();
         entry.mem.vram_graphs_bytes = active ? entry.embed_facade->graphs_reserved_bytes() : 0ULL;
-        entry.mem.vram_vision_bytes = active ? es.vram_vision_bytes : 0ULL;
-        entry.mem.vram_audio_bytes = active ? es.vram_audio_bytes : 0ULL;
-        entry.mem.pinned_vision_bytes = es.pinned_vision_bytes;
-        entry.mem.pinned_audio_bytes = es.pinned_audio_bytes;
+        entry.mem.vision.vram_bytes = active ? es.vram_vision_bytes : 0ULL;
+        entry.mem.audio.vram_bytes = active ? es.vram_audio_bytes : 0ULL;
+        entry.mem.vision.pinned_bytes = es.pinned_vision_bytes;
+        entry.mem.audio.pinned_bytes = es.pinned_audio_bytes;
         entry.mem.persistent_scratch_bytes = entry.embed_facade->persistent_scratch_bytes();
         entry.active_config.vision_mode = es.vision_mode;
         entry.active_config.audio_mode = es.audio_mode;
@@ -2200,12 +2213,12 @@ struct LoadedModelInitRecords {
     out.entry.spec = spec;
     out.entry.active_config = plan.resolved;
     out.entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-    out.entry.mem.vram_moe_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
-    out.entry.mem.moe_total_experts = spec.moe.layers * spec.moe.num_experts;
+    out.entry.mem.moe.vram_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
+    out.entry.mem.moe.total_experts = spec.moe.layers * spec.moe.num_experts;
     out.entry.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
-    out.entry.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
-    out.entry.mem.has_ple = spec.has_ple();
-    out.entry.mem.host_ple_bytes = plan.planned_host_ple_bytes;
+    out.entry.mem.host.pinned_ram_bytes = outcome.pinned_ram_bytes;
+    out.entry.mem.host.has_ple = spec.has_ple();
+    out.entry.mem.host.ple_bytes = plan.planned_host_ple_bytes;
     out.entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
     out.entry.planned_global_kv_pages = plan.planned_global_kv_pages;
     out.entry.planned_moe_pages = plan.planned_moe_pages;
@@ -2218,12 +2231,12 @@ struct LoadedModelInitRecords {
     out.snap.lifecycle_state = ModelLifecycleState::VramActive;
     out.snap.residency = WARP_RESIDENCY_VRAM_ACTIVE;
     out.snap.active_config = plan.resolved;
-    out.snap.mem.vram_moe_budget_bytes = out.entry.mem.vram_moe_budget_bytes;
-    out.snap.mem.moe_total_experts = out.entry.mem.moe_total_experts;
+    out.snap.mem.moe.vram_budget_bytes = out.entry.mem.moe.vram_budget_bytes;
+    out.snap.mem.moe.total_experts = out.entry.mem.moe.total_experts;
     out.snap.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
-    out.snap.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
-    out.snap.mem.has_ple = out.entry.mem.has_ple;
-    out.snap.mem.host_ple_bytes = out.entry.mem.host_ple_bytes;
+    out.snap.mem.host.pinned_ram_bytes = outcome.pinned_ram_bytes;
+    out.snap.mem.host.has_ple = out.entry.mem.host.has_ple;
+    out.snap.mem.host.ple_bytes = out.entry.mem.host.ple_bytes;
 
     if (outcome.embed_facade != nullptr) {
         populate_embed_model_entry(plan.resolved, std::move(outcome.embed_facade), out.entry,
@@ -2332,7 +2345,7 @@ void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
     dst.profile = static_cast<uint32_t>(snap.active_config.profile);
     dst.prefix_cache_enabled = snap.active_config.prefix_cache_enabled ? 1U : 0U;
     dst.cuda_graphs_enabled = snap.active_config.cuda_graphs_enabled ? 1U : 0U;
-    dst.is_mlocked = snap.mem.is_mlocked ? 1U : 0U;
+    dst.is_mlocked = snap.mem.host.is_mlocked ? 1U : 0U;
 
     if (snap.residency == WARP_RESIDENCY_VRAM_ACTIVE) {
         dst.vram_weights_bytes = (snap.mem.vram_weights_bytes > 0ULL)
@@ -2342,35 +2355,35 @@ void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
         dst.vram_kv_budget_bytes = snap.mem.vram_kv_budget_bytes;
         dst.vram_gdn_bytes = snap.mem.vram_gdn_bytes;
         dst.vram_graphs_bytes = snap.mem.vram_graphs_bytes;
-        dst.vram_moe_bytes = snap.mem.vram_moe_bytes;
-        dst.moe_hot_experts = snap.mem.moe_hot_experts;
-        dst.vram_vision_bytes = snap.mem.vram_vision_bytes;
+        dst.vram_moe_bytes = snap.mem.moe.vram_bytes;
+        dst.moe_hot_experts = snap.mem.moe.hot_experts;
+        dst.vram_vision_bytes = snap.mem.vision.vram_bytes;
     }
 
-    dst.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(snap.mem.pinned_ram_bytes);
-    dst.pinned_ram_bytes = snap.mem.pinned_ram_bytes;
+    dst.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(snap.mem.host.pinned_ram_bytes);
+    dst.pinned_ram_bytes = snap.mem.host.pinned_ram_bytes;
     dst.pinned_driver_ram_overhead_bytes =
-        pinned_driver_ram_overhead_bytes(snap.mem.pinned_ram_bytes);
+        pinned_driver_ram_overhead_bytes(snap.mem.host.pinned_ram_bytes);
     dst.active_weight_bytes_per_token = snap.info.active_weight_bytes_per_token;
     dst.kv_bytes_per_token_per_seq = snap.info.kv_bytes_per_token_per_seq;
     dst.swa_active_kv_bytes_per_seq = snap.info.swa_active_kv_bytes_per_seq;
-    dst.host_mlocked_bytes = snap.mem.host_mlocked_bytes;
-    dst.host_parked_bytes = snap.mem.host_parked_bytes;
-    dst.moe_total_experts = snap.mem.moe_total_experts;
+    dst.host_mlocked_bytes = snap.mem.host.mlocked_bytes;
+    dst.host_parked_bytes = snap.mem.host.parked_bytes;
+    dst.moe_total_experts = snap.mem.moe.total_experts;
     dst.vision_mode = static_cast<uint32_t>(snap.active_config.vision_mode);
-    dst.has_vision = snap.mem.has_vision ? 1U : 0U;
-    dst.pinned_vision_bytes = snap.mem.pinned_vision_bytes;
-    dst.has_audio = snap.mem.has_audio ? 1U : 0U;
+    dst.has_vision = snap.mem.vision.present ? 1U : 0U;
+    dst.pinned_vision_bytes = snap.mem.vision.pinned_bytes;
+    dst.has_audio = snap.mem.audio.present ? 1U : 0U;
     dst.audio_mode = static_cast<uint32_t>(snap.active_config.audio_mode);
     dst.vram_audio_bytes =
-        (snap.residency == WARP_RESIDENCY_VRAM_ACTIVE) ? snap.mem.vram_audio_bytes : 0ULL;
-    dst.pinned_audio_bytes = snap.mem.pinned_audio_bytes;
+        (snap.residency == WARP_RESIDENCY_VRAM_ACTIVE) ? snap.mem.audio.vram_bytes : 0ULL;
+    dst.pinned_audio_bytes = snap.mem.audio.pinned_bytes;
     dst.pipeline =
         static_cast<uint32_t>((snap.kind == ModelKind::Embed) ? WARP_PIPELINE_B : WARP_PIPELINE_A);
     dst.embedding_dim = snap.embedding_dim;
     dst.ple_placement = static_cast<uint32_t>(snap.active_config.ple_placement);
-    dst.has_ple = snap.mem.has_ple ? 1U : 0U;
-    dst.host_ple_bytes = snap.mem.host_ple_bytes;
+    dst.has_ple = snap.mem.host.has_ple ? 1U : 0U;
+    dst.host_ple_bytes = snap.mem.host.ple_bytes;
 }
 
 struct ModelTelemetry {
@@ -2437,22 +2450,22 @@ void apply_model_telemetry_locked(std::vector<detail::ModelSnapshot>& snapshots,
     snap->mem.vram_weights_bytes = tel.vram_weights_bytes;
     snap->mem.vram_kv_bytes = tel.vram_kv_bytes;
     snap->mem.vram_graphs_bytes = tel.vram_graphs_bytes;
-    snap->mem.vram_moe_bytes = tel.vram_moe_bytes;
-    snap->mem.vram_vision_bytes = tel.vram_vision_bytes;
-    snap->mem.pinned_vision_bytes = tel.pinned_vision_bytes;
-    snap->mem.moe_hot_experts = tel.moe_hot_experts;
-    snap->mem.moe_total_experts = tel.moe_total_experts;
+    snap->mem.moe.vram_bytes = tel.vram_moe_bytes;
+    snap->mem.vision.vram_bytes = tel.vram_vision_bytes;
+    snap->mem.vision.pinned_bytes = tel.pinned_vision_bytes;
+    snap->mem.moe.hot_experts = tel.moe_hot_experts;
+    snap->mem.moe.total_experts = tel.moe_total_experts;
     if (tel.has_speculative) {
         snap->active_config.speculative = tel.speculative;
     }
     if (tel.has_vision_mode) {
         snap->active_config.vision_mode = tel.vision_mode;
-        snap->mem.has_vision = tel.has_vision;
-        snap->mem.has_audio = tel.has_audio;
+        snap->mem.vision.present = tel.has_vision;
+        snap->mem.audio.present = tel.has_audio;
     }
     if (tel.has_audio_mode) {
-        snap->mem.vram_audio_bytes = tel.vram_audio_bytes;
-        snap->mem.pinned_audio_bytes = tel.pinned_audio_bytes;
+        snap->mem.audio.vram_bytes = tel.vram_audio_bytes;
+        snap->mem.audio.pinned_bytes = tel.pinned_audio_bytes;
         snap->active_config.audio_mode = tel.audio_mode;
     }
 }
@@ -3042,11 +3055,11 @@ struct ModelLifecycleOps {
         gov_rec->active_config.speculative = entry.active_config.speculative;
         gov_rec->active_config.vision_mode = entry.active_config.vision_mode;
         gov_rec->vram_weights_bytes = entry.mem.vram_weights_bytes;
-        gov_rec->vision.vram_bytes = active ? entry.mem.vram_vision_bytes : 0ULL;
-        gov_rec->vision.pinned_bytes = entry.mem.pinned_vision_bytes;
-        gov_rec->moe.vram_mapped_bytes = active ? entry.mem.vram_moe_bytes : 0ULL;
-        gov_rec->moe.hot_experts = active ? entry.mem.moe_hot_experts : 0U;
-        gov_rec->moe.total_experts = entry.mem.moe_total_experts;
+        gov_rec->vision.vram_bytes = active ? entry.mem.vision.vram_bytes : 0ULL;
+        gov_rec->vision.pinned_bytes = entry.mem.vision.pinned_bytes;
+        gov_rec->moe.vram_mapped_bytes = active ? entry.mem.moe.vram_bytes : 0ULL;
+        gov_rec->moe.hot_experts = active ? entry.mem.moe.hot_experts : 0U;
+        gov_rec->moe.total_experts = entry.mem.moe.total_experts;
         if (entry.admission != nullptr) {
             gov_rec->in_flight_requests = entry.admission->slot.in_flight();
         }
@@ -3064,7 +3077,7 @@ struct ModelLifecycleOps {
         const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
         const uint32_t facade_moe_total = facade_moe_total_experts(mem, moe);
         const uint32_t live_moe_total =
-            (facade_moe_total > 0U) ? facade_moe_total : entry.mem.moe_total_experts;
+            (facade_moe_total > 0U) ? facade_moe_total : entry.mem.moe.total_experts;
 
         uint64_t graphs_bytes = 0ULL;
         uint64_t live_weights = entry.mem.vram_weights_bytes;
@@ -3088,21 +3101,21 @@ struct ModelLifecycleOps {
             agg_vram_moe_bytes += live_moe_bytes;
         }
 
-        const bool live_changed = (entry.mem.vram_moe_bytes != live_moe_bytes) ||
-                                  (entry.mem.moe_hot_experts != live_moe_hot) ||
-                                  (entry.mem.moe_total_experts != live_moe_total) ||
+        const bool live_changed = (entry.mem.moe.vram_bytes != live_moe_bytes) ||
+                                  (entry.mem.moe.hot_experts != live_moe_hot) ||
+                                  (entry.mem.moe.total_experts != live_moe_total) ||
                                   (entry.mem.vram_weights_bytes != live_weights) ||
-                                  (entry.mem.vram_vision_bytes != live_vision_vram) ||
-                                  (entry.mem.pinned_vision_bytes != live_vision_pinned) ||
+                                  (entry.mem.vision.vram_bytes != live_vision_vram) ||
+                                  (entry.mem.vision.pinned_bytes != live_vision_pinned) ||
                                   (entry.active_config.speculative != live_spec) ||
                                   (entry.active_config.vision_mode != live_vis_mode);
 
         entry.mem.vram_graphs_bytes = graphs_bytes;
-        entry.mem.vram_moe_bytes = live_moe_bytes;
-        entry.mem.vram_vision_bytes = live_vision_vram;
-        entry.mem.pinned_vision_bytes = live_vision_pinned;
-        entry.mem.moe_hot_experts = live_moe_hot;
-        entry.mem.moe_total_experts = live_moe_total;
+        entry.mem.moe.vram_bytes = live_moe_bytes;
+        entry.mem.vision.vram_bytes = live_vision_vram;
+        entry.mem.vision.pinned_bytes = live_vision_pinned;
+        entry.mem.moe.hot_experts = live_moe_hot;
+        entry.mem.moe.total_experts = live_moe_total;
         entry.mem.vram_weights_bytes = live_weights;
         entry.active_config.speculative = live_spec;
         entry.active_config.vision_mode = live_vis_mode;
@@ -3126,8 +3139,8 @@ struct ModelLifecycleOps {
             .vision_mode = entry.active_config.vision_mode,
             .has_speculative = true,
             .has_vision_mode = true,
-            .has_vision = entry.mem.has_vision,
-            .has_audio = entry.mem.has_audio,
+            .has_vision = entry.mem.vision.present,
+            .has_audio = entry.mem.audio.present,
         };
     }
 
@@ -3359,10 +3372,10 @@ struct ModelLifecycleOps {
         const ModelLifecycleState final_state = residency_to_settled_lifecycle(entry.residency);
         if (final_state == ModelLifecycleState::RamParked) {
             entry.mem.vram_graphs_bytes = 0ULL;
-            entry.mem.vram_moe_bytes = 0ULL;
-            entry.mem.vram_vision_bytes = 0ULL;
-            entry.mem.vram_audio_bytes = 0ULL;
-            entry.mem.moe_hot_experts = 0U;
+            entry.mem.moe.vram_bytes = 0ULL;
+            entry.mem.vision.vram_bytes = 0ULL;
+            entry.mem.audio.vram_bytes = 0ULL;
+            entry.mem.moe.hot_experts = 0U;
         }
         publish_settled_model_state(entry, final_state);
         return st;
@@ -3462,7 +3475,7 @@ struct ModelLifecycleOps {
         entry.planned_swa_kv_pages = out_plan.planned_swa_kv_pages;
         entry.planned_global_kv_pages = out_plan.planned_global_kv_pages;
         entry.planned_moe_pages = out_plan.planned_moe_pages;
-        entry.mem.vram_moe_budget_bytes = out_plan.feasibility.vram_moe_budget_bytes;
+        entry.mem.moe.vram_budget_bytes = out_plan.feasibility.vram_moe_budget_bytes;
         if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
             sync_active_generate_facade_stats(entry);
         }
@@ -3470,9 +3483,9 @@ struct ModelLifecycleOps {
         const std::optional<ResidencyModelInfo> rinfo =
             eng.rt_.residency_manager->query(entry.model_id);
         entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-        entry.mem.host_parked_bytes = rinfo.has_value() ? rinfo->host_parked_bytes : 0ULL;
-        entry.mem.host_mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
-        entry.mem.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
+        entry.mem.host.parked_bytes = rinfo.has_value() ? rinfo->host_parked_bytes : 0ULL;
+        entry.mem.host.mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
+        entry.mem.host.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
         return WARP_OK;
     }
 
@@ -3556,9 +3569,9 @@ struct ModelLifecycleOps {
                 return;
             }
             entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-            entry.mem.host_parked_bytes = 0ULL;
-            entry.mem.host_mlocked_bytes = 0ULL;
-            entry.mem.is_mlocked = false;
+            entry.mem.host.parked_bytes = 0ULL;
+            entry.mem.host.mlocked_bytes = 0ULL;
+            entry.mem.host.is_mlocked = false;
             sync_residency_model_arenas(entry);
         } else if (parking_from_active) {
             if (const warp_status_t pk_st = eng.rt_.residency_manager->park(entry.model_id, 0U);
@@ -3583,12 +3596,12 @@ struct ModelLifecycleOps {
                       .residency = entry.residency,
                       .vram_weights = active ? entry.mem.vram_weights_bytes : 0ULL,
                       .vram_kv_budget = active ? entry.mem.vram_kv_budget_bytes : 0ULL,
-                      .pinned_ram = entry.mem.pinned_ram_bytes,
+                      .pinned_ram = entry.mem.host.pinned_ram_bytes,
                       .vision_mode = entry.active_config.vision_mode,
-                      .vram_vision = active ? entry.mem.vram_vision_bytes : 0ULL,
-                      .pinned_vision = entry.mem.pinned_vision_bytes,
+                      .vram_vision = active ? entry.mem.vision.vram_bytes : 0ULL,
+                      .pinned_vision = entry.mem.vision.pinned_bytes,
                       .ple_placement = entry.active_config.ple_placement,
-                      .host_ple_bytes = entry.mem.host_ple_bytes,
+                      .host_ple_bytes = entry.mem.host.ple_bytes,
                   });
         complete_command(tr.cmd, WARP_OK);
     }
@@ -3823,14 +3836,14 @@ struct ModelLifecycleOps {
             const std::optional<ResidencyModelInfo> rinfo =
                 eng.rt_.residency_manager->query(stored.model_id);
             stored.residency = WARP_RESIDENCY_RAM_PARKED;
-            stored.mem.host_parked_bytes = rinfo.has_value() ? rinfo->host_parked_bytes : 0ULL;
-            stored.mem.host_mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
-            stored.mem.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
+            stored.mem.host.parked_bytes = rinfo.has_value() ? rinfo->host_parked_bytes : 0ULL;
+            stored.mem.host.mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
+            stored.mem.host.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
             stored.mem.vram_graphs_bytes = 0ULL;
-            stored.mem.vram_moe_bytes = 0ULL;
-            stored.mem.vram_vision_bytes = 0ULL;
-            stored.mem.vram_audio_bytes = 0ULL;
-            stored.mem.moe_hot_experts = 0U;
+            stored.mem.moe.vram_bytes = 0ULL;
+            stored.mem.vision.vram_bytes = 0ULL;
+            stored.mem.audio.vram_bytes = 0ULL;
+            stored.mem.moe.hot_experts = 0U;
             out_state = RamParked;
             stored.admission->slot.reset(RamParked, 0U, 0U, 0U);
             return WARP_OK;
@@ -3934,12 +3947,12 @@ struct ModelLifecycleOps {
                       .residency = stored.residency,
                       .vram_weights = active ? stored.mem.vram_weights_bytes : 0ULL,
                       .vram_kv_budget = active ? stored.mem.vram_kv_budget_bytes : 0ULL,
-                      .pinned_ram = stored.mem.pinned_ram_bytes,
+                      .pinned_ram = stored.mem.host.pinned_ram_bytes,
                       .vision_mode = stored.active_config.vision_mode,
-                      .vram_vision = active ? stored.mem.vram_vision_bytes : 0ULL,
-                      .pinned_vision = stored.mem.pinned_vision_bytes,
+                      .vram_vision = active ? stored.mem.vision.vram_bytes : 0ULL,
+                      .pinned_vision = stored.mem.vision.pinned_bytes,
                       .ple_placement = stored.active_config.ple_placement,
-                      .host_ple_bytes = stored.mem.host_ple_bytes,
+                      .host_ple_bytes = stored.mem.host.ple_bytes,
                   });
         return WARP_OK;
     }
@@ -4036,10 +4049,10 @@ struct PipeBModelLifecycleOps {
         const EmbedModelSpec es = entry.embed_facade->spec();
         const uint64_t graphs_bytes = active ? entry.embed_facade->graphs_reserved_bytes() : 0ULL;
         entry.mem.vram_graphs_bytes = graphs_bytes;
-        entry.mem.vram_vision_bytes = active ? es.vram_vision_bytes : 0ULL;
-        entry.mem.vram_audio_bytes = active ? es.vram_audio_bytes : 0ULL;
-        entry.mem.pinned_vision_bytes = es.pinned_vision_bytes;
-        entry.mem.pinned_audio_bytes = es.pinned_audio_bytes;
+        entry.mem.vision.vram_bytes = active ? es.vram_vision_bytes : 0ULL;
+        entry.mem.audio.vram_bytes = active ? es.vram_audio_bytes : 0ULL;
+        entry.mem.vision.pinned_bytes = es.pinned_vision_bytes;
+        entry.mem.audio.pinned_bytes = es.pinned_audio_bytes;
         if (active) {
             active_weights += entry.mem.vram_weights_bytes;
             ++active_models;
@@ -4049,10 +4062,10 @@ struct PipeBModelLifecycleOps {
             .vram_weights_bytes = active ? entry.mem.vram_weights_bytes : 0ULL,
             .vram_kv_bytes = 0ULL,
             .vram_graphs_bytes = graphs_bytes,
-            .vram_vision_bytes = entry.mem.vram_vision_bytes,
-            .pinned_vision_bytes = entry.mem.pinned_vision_bytes,
-            .vram_audio_bytes = entry.mem.vram_audio_bytes,
-            .pinned_audio_bytes = entry.mem.pinned_audio_bytes,
+            .vram_vision_bytes = entry.mem.vision.vram_bytes,
+            .pinned_vision_bytes = entry.mem.vision.pinned_bytes,
+            .vram_audio_bytes = entry.mem.audio.vram_bytes,
+            .pinned_audio_bytes = entry.mem.audio.pinned_bytes,
             .vision_mode = es.vision_mode,
             .audio_mode = entry.active_config.audio_mode,
             .has_vision_mode = true,
@@ -4147,8 +4160,8 @@ struct PipeBModelLifecycleOps {
         const ModelLifecycleState final_state = residency_to_settled_lifecycle(entry.residency);
         if (final_state == ModelLifecycleState::RamParked) {
             entry.mem.vram_graphs_bytes = 0ULL;
-            entry.mem.vram_vision_bytes = 0ULL;
-            entry.mem.vram_audio_bytes = 0ULL;
+            entry.mem.vision.vram_bytes = 0ULL;
+            entry.mem.audio.vram_bytes = 0ULL;
         }
         publish_settled_state(entry, final_state);
         return st;
@@ -4241,9 +4254,9 @@ struct PipeBModelLifecycleOps {
                 return;
             }
             entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-            entry.mem.host_parked_bytes = 0ULL;
-            entry.mem.host_mlocked_bytes = 0ULL;
-            entry.mem.is_mlocked = false;
+            entry.mem.host.parked_bytes = 0ULL;
+            entry.mem.host.mlocked_bytes = 0ULL;
+            entry.mem.host.is_mlocked = false;
         } else if (parking) {
             if (const warp_status_t pk_st = eng.rt_.residency_manager->park(entry.model_id, 0U);
                 pk_st != WARP_OK) {
@@ -4265,13 +4278,13 @@ struct PipeBModelLifecycleOps {
                       .residency = entry.residency,
                       .vram_weights = active ? entry.mem.vram_weights_bytes : 0ULL,
                       .vram_kv_budget = 0ULL,
-                      .pinned_ram = entry.mem.pinned_ram_bytes,
+                      .pinned_ram = entry.mem.host.pinned_ram_bytes,
                       .vision_mode = entry.active_config.vision_mode,
-                      .vram_vision = active ? entry.mem.vram_vision_bytes : 0ULL,
-                      .pinned_vision = entry.mem.pinned_vision_bytes,
+                      .vram_vision = active ? entry.mem.vision.vram_bytes : 0ULL,
+                      .pinned_vision = entry.mem.vision.pinned_bytes,
                       .audio_mode = entry.active_config.audio_mode,
-                      .vram_audio = active ? entry.mem.vram_audio_bytes : 0ULL,
-                      .pinned_audio = entry.mem.pinned_audio_bytes,
+                      .vram_audio = active ? entry.mem.audio.vram_bytes : 0ULL,
+                      .pinned_audio = entry.mem.audio.pinned_bytes,
                   });
         complete_command(tr.cmd, WARP_OK);
     }
@@ -4346,13 +4359,13 @@ struct PipeBModelLifecycleOps {
                                .residency = stored.residency,
                                .vram_weights = active ? stored.mem.vram_weights_bytes : 0ULL,
                                .vram_kv_budget = 0ULL,
-                               .pinned_ram = stored.mem.pinned_ram_bytes,
+                               .pinned_ram = stored.mem.host.pinned_ram_bytes,
                                .vision_mode = stored.active_config.vision_mode,
-                               .vram_vision = active ? stored.mem.vram_vision_bytes : 0ULL,
-                               .pinned_vision = stored.mem.pinned_vision_bytes,
+                               .vram_vision = active ? stored.mem.vision.vram_bytes : 0ULL,
+                               .pinned_vision = stored.mem.vision.pinned_bytes,
                                .audio_mode = stored.active_config.audio_mode,
-                               .vram_audio = active ? stored.mem.vram_audio_bytes : 0ULL,
-                               .pinned_audio = stored.mem.pinned_audio_bytes,
+                               .vram_audio = active ? stored.mem.audio.vram_bytes : 0ULL,
+                               .pinned_audio = stored.mem.audio.pinned_bytes,
                            });
         complete_command(cmd, WARP_OK);
     }

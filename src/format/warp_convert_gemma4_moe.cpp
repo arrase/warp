@@ -159,50 +159,15 @@ Result<MoeLayerPlan> validate_gemma4_moe_layer_experts(const SafetensorsCheckpoi
                                                        const std::string& prefix) {
     const std::string gate_up_name = prefix + "experts.gate_up_proj";
     const std::string down_name = prefix + "experts.down_proj";
-
-    const TensorInfo* gu_info = ckpt.find(gate_up_name);
-    if (gu_info == nullptr) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("missing required 3D expert tensor '{}'", gate_up_name));
-    }
-    if (!float_dtype_to_codec(gu_info->dtype).has_value()) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
-                        gate_up_name, dtype_name(gu_info->dtype)));
-    }
-    if (const uint64_t gate_up_rows = static_cast<uint64_t>(cfg.moe_intermediate_size) * 2ULL;
-        gu_info->shape.size() != 3U || gu_info->shape[0] != cfg.num_experts ||
-        gu_info->shape[1] != gate_up_rows || gu_info->shape[2] != cfg.hidden_size) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", gate_up_name,
-                        cfg.num_experts, gate_up_rows, cfg.hidden_size));
-    }
-
-    const TensorInfo* down_info = ckpt.find(down_name);
-    if (down_info == nullptr) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("missing required 3D expert tensor '{}'", down_name));
-    }
-    if (!float_dtype_to_codec(down_info->dtype).has_value()) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
-                        down_name, dtype_name(down_info->dtype)));
-    }
-    if (down_info->shape.size() != 3U || down_info->shape[0] != cfg.num_experts ||
-        down_info->shape[1] != cfg.hidden_size ||
-        down_info->shape[2] != cfg.moe_intermediate_size) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", down_name,
-                        cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size));
-    }
-
-    return Result<MoeLayerPlan>::success(MoeLayerPlan{
-        .layer_index = static_cast<int32_t>(layer_idx),
-        .gate_up_src_name = gate_up_name,
-        .down_src_name = down_name,
-        .gate_up_dtype = gu_info->dtype,
-        .down_dtype = down_info->dtype,
-    });
+    return validate_moe_layer_3d_experts(ckpt,
+                                         Moe3DLayerSpec{
+                                             .layer_index = layer_idx,
+                                             .num_experts = cfg.num_experts,
+                                             .hidden_size = cfg.hidden_size,
+                                             .moe_intermediate_size = cfg.moe_intermediate_size,
+                                             .gate_up_name = gate_up_name,
+                                             .down_name = down_name,
+                                         });
 }
 
 Result<bool> plan_gemma4_moe_layer(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
@@ -317,33 +282,22 @@ Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options, const Safetens
     }
     const Gemma4MoeConfig& cfg = *cfg_res.value;
 
-    auto moe_layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
-        .codec = WarpCodec::INT4_SYM_G32,
-        .activation = MoeActivation::GeGlu,
-        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
-        .num_layers = cfg.num_hidden_layers,
-        .num_experts = cfg.num_experts,
-        .top_k = cfg.top_k_experts,
-        .hidden_size = cfg.hidden_size,
-        .intermediate_size = cfg.moe_intermediate_size,
-        .norm_topk_prob = true,
-    });
-    if (!moe_layout_res.ok()) {
-        return Result<LayoutPlan>::failure(std::move(moe_layout_res.error));
+    auto moe_plan_res =
+        init_moe_plan(options, MoeBlobLayoutSpec{
+                                   .codec = WarpCodec::INT4_SYM_G32,
+                                   .activation = MoeActivation::GeGlu,
+                                   .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+                                   .num_layers = cfg.num_hidden_layers,
+                                   .num_experts = cfg.num_experts,
+                                   .top_k = cfg.top_k_experts,
+                                   .hidden_size = cfg.hidden_size,
+                                   .intermediate_size = cfg.moe_intermediate_size,
+                                   .norm_topk_prob = true,
+                               });
+    if (!moe_plan_res.ok()) {
+        return Result<LayoutPlan>::failure(std::move(moe_plan_res.error));
     }
-
-    Result<MoeExpertProfile> prof_res =
-        options.expert_profile_path.empty()
-            ? make_uniform_moe_profile(cfg.num_hidden_layers, cfg.num_experts)
-            : load_moe_profile_file(options.expert_profile_path, cfg.num_hidden_layers,
-                                    cfg.num_experts);
-    if (!prof_res.ok()) {
-        return Result<LayoutPlan>::failure(std::move(prof_res.error));
-    }
-    auto prof_bytes_res = serialize_moe_prof(*prof_res.value);
-    if (!prof_bytes_res.ok()) {
-        return Result<LayoutPlan>::failure(std::move(prof_bytes_res.error));
-    }
+    MoePlan& moe_plan = *moe_plan_res.value;
 
     meta_inputs.default_model_id = std::string(kDefaultGemma4MoeModelId);
     meta_inputs.default_upstream_repo = std::string(kDefaultGemma4MoeRepo);
@@ -380,12 +334,6 @@ Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options, const Safetens
     const uint64_t per_layer_tensors = options.fuse_gate_up ? 17ULL : 18ULL;
     plan.dense_plan.reserve(static_cast<size_t>((cfg.num_hidden_layers * per_layer_tensors) +
                                                 (options.mxfp8_lm_head ? 2ULL : 1ULL)));
-
-    MoePlan moe_plan;
-    moe_plan.layout = std::move(*moe_layout_res.value);
-    moe_plan.layout_json_text = serialize_moe_layout_json(moe_plan.layout);
-    moe_plan.prof_bytes = std::move(*prof_bytes_res.value);
-    moe_plan.layers.reserve(cfg.num_hidden_layers);
 
     for (uint32_t i = 0U; i < cfg.num_hidden_layers; ++i) {
         if (auto r = plan_gemma4_moe_layer(ckpt, options, cfg, i, plan, moe_plan); !r.ok()) {

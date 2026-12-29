@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -51,68 +52,70 @@ constexpr std::array<double, 15U> kIq4NlMidF64 = {
 
 // Exact 4-step branchless nearest-neighbor lookup matching best_index_int8(16, kIq4NlLut, x)
 // with upper-index tie-breaking at exact midpoints.
-[[nodiscard]] inline uint8_t best_index_iq4_nl(double x) noexcept {
+[[nodiscard]] inline uint32_t best_index_iq4_nl(double x) noexcept {
     uint32_t idx = (x >= kIq4NlMidF64[7]) ? 8U : 0U;
     idx += (x >= kIq4NlMidF64[idx + 3U]) ? 4U : 0U;
     idx += (x >= kIq4NlMidF64[idx + 1U]) ? 2U : 0U;
     idx += (x >= kIq4NlMidF64[idx]) ? 1U : 0U;
-    return static_cast<uint8_t>(idx);
+    return idx;
+}
+
+template <DType SrcDType> struct RawElemType {
+    using type = float;
+};
+
+template <> struct RawElemType<DType::BF16> {
+    using type = uint16_t;
+};
+
+template <> struct RawElemType<DType::F16> {
+    using type = uint16_t;
+};
+
+template <DType SrcDType>
+[[nodiscard]] inline bool decode_elem(typename RawElemType<SrcDType>::type raw,
+                                      double& out) noexcept {
+    if constexpr (SrcDType == DType::BF16) {
+        if ((raw & 0x7F80U) == 0x7F80U) {
+            return false;
+        }
+        out = bf16_to_f64(raw);
+        return true;
+    } else if constexpr (SrcDType == DType::F16) {
+        if ((raw & 0x7C00U) == 0x7C00U) {
+            return false;
+        }
+        out = f16_to_f64(raw);
+        return true;
+    } else {
+        if (!std::isfinite(raw)) {
+            return false;
+        }
+        out = static_cast<double>(raw);
+        return true;
+    }
 }
 
 template <DType SrcDType>
 [[nodiscard]] bool decode_block_32(std::span<const std::byte> src, uint64_t elem_offset,
                                    std::array<double, ple::kPleBlockElems>& vals,
                                    double& max_signed_val) noexcept {
+    using RawT = RawElemType<SrcDType>::type;
+    std::array<RawT, ple::kPleBlockElems> raw{};
+    const auto slice = src.subspan(static_cast<size_t>(elem_offset) * sizeof(RawT), sizeof(raw));
+    std::memcpy(raw.data(), slice.data(), sizeof(raw));
+
     double max_abs = 0.0;
     double signed_extreme = 0.0;
-
-    if constexpr (SrcDType == DType::BF16) {
-        constexpr size_t kElemBytes = 2U;
-        std::array<uint16_t, ple::kPleBlockElems> raw{};
-        const auto slice = src.subspan(static_cast<size_t>(elem_offset) * kElemBytes, sizeof(raw));
-        std::memcpy(raw.data(), slice.data(), sizeof(raw));
-        for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
-            if ((raw[j] & 0x7F80U) == 0x7F80U) {
-                return false;
-            }
-            const double v = bf16_to_f64(raw[j]);
-            vals[j] = v;
-            if (const double a = std::fabs(v); a > max_abs) {
-                max_abs = a;
-                signed_extreme = v;
-            }
+    for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
+        double v = 0.0;
+        if (!decode_elem<SrcDType>(raw[j], v)) {
+            return false;
         }
-    } else if constexpr (SrcDType == DType::F16) {
-        constexpr size_t kElemBytes = 2U;
-        std::array<uint16_t, ple::kPleBlockElems> raw{};
-        const auto slice = src.subspan(static_cast<size_t>(elem_offset) * kElemBytes, sizeof(raw));
-        std::memcpy(raw.data(), slice.data(), sizeof(raw));
-        for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
-            if ((raw[j] & 0x7C00U) == 0x7C00U) {
-                return false;
-            }
-            const double v = f16_to_f64(raw[j]);
-            vals[j] = v;
-            if (const double a = std::fabs(v); a > max_abs) {
-                max_abs = a;
-                signed_extreme = v;
-            }
-        }
-    } else {
-        constexpr size_t kElemBytes = 4U;
-        std::array<float, ple::kPleBlockElems> raw{};
-        const auto slice = src.subspan(static_cast<size_t>(elem_offset) * kElemBytes, sizeof(raw));
-        std::memcpy(raw.data(), slice.data(), sizeof(raw));
-        for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
-            if (!std::isfinite(raw[j])) {
-                return false;
-            }
-            const auto v = static_cast<double>(raw[j]);
-            vals[j] = v;
-            if (const double a = std::fabs(v); a > max_abs) {
-                max_abs = a;
-                signed_extreme = v;
-            }
+        vals[j] = v;
+        if (const double a = std::fabs(v); a > max_abs) {
+            max_abs = a;
+            signed_extreme = v;
         }
     }
 
@@ -120,9 +123,31 @@ template <DType SrcDType>
     return true;
 }
 
+[[nodiscard]] bool refine_iq4_nl_scale_step(const std::array<double, ple::kPleBlockElems>& vals,
+                                            double& scale) noexcept {
+    if (scale == 0.0 || !std::isfinite(scale)) {
+        return false;
+    }
+    const double inv_scale = 1.0 / scale;
+    const bool use_mul = std::isfinite(inv_scale) && inv_scale != 0.0;
+    double sum_wg = 0.0;
+    double sum_gg = 0.0;
+    for (const double v : vals) {
+        const double scaled = use_mul ? (v * inv_scale) : (v / scale);
+        const double g = kIq4NlLutF64[best_index_iq4_nl(scaled)];
+        sum_wg += v * g;
+        sum_gg += g * g;
+    }
+    if (sum_gg == 0.0) {
+        return false;
+    }
+    scale = sum_wg / sum_gg;
+    return true;
+}
+
 template <DType SrcDType>
 [[nodiscard]] bool quantize_iq4_nl_block(std::span<const std::byte> src, uint64_t elem_offset,
-                                         uint8_t* dst_block) noexcept {
+                                         std::span<std::byte> dst_block) noexcept {
     std::array<double, ple::kPleBlockElems> vals{};
     double max_val = 0.0;
     if (!decode_block_32<SrcDType>(src, elem_offset, vals, max_val)) {
@@ -130,7 +155,7 @@ template <DType SrcDType>
     }
 
     if (max_val == 0.0) {
-        std::memset(dst_block, 0, ple::kPleBlockBytes);
+        std::ranges::fill(dst_block, std::byte{0});
         return true;
     }
 
@@ -138,34 +163,20 @@ template <DType SrcDType>
     // 2-step L2 scale refinement (Gate E2 winner).
     double scale = max_val / kIq4NlLutF64[0];
     for (uint32_t step = 0U; step < kL2RefineSteps; ++step) {
-        if (scale == 0.0 || !std::isfinite(scale)) {
+        if (!refine_iq4_nl_scale_step(vals, scale)) {
             break;
         }
-        const double inv_scale = 1.0 / scale;
-        const bool use_mul = std::isfinite(inv_scale) && inv_scale != 0.0;
-        double sum_wg = 0.0;
-        double sum_gg = 0.0;
-        for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
-            const double scaled = use_mul ? (vals[j] * inv_scale) : (vals[j] / scale);
-            const double g = kIq4NlLutF64[best_index_iq4_nl(scaled)];
-            sum_wg += vals[j] * g;
-            sum_gg += g * g;
-        }
-        if (sum_gg == 0.0) {
-            break;
-        }
-        scale = sum_wg / sum_gg;
     }
 
     const double clamped = std::clamp(scale, -kFp16MaxFinite, kFp16MaxFinite);
     const uint16_t d_f16 = f32_to_f16(static_cast<float>(clamped));
     if ((d_f16 & 0x7C00U) == 0x7C00U) {
-        std::memset(dst_block, 0, ple::kPleBlockBytes);
+        std::ranges::fill(dst_block, std::byte{0});
         return true;
     }
     const double d_val = f16_to_f64(d_f16);
     if (d_val == 0.0 || !std::isfinite(d_val)) {
-        std::memset(dst_block, 0, ple::kPleBlockBytes);
+        std::ranges::fill(dst_block, std::byte{0});
         return true;
     }
 
@@ -173,67 +184,92 @@ template <DType SrcDType>
     const bool use_mul = std::isfinite(inv_d) && inv_d != 0.0;
 
     dst_block[ple::kPleBlockScaleOffsetBytes] =
-        static_cast<uint8_t>(static_cast<uint32_t>(d_f16) & 0xFFU);
+        static_cast<std::byte>(static_cast<uint32_t>(d_f16) & 0xFFU);
     dst_block[ple::kPleBlockScaleOffsetBytes + 1U] =
-        static_cast<uint8_t>((static_cast<uint32_t>(d_f16) >> 8U) & 0xFFU);
+        static_cast<std::byte>((static_cast<uint32_t>(d_f16) >> 8U) & 0xFFU);
 
-    uint8_t* const qs = dst_block + ple::kPleBlockNibblesOffsetBytes;
+    const auto qs = dst_block.subspan(ple::kPleBlockNibblesOffsetBytes, ple::kPleBlockHalfElems);
     for (size_t j = 0U; j < ple::kPleBlockHalfElems; ++j) {
         const double s_lo = use_mul ? (vals[j] * inv_d) : (vals[j] / d_val);
         const double s_hi = use_mul ? (vals[j + ple::kPleBlockHalfElems] * inv_d)
                                     : (vals[j + ple::kPleBlockHalfElems] / d_val);
-        const uint8_t q_lo = best_index_iq4_nl(s_lo);
-        const uint8_t q_hi = best_index_iq4_nl(s_hi);
-        qs[j] = static_cast<uint8_t>(q_lo | static_cast<uint8_t>(q_hi << 4U));
+        const auto q_lo = static_cast<std::byte>(best_index_iq4_nl(s_lo));
+        const auto q_hi = static_cast<std::byte>(best_index_iq4_nl(s_hi));
+        qs[j] = q_lo | (q_hi << 4U);
     }
     return true;
 }
 
-template <DType SrcDType>
-[[nodiscard]] bool run_iq4_nl_quantize(std::span<const std::byte> src, uint64_t row_count,
-                                       uint64_t row_dim, uint8_t* dst, size_t active_threads) {
-    const uint64_t blocks_per_row = row_dim / ple::kPleBlockElems;
-    const uint64_t row_bytes = blocks_per_row * ple::kPleBlockBytes;
-    const uint64_t num_chunks = (row_count + kRowsPerWorkChunk - 1ULL) / kRowsPerWorkChunk;
-
+struct Iq4NlWorkState {
+    std::span<const std::byte> src;
+    std::span<std::byte> dst;
+    uint64_t row_count = 0ULL;
+    uint64_t row_dim = 0ULL;
+    uint64_t blocks_per_row = 0ULL;
+    uint64_t row_bytes = 0ULL;
+    uint64_t num_chunks = 0ULL;
     std::atomic<uint64_t> next_chunk{0ULL};
     std::atomic<bool> failed{false};
+};
 
-    auto worker = [src, row_count, row_dim, blocks_per_row, row_bytes, num_chunks, dst, &next_chunk,
-                   &failed] {
-        while (!failed.load(std::memory_order_relaxed)) {
-            const uint64_t chunk_idx = next_chunk.fetch_add(1ULL, std::memory_order_relaxed);
-            if (chunk_idx >= num_chunks) {
+template <DType SrcDType>
+[[nodiscard]] bool quantize_iq4_nl_row(const Iq4NlWorkState& state, uint64_t row_idx) noexcept {
+    const uint64_t row_elem = row_idx * state.row_dim;
+    const auto dst_row = state.dst.subspan(static_cast<size_t>(row_idx * state.row_bytes),
+                                           static_cast<size_t>(state.row_bytes));
+    for (uint64_t blk = 0ULL; blk < state.blocks_per_row; ++blk) {
+        if (!quantize_iq4_nl_block<SrcDType>(
+                state.src, row_elem + (blk * ple::kPleBlockElems),
+                dst_row.subspan(static_cast<size_t>(blk * ple::kPleBlockBytes),
+                                ple::kPleBlockBytes))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <DType SrcDType> void run_iq4_nl_worker(Iq4NlWorkState& state) noexcept {
+    while (!state.failed.load()) {
+        const uint64_t chunk_idx = state.next_chunk.fetch_add(1ULL);
+        if (chunk_idx >= state.num_chunks) {
+            return;
+        }
+        const uint64_t r0 = chunk_idx * kRowsPerWorkChunk;
+        const uint64_t r1 = std::min<uint64_t>(state.row_count, r0 + kRowsPerWorkChunk);
+        for (uint64_t r = r0; r < r1; ++r) {
+            if (!quantize_iq4_nl_row<SrcDType>(state, r)) {
+                state.failed.store(true);
                 return;
             }
-            const uint64_t r0 = chunk_idx * kRowsPerWorkChunk;
-            const uint64_t r1 = std::min<uint64_t>(row_count, r0 + kRowsPerWorkChunk);
-            for (uint64_t r = r0; r < r1; ++r) {
-                const uint64_t row_elem = r * row_dim;
-                uint8_t* const dst_row = dst + (r * row_bytes);
-                for (uint64_t blk = 0ULL; blk < blocks_per_row; ++blk) {
-                    if (!quantize_iq4_nl_block<SrcDType>(src,
-                                                         row_elem + (blk * ple::kPleBlockElems),
-                                                         dst_row + (blk * ple::kPleBlockBytes))) {
-                        failed.store(true, std::memory_order_relaxed);
-                        return;
-                    }
-                }
-            }
         }
-    };
+    }
+}
+
+template <DType SrcDType>
+[[nodiscard]] bool run_iq4_nl_quantize(std::span<const std::byte> src, uint64_t row_count,
+                                       uint64_t row_dim, std::span<std::byte> dst,
+                                       size_t active_threads) {
+    const uint64_t blocks_per_row = row_dim / ple::kPleBlockElems;
+    Iq4NlWorkState state;
+    state.src = src;
+    state.dst = dst;
+    state.row_count = row_count;
+    state.row_dim = row_dim;
+    state.blocks_per_row = blocks_per_row;
+    state.row_bytes = blocks_per_row * ple::kPleBlockBytes;
+    state.num_chunks = (row_count + kRowsPerWorkChunk - 1ULL) / kRowsPerWorkChunk;
 
     if (active_threads <= 1U) {
-        worker();
+        run_iq4_nl_worker<SrcDType>(state);
     } else {
         std::vector<std::jthread> pool;
         pool.reserve(active_threads - 1U);
         for (size_t i = 1U; i < active_threads; ++i) {
-            pool.emplace_back(worker);
+            pool.emplace_back(run_iq4_nl_worker<SrcDType>, std::ref(state));
         }
-        worker();
+        run_iq4_nl_worker<SrcDType>(state);
     }
-    return !failed.load(std::memory_order_relaxed);
+    return !state.failed.load();
 }
 
 } // namespace
@@ -273,15 +309,16 @@ Result<bool> quantize_iq4_nl_rows(std::span<const std::byte> src_bytes, DType sr
     const auto active_threads =
         static_cast<size_t>(std::min<uint64_t>(requested, std::max<uint64_t>(1ULL, num_chunks)));
 
+    const auto dst_span = std::as_writable_bytes(dst_bytes);
     bool ok = false;
     if (src_dtype == DType::BF16) {
-        ok = run_iq4_nl_quantize<DType::BF16>(src_bytes, row_count, row_dim, dst_bytes.data(),
+        ok = run_iq4_nl_quantize<DType::BF16>(src_bytes, row_count, row_dim, dst_span,
                                               active_threads);
     } else if (src_dtype == DType::F16) {
-        ok = run_iq4_nl_quantize<DType::F16>(src_bytes, row_count, row_dim, dst_bytes.data(),
+        ok = run_iq4_nl_quantize<DType::F16>(src_bytes, row_count, row_dim, dst_span,
                                              active_threads);
     } else {
-        ok = run_iq4_nl_quantize<DType::F32>(src_bytes, row_count, row_dim, dst_bytes.data(),
+        ok = run_iq4_nl_quantize<DType::F32>(src_bytes, row_count, row_dim, dst_span,
                                              active_threads);
     }
 

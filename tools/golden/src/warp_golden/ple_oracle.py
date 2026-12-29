@@ -7,11 +7,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import ml_dtypes
 import numpy as np
 
 from warp_golden.hc_oracle import grouped_rmsnorm_one_plus_w_f64
-from warp_golden.package import GoldenError, write_package
+from warp_golden.package import (
+    GoldenError,
+    write_package,
+)
+from warp_golden.package import (
+    sigmoid_f64 as _sigmoid_f64,
+)
+from warp_golden.package import (
+    silu_f64 as _silu_f64,
+)
+from warp_golden.package import (
+    to_bf16 as _to_bf16,
+)
+from warp_golden.package import (
+    to_f64_finite as _to_f64_finite,
+)
 
 DEFAULT_PLE_REPO_ID = "warp/ple-oracle"
 DEFAULT_PLE_REVISION = "v1.0-s1"
@@ -172,28 +186,6 @@ class PleLayerStepResult:
     output_f32: np.ndarray
     output_bf16: np.ndarray
     next_state: PleState
-
-
-def _to_f64_finite(arr: np.ndarray, name: str) -> np.ndarray:
-    out = np.ascontiguousarray(arr, dtype=np.float64)
-    if not bool(np.isfinite(out).all()):
-        raise GoldenError(f"{name} contains non-finite values")
-    return out
-
-
-def _to_bf16(arr: np.ndarray) -> np.ndarray:
-    return np.ascontiguousarray(arr, dtype=ml_dtypes.bfloat16)
-
-
-def _sigmoid_f64(x: np.ndarray) -> np.ndarray:
-    pos = x >= 0.0
-    exp_neg = np.exp(np.where(pos, -x, 0.0))
-    exp_pos = np.exp(np.where(pos, 0.0, x))
-    return np.asarray(np.where(pos, 1.0 / (1.0 + exp_neg), exp_pos / (1.0 + exp_pos)), dtype=np.float64)
-
-
-def _silu_f64(x: np.ndarray) -> np.ndarray:
-    return np.asarray(x * _sigmoid_f64(x), dtype=np.float64)
 
 
 def splitmix64(value: int) -> int:
@@ -389,25 +381,25 @@ def _quantize_iq4_nl_block(block_f64: np.ndarray, refine_steps: int) -> bytes:
     abs_block = np.abs(block_f64)
     max_idx = int(np.argmax(abs_block))
     max_val = float(block_f64[max_idx])
-    if abs(max_val) == 0.0:
+    if abs(max_val) <= 0.0:
         return bytes(IQ4_NL_BLOCK_BYTES)
 
     # Signed scale initialization puts the dominant extreme directly on kvalues_iq4nl[0] = -127.
     scale = max_val / float(KVALUES_IQ4NL[0])
     for _ in range(refine_steps):
-        if scale == 0.0:
+        if abs(scale) <= 0.0:
             break
         q_idx = _best_index_iq4_nl(block_f64 / scale)
         grid_vals = _KVALUES_IQ4NL_F64[q_idx]
         sum_l2 = float(np.dot(grid_vals, grid_vals))
-        if sum_l2 == 0.0:
+        if sum_l2 <= 0.0:
             break
         scale = float(np.dot(block_f64, grid_vals)) / sum_l2
 
     clamped = max(-FP16_MAX_FINITE, min(FP16_MAX_FINITE, scale))
     d_f16 = np.float16(clamped)
     d_val = float(d_f16)
-    if d_val == 0.0 or not math.isfinite(d_val):
+    if not math.isfinite(d_val) or abs(d_val) <= 0.0:
         return bytes(IQ4_NL_BLOCK_BYTES)
 
     final_idx = _best_index_iq4_nl(block_f64 / d_val)

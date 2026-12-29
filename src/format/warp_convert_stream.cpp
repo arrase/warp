@@ -998,13 +998,54 @@ Result<ExpertLayerSlices> load_expert_layer_slices(const SafetensorsCheckpoint& 
     });
 }
 
+Result<bool> quantize_expert_blob_from_views(ExpertProduceContext& ctx, uint32_t layer_idx,
+                                             const MoeExpertSourceView& src,
+                                             std::span<const std::byte> fused_gu_slice,
+                                             std::vector<std::byte>& blob_out) {
+    const MoeExpertBlobLayout& layout = ctx.moe_plan.layout;
+    try {
+        blob_out.resize(static_cast<size_t>(layout.blob_stride_bytes));
+        if (layout.codec == WarpCodec::NVFP4_PLANES) {
+            const auto scale_base = static_cast<size_t>(
+                ((static_cast<uint64_t>(layer_idx) * layout.num_experts) + src.expert_index) *
+                kWarpMoeNvfp4GlobalScalesPerExpert);
+            const std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert> exp_scales{
+                ctx.moe_plan.global_scales[scale_base + 0U],
+                ctx.moe_plan.global_scales[scale_base + 1U],
+                ctx.moe_plan.global_scales[scale_base + 2U],
+            };
+            return quantize_moe_nvfp4_expert_blob(*ctx.quant_backend, layout, src, exp_scales,
+                                                  blob_out, ctx.options.nvfp4_method);
+        }
+
+        std::vector<std::byte> gu_concat;
+        std::span<const std::byte> gu_span = fused_gu_slice;
+        if (gu_span.empty()) {
+            gu_concat.resize(src.gate_bytes.size() + src.up_bytes.size());
+            std::memcpy(gu_concat.data(), src.gate_bytes.data(), src.gate_bytes.size());
+            std::memcpy(gu_concat.data() + src.gate_bytes.size(), src.up_bytes.data(),
+                        src.up_bytes.size());
+            gu_span = gu_concat;
+        }
+        const Int4ExpertInput input{
+            .gu_slice = gu_span,
+            .gu_dtype = src.gate_up_dtype,
+            .dn_slice = src.down_bytes,
+            .dn_dtype = src.down_dtype,
+            .num_threads = ctx.options.num_threads,
+        };
+        return quantize_int4_expert_blob(layout, input, ctx.int4_scratch, blob_out);
+    } catch (const std::bad_alloc&) {
+        return Result<bool>::failure("expert quantization out of memory");
+    }
+}
+
 // Quantizes a single MoE expert into a double-buffer slot and drops source sub-ranges from the
 // kernel page cache immediately to bound RSS during streaming conversion.
 Result<bool> quantize_expert_slot_blob(ExpertProduceContext& ctx, const MoeLayerPlan& layer,
                                        uint32_t layer_idx, uint32_t expert_idx,
                                        const ExpertLayerSlices& slices,
                                        std::vector<std::byte>& blob_out) {
-    const MoeExpertBlobLayout& layout = ctx.moe_plan.layout;
     const uint64_t gu_off = static_cast<uint64_t>(expert_idx) * slices.gu_expert_bytes;
     const uint64_t dn_off = static_cast<uint64_t>(expert_idx) * slices.dn_expert_bytes;
     const auto gu_slice = slices.gu_bytes.subspan(static_cast<size_t>(gu_off),
@@ -1012,43 +1053,17 @@ Result<bool> quantize_expert_slot_blob(ExpertProduceContext& ctx, const MoeLayer
     const auto dn_slice = slices.dn_bytes.subspan(static_cast<size_t>(dn_off),
                                                   static_cast<size_t>(slices.dn_expert_bytes));
 
-    Result<bool> q_res = Result<bool>::success(true);
-    try {
-        blob_out.resize(static_cast<size_t>(layout.blob_stride_bytes));
-        if (layout.codec == WarpCodec::NVFP4_PLANES) {
-            const auto scale_base = static_cast<size_t>(
-                ((static_cast<uint64_t>(layer_idx) * layout.num_experts) + expert_idx) *
-                kWarpMoeNvfp4GlobalScalesPerExpert);
-            const std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert> exp_scales{
-                ctx.moe_plan.global_scales[scale_base + 0U],
-                ctx.moe_plan.global_scales[scale_base + 1U],
-                ctx.moe_plan.global_scales[scale_base + 2U],
-            };
-            const MoeExpertSourceView src{
-                .layer_index = layer.layer_index,
-                .expert_index = expert_idx,
-                .gate_bytes = gu_slice.subspan(0U, static_cast<size_t>(slices.gate_slice_bytes)),
-                .up_bytes = gu_slice.subspan(static_cast<size_t>(slices.gate_slice_bytes),
-                                             static_cast<size_t>(slices.gate_slice_bytes)),
-                .down_bytes = dn_slice,
-                .gate_up_dtype = layer.gate_up_dtype,
-                .down_dtype = layer.down_dtype,
-            };
-            q_res = quantize_moe_nvfp4_expert_blob(*ctx.quant_backend, layout, src, exp_scales,
-                                                   blob_out, ctx.options.nvfp4_method);
-        } else {
-            const Int4ExpertInput input{
-                .gu_slice = gu_slice,
-                .gu_dtype = layer.gate_up_dtype,
-                .dn_slice = dn_slice,
-                .dn_dtype = layer.down_dtype,
-                .num_threads = ctx.options.num_threads,
-            };
-            q_res = quantize_int4_expert_blob(layout, input, ctx.int4_scratch, blob_out);
-        }
-    } catch (const std::bad_alloc&) {
-        q_res = Result<bool>::failure("expert quantization out of memory");
-    }
+    const MoeExpertSourceView src{
+        .layer_index = layer.layer_index,
+        .expert_index = expert_idx,
+        .gate_bytes = gu_slice.subspan(0U, static_cast<size_t>(slices.gate_slice_bytes)),
+        .up_bytes = gu_slice.subspan(static_cast<size_t>(slices.gate_slice_bytes),
+                                     static_cast<size_t>(slices.gate_slice_bytes)),
+        .down_bytes = dn_slice,
+        .gate_up_dtype = layer.gate_up_dtype,
+        .down_dtype = layer.down_dtype,
+    };
+    Result<bool> q_res = quantize_expert_blob_from_views(ctx, layer_idx, src, gu_slice, blob_out);
 
     ctx.ckpt.advise_dontneed_subrange(layer.gate_up_src_name, gu_off, slices.gu_expert_bytes);
     ctx.ckpt.advise_dontneed_subrange(layer.down_src_name, dn_off, slices.dn_expert_bytes);
@@ -1092,46 +1107,16 @@ Result<bool> quantize_expert_slot_blob_2d(ExpertProduceContext& ctx, const MoeLa
             "2D expert tensor byte size mismatch on layer {} expert {}", layer_idx, expert_idx));
     }
 
-    Result<bool> q_res = Result<bool>::success(true);
-    try {
-        blob_out.resize(static_cast<size_t>(layout.blob_stride_bytes));
-        if (layout.codec == WarpCodec::NVFP4_PLANES) {
-            const auto scale_base = static_cast<size_t>(
-                ((static_cast<uint64_t>(layer_idx) * layout.num_experts) + expert_idx) *
-                kWarpMoeNvfp4GlobalScalesPerExpert);
-            const std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert> exp_scales{
-                ctx.moe_plan.global_scales[scale_base + 0U],
-                ctx.moe_plan.global_scales[scale_base + 1U],
-                ctx.moe_plan.global_scales[scale_base + 2U],
-            };
-            const MoeExpertSourceView src{
-                .layer_index = layer.layer_index,
-                .expert_index = expert_idx,
-                .gate_bytes = *g_res.value,
-                .up_bytes = *u_res.value,
-                .down_bytes = *d_res.value,
-                .gate_up_dtype = layer.gate_up_dtype,
-                .down_dtype = layer.down_dtype,
-            };
-            q_res = quantize_moe_nvfp4_expert_blob(*ctx.quant_backend, layout, src, exp_scales,
-                                                   blob_out, ctx.options.nvfp4_method);
-        } else {
-            std::vector<std::byte> gu_concat(static_cast<size_t>(gate_slice_bytes * 2ULL));
-            std::memcpy(gu_concat.data(), g_res.value->data(), g_res.value->size());
-            std::memcpy(gu_concat.data() + gate_slice_bytes, u_res.value->data(),
-                        u_res.value->size());
-            const Int4ExpertInput input{
-                .gu_slice = gu_concat,
-                .gu_dtype = layer.gate_up_dtype,
-                .dn_slice = *d_res.value,
-                .dn_dtype = layer.down_dtype,
-                .num_threads = ctx.options.num_threads,
-            };
-            q_res = quantize_int4_expert_blob(layout, input, ctx.int4_scratch, blob_out);
-        }
-    } catch (const std::bad_alloc&) {
-        q_res = Result<bool>::failure("expert quantization out of memory");
-    }
+    const MoeExpertSourceView src{
+        .layer_index = layer.layer_index,
+        .expert_index = expert_idx,
+        .gate_bytes = *g_res.value,
+        .up_bytes = *u_res.value,
+        .down_bytes = *d_res.value,
+        .gate_up_dtype = layer.gate_up_dtype,
+        .down_dtype = layer.down_dtype,
+    };
+    Result<bool> q_res = quantize_expert_blob_from_views(ctx, layer_idx, src, {}, blob_out);
 
     ctx.ckpt.advise_dontneed(names.gate_src_name);
     ctx.ckpt.advise_dontneed(names.up_src_name);
@@ -1299,8 +1284,7 @@ struct PlePagePacker {
                            uint64_t row_count) {
         constexpr uint64_t kRowBytes = ple::kPleRowBytes;
         constexpr uint32_t kRowsPerPage = ple::kPlePagePackedRowsPer4K;
-        constexpr uint64_t kPagePayloadBytes =
-            static_cast<uint64_t>(kRowsPerPage) * static_cast<uint64_t>(kRowBytes);
+        constexpr uint64_t kPagePayloadBytes = static_cast<uint64_t>(kRowsPerPage) * kRowBytes;
         constexpr uint64_t kPageTailBytes = ple::kPlePageBytes - kPagePayloadBytes;
 
         uint64_t row_cursor = 0ULL;
@@ -1381,8 +1365,8 @@ Result<bool> stream_ple_section(WarpWriter& writer, const SafetensorsCheckpoint&
         const std::span<const std::byte> src_data = *bytes_res.value;
         const uint64_t src_row_bytes =
             static_cast<uint64_t>(ple_plan.row_dim) * static_cast<uint64_t>(dtype_size(src.dtype));
-        uint64_t expected_src_bytes = 0ULL;
-        if (!checked_mul_u64(src.row_count, src_row_bytes, expected_src_bytes) ||
+        if (uint64_t expected_src_bytes = 0ULL;
+            !checked_mul_u64(src.row_count, src_row_bytes, expected_src_bytes) ||
             src_data.size() != expected_src_bytes) {
             ckpt.advise_dontneed(src.src_name);
             return Result<bool>::failure(

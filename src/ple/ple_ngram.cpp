@@ -119,8 +119,7 @@ warp_status_t PleNGramHasher::init(const PleConfig& cfg, const PleNGramTables* e
     num_heads_ = 0U;
 
     PleNGramTables computed{};
-    const warp_status_t st = compute_tables(cfg, computed);
-    if (st != WARP_OK) {
+    if (const warp_status_t st = compute_tables(cfg, computed); st != WARP_OK) {
         return st;
     }
     if (cfg.row_count > 0ULL && computed.padded_vocab_size > cfg.row_count) {
@@ -249,13 +248,13 @@ warp_status_t PleNGramSlotTracker::hash_verify_window(const PleNGramHasher& hash
     if (draft_tokens.empty() || draft_tokens.size() > kPleMaxSpecWindow) {
         return WARP_ERR_INVALID_ARG;
     }
-    const size_t required = draft_tokens.size() * static_cast<size_t>(hasher.num_heads());
-    if (out_row_ids.size() < required) {
+    if (const size_t required = draft_tokens.size() * static_cast<size_t>(hasher.num_heads());
+        out_row_ids.size() < required) {
         return WARP_ERR_INVALID_ARG;
     }
-    const warp_status_t st = hasher.hash_verify_window(draft_tokens.data(), draft_tokens.size(),
-                                                       committed_, out_row_ids.data());
-    if (st != WARP_OK) {
+    if (const warp_status_t st = hasher.hash_verify_window(draft_tokens.data(), draft_tokens.size(),
+                                                           committed_, out_row_ids.data());
+        st != WARP_OK) {
         return st;
     }
     for (size_t i = 0U; i < draft_tokens.size(); ++i) {

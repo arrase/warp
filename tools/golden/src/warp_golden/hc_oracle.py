@@ -10,7 +10,22 @@ from typing import Any, Literal
 import ml_dtypes
 import numpy as np
 
-from warp_golden.package import GoldenError, write_package
+from warp_golden.package import (
+    GoldenError,
+    write_package,
+)
+from warp_golden.package import (
+    sigmoid_f64 as _sigmoid_f64,
+)
+from warp_golden.package import (
+    silu_f64 as _silu_f64,
+)
+from warp_golden.package import (
+    to_bf16 as _to_bf16,
+)
+from warp_golden.package import (
+    to_f64_finite as _to_f64_finite,
+)
 from warp_golden.quant_oracle import rmsnorm
 
 DEFAULT_HC_REPO_ID = "warp/hc-tap-oracle"
@@ -66,28 +81,6 @@ class HcCombineAndMixResult:
     updated_streams_f32: np.ndarray
     updated_streams_bf16: np.ndarray
     mix: HcMixResult
-
-
-def _to_f64_finite(arr: np.ndarray, name: str) -> np.ndarray:
-    out = np.ascontiguousarray(arr, dtype=np.float64)
-    if not bool(np.isfinite(out).all()):
-        raise GoldenError(f"{name} contains non-finite values")
-    return out
-
-
-def _to_bf16(arr: np.ndarray) -> np.ndarray:
-    return np.ascontiguousarray(arr, dtype=ml_dtypes.bfloat16)
-
-
-def _sigmoid_f64(x: np.ndarray) -> np.ndarray:
-    pos = x >= 0.0
-    exp_neg = np.exp(np.where(pos, -x, 0.0))
-    exp_pos = np.exp(np.where(pos, 0.0, x))
-    return np.asarray(np.where(pos, 1.0 / (1.0 + exp_neg), exp_pos / (1.0 + exp_pos)), dtype=np.float64)
-
-
-def _silu_f64(x: np.ndarray) -> np.ndarray:
-    return np.asarray(x * _sigmoid_f64(x), dtype=np.float64)
 
 
 def _as_streams_3d(streams: np.ndarray, hc_count: int) -> np.ndarray:

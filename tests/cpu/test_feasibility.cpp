@@ -314,14 +314,24 @@ TEST(FeasibilityExactLayoutTest, ZeroDriftKvPagesGdnBytesAndPersistentScratchOve
     // NVFP4+FWHT256 = 96 tok/blk -> 6.67 GiB @ 1Mi x 10L).
     uint32_t int8_bt = 0U;
     uint32_t int8_ids = 0U;
-    ASSERT_TRUE(compute_codec_block_tokens(2U, 256U, false, WARP_KV_CODEC_INT8, int8_bt, int8_ids,
-                                           128U, 4U));
+    ASSERT_TRUE(compute_codec_block_tokens(CodecBlockQuery{.kv_heads = 2U,
+                                                           .head_dim = 256U,
+                                                           .k_eq_v = false,
+                                                           .codec = WARP_KV_CODEC_INT8,
+                                                           .qsa_indexer_head_dim = 128U,
+                                                           .qsa_indexer_compress_ratio = 4U},
+                                           int8_bt, int8_ids));
     EXPECT_EQ(int8_bt, 56U);
     EXPECT_EQ(int8_ids, 1U);
     uint32_t fp4_bt = 0U;
     uint32_t fp4_ids = 0U;
-    ASSERT_TRUE(compute_codec_block_tokens(2U, 256U, false, WARP_KV_CODEC_NVFP4_FWHT256, fp4_bt,
-                                           fp4_ids, 128U, 4U));
+    ASSERT_TRUE(compute_codec_block_tokens(CodecBlockQuery{.kv_heads = 2U,
+                                                           .head_dim = 256U,
+                                                           .k_eq_v = false,
+                                                           .codec = WARP_KV_CODEC_NVFP4_FWHT256,
+                                                           .qsa_indexer_head_dim = 128U,
+                                                           .qsa_indexer_compress_ratio = 4U},
+                                           fp4_bt, fp4_ids));
     EXPECT_EQ(fp4_bt, 96U);
     EXPECT_EQ(fp4_ids, 1U);
 

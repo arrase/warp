@@ -3,6 +3,7 @@
 #include "warp.h"
 #include "warp/vmm_types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -50,7 +51,7 @@ struct QsaConfig {
     uint32_t num_kv_heads = 2U;
     uint32_t head_dim = 256U;
     uint32_t rotary_dim = 64U;
-    uint32_t mrope_section[kQsaMaxMropeSections] = {11U, 11U, 10U};
+    std::array<uint32_t, kQsaMaxMropeSections> mrope_section = {11U, 11U, 10U};
     float rope_theta = 10000000.0F;
     bool mrope_interleaved = true;
     float attn_scale = 0.0625F; // 1 / sqrt(256)

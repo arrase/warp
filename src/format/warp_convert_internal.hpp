@@ -149,28 +149,36 @@ struct CommonMetaInputs {
         uint64_t gemma4_unified = 0;
     };
 
+    struct TokenizerMeta {
+        std::string format = "hf_tokenizer_json";
+        nlohmann::json config;
+        nlohmann::json chat_template;
+        std::vector<std::byte> bytes;
+    };
+
+    struct SectionMeta {
+        nlohmann::json ple;
+        nlohmann::json drafter;
+        nlohmann::json vision;
+        nlohmann::json audio;
+    };
+
     WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
     std::string default_model_id;
     std::string default_upstream_repo;
     std::string pipeline = "A";
     std::string embed_placement = "vram";
     std::string variant_codec;
-    std::string tokenizer_format = "hf_tokenizer_json";
     nlohmann::json capabilities;
     nlohmann::json hf_config;
     nlohmann::json generation_config;
-    nlohmann::json tokenizer_config;
     nlohmann::json processor_config;
     nlohmann::json sentence_transformers_config;
     nlohmann::json pooling_config;
     nlohmann::json task_prompts;
-    nlohmann::json chat_template;
-    std::vector<std::byte> tokenizer_bytes;
+    TokenizerMeta tokenizer{};
     SectionSizes sizes{};
-    nlohmann::json ple_meta;
-    nlohmann::json drafter_meta;
-    nlohmann::json vision_meta;
-    nlohmann::json audio_meta;
+    SectionMeta section_meta{};
 };
 
 [[nodiscard]] Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path);
@@ -284,6 +292,20 @@ load_planned_tensor_source(const SafetensorsCheckpoint& ckpt, const PlannedTenso
                            std::vector<std::byte>& scratch, DType& out_dtype);
 void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
                                      const PlannedTensor& pt) noexcept;
+
+struct Moe3DLayerSpec {
+    uint32_t layer_index = 0U;
+    uint32_t num_experts = 0U;
+    uint32_t hidden_size = 0U;
+    uint32_t moe_intermediate_size = 0U;
+    std::string_view gate_up_name;
+    std::string_view down_name;
+};
+
+[[nodiscard]] Result<MoePlan> init_moe_plan(const ConvertOptions& options,
+                                            const MoeBlobLayoutSpec& spec);
+[[nodiscard]] Result<MoeLayerPlan> validate_moe_layer_3d_experts(const SafetensorsCheckpoint& ckpt,
+                                                                 const Moe3DLayerSpec& spec);
 
 [[nodiscard]] Result<bool> plan_gemma4_layer_attention(const SafetensorsCheckpoint& ckpt,
                                                        bool attention_k_eq_v,

@@ -73,8 +73,8 @@ struct Slice {
 
     LayerTapLayout layout{};
     size_t cursor = 0U;
-    size_t meta_bytes_unused = 0U;
-    if (!append_aligned_slice(cursor, prefill_bytes, layout.prefill_lane_offset,
+    if (size_t meta_bytes_unused = 0U;
+        !append_aligned_slice(cursor, prefill_bytes, layout.prefill_lane_offset,
                               layout.prefill_lane_bytes) ||
         !append_aligned_slice(cursor, decode_bytes, layout.decode_lane_offset,
                               layout.decode_lane_bytes) ||
@@ -216,8 +216,8 @@ warp_status_t verify_hc_scratch_disjoint(const HcScratchPlan& plan) noexcept {
         return WARP_ERR_INVALID_ARG;
     }
     const bool has_quant_act = plan.quant_act_bytes > 0U;
-    const bool has_quant_scales = plan.quant_scales_bytes > 0U;
-    if (has_quant_act != has_quant_scales) {
+    if (const bool has_quant_scales = plan.quant_scales_bytes > 0U;
+        has_quant_act != has_quant_scales) {
         return WARP_ERR_INVALID_ARG;
     }
     if (!has_quant_act && (plan.quant_act_offset != 0U || plan.quant_scales_offset != 0U)) {

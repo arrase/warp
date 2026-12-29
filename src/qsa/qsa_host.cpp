@@ -42,10 +42,9 @@ struct PerTokenPlaneBytes {
     uint64_t k_scale = 0ULL;
     uint64_t k_global = 0ULL;
     if (cfg.kv_codec == QsaKvCodec::Int8) {
-        uint64_t groups = 0ULL;
-        if (!checked_mul(kv_heads, head_dim, k_code) ||
-            !checked_mul(kv_heads, head_dim / kQsaInt8GroupSize, groups) ||
-            !checked_mul(groups, uint64_t{sizeof(uint16_t)}, k_scale)) {
+        if (uint64_t groups = 0ULL; !checked_mul(kv_heads, head_dim, k_code) ||
+                                    !checked_mul(kv_heads, head_dim / kQsaInt8GroupSize, groups) ||
+                                    !checked_mul(groups, uint64_t{sizeof(uint16_t)}, k_scale)) {
             return false;
         }
         k_global = 0ULL;
@@ -176,10 +175,10 @@ struct PerTokenPlaneBytes {
         return false;
     }
     const auto rotary_pairs = static_cast<uint64_t>(cfg.rotary_dim / 2U);
-    const uint64_t section_sum = static_cast<uint64_t>(cfg.mrope_section[0]) +
-                                 static_cast<uint64_t>(cfg.mrope_section[1]) +
-                                 static_cast<uint64_t>(cfg.mrope_section[2]);
-    if (section_sum != rotary_pairs) {
+    if (const uint64_t section_sum = static_cast<uint64_t>(cfg.mrope_section[0]) +
+                                     static_cast<uint64_t>(cfg.mrope_section[1]) +
+                                     static_cast<uint64_t>(cfg.mrope_section[2]);
+        section_sum != rotary_pairs) {
         return false;
     }
     if (cfg.mrope_interleaved) {
@@ -257,6 +256,17 @@ struct PerTokenPlaneBytes {
 [[nodiscard]] bool align_scratch_u64(uint64_t raw_bytes, uint64_t& out_aligned) noexcept {
     return checked_align_up_pow2(raw_bytes, static_cast<uint64_t>(kQsaScratchAlignBytes),
                                  out_aligned);
+}
+
+[[nodiscard]] bool checked_mul3(uint64_t a, uint64_t b, uint64_t c, uint64_t& out) noexcept {
+    uint64_t ab = 0ULL;
+    return checked_mul(a, b, ab) && checked_mul(ab, c, out);
+}
+
+[[nodiscard]] bool checked_aligned_bytes(uint64_t a, uint64_t b, uint64_t elem_bytes,
+                                         uint64_t& out_aligned) noexcept {
+    uint64_t raw = 0ULL;
+    return checked_mul3(a, b, elem_bytes, raw) && align_scratch_u64(raw, out_aligned);
 }
 
 } // namespace
@@ -475,18 +485,13 @@ warp_status_t plan_qsa_scratch(const QsaConfig& cfg, uint32_t q_len, uint32_t ma
     if (max_groups > 0ULL) {
         topk_q_tile = std::min(eff_q_tile, kQsaMaxTopkConcurrentRows);
 
-        uint64_t score_elems = 0ULL;
-        uint64_t score_raw = 0ULL;
-        if (!checked_mul(static_cast<uint64_t>(eff_q_tile), max_groups, score_elems) ||
-            !checked_mul(score_elems, uint64_t{sizeof(float)}, score_raw) ||
-            !align_scratch_u64(score_raw, scores_bytes)) {
+        if (!checked_aligned_bytes(static_cast<uint64_t>(eff_q_tile), max_groups,
+                                   uint64_t{sizeof(float)}, scores_bytes)) {
             return WARP_ERR_INVALID_ARG;
         }
         scores_off = stage_union_off;
 
-        uint64_t per_row_raw = 0ULL;
-        if (!checked_mul(max_groups, uint64_t{sizeof(uint32_t)}, per_row_raw) ||
-            !align_scratch_u64(per_row_raw, topk_row_stride) ||
+        if (!checked_aligned_bytes(max_groups, 1ULL, uint64_t{sizeof(uint32_t)}, topk_row_stride) ||
             !checked_mul(static_cast<uint64_t>(topk_q_tile), topk_row_stride, topk_bytes) ||
             !checked_add(scores_off, scores_bytes, topk_off) ||
             !checked_add(scores_bytes, topk_bytes, phase1_bytes)) {
@@ -501,19 +506,12 @@ warp_status_t plan_qsa_scratch(const QsaConfig& cfg, uint32_t q_len, uint32_t ma
     uint64_t partial_lse_bytes = 0ULL;
     uint64_t phase2_bytes = 0ULL;
     if (num_splits > 1U) {
-        uint64_t rows_heads = 0ULL;
-        uint64_t lse_elems = 0ULL;
-        uint64_t o_elems = 0ULL;
-        uint64_t o_raw = 0ULL;
-        uint64_t lse_raw = 0ULL;
-        if (!checked_mul(static_cast<uint64_t>(q_len), static_cast<uint64_t>(cfg.num_q_heads),
-                         rows_heads) ||
-            !checked_mul(rows_heads, static_cast<uint64_t>(num_splits), lse_elems) ||
-            !checked_mul(lse_elems, static_cast<uint64_t>(cfg.head_dim), o_elems) ||
-            !checked_mul(o_elems, uint64_t{sizeof(float)}, o_raw) ||
-            !align_scratch_u64(o_raw, partial_o_bytes) ||
-            !checked_mul(lse_elems, uint64_t{sizeof(float)}, lse_raw) ||
-            !align_scratch_u64(lse_raw, partial_lse_bytes) ||
+        if (uint64_t lse_elems = 0ULL;
+            !checked_mul3(static_cast<uint64_t>(q_len), static_cast<uint64_t>(cfg.num_q_heads),
+                          static_cast<uint64_t>(num_splits), lse_elems) ||
+            !checked_aligned_bytes(lse_elems, static_cast<uint64_t>(cfg.head_dim),
+                                   uint64_t{sizeof(float)}, partial_o_bytes) ||
+            !checked_aligned_bytes(lse_elems, 1ULL, uint64_t{sizeof(float)}, partial_lse_bytes) ||
             !checked_add(stage_union_off, partial_o_bytes, partial_lse_off) ||
             !checked_add(partial_o_bytes, partial_lse_bytes, phase2_bytes)) {
             return WARP_ERR_INVALID_ARG;

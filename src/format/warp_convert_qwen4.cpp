@@ -100,8 +100,20 @@ Result<uint64_t> parse_eos_token_id(const nlohmann::json& text_cfg, const nlohma
     return Result<uint64_t>::failure("qwen4 config.json missing required eos_token_id");
 }
 
-Result<bool> parse_qwen4_ple_config(const nlohmann::json& text_cfg, const nlohmann::json& root,
-                                    uint32_t num_hidden_layers, Qwen4PleConfig& out) {
+Result<bool> read_optional_pos_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!read_pos_u32(obj, key, out)) {
+        return Result<bool>::failure(
+            std::format("qwen4 text_config.{} must be a positive integer", key));
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_qwen4_ple_layer_ids(const nlohmann::json& text_cfg, uint32_t num_hidden_layers,
+                                       std::vector<uint32_t>& out_ids) {
     const auto ids_it = text_cfg.find("ple_layer_ids");
     if (ids_it == text_cfg.end() || !ids_it->is_array() || ids_it->empty()) {
         return Result<bool>::failure(
@@ -111,35 +123,39 @@ Result<bool> parse_qwen4_ple_config(const nlohmann::json& text_cfg, const nlohma
         return Result<bool>::failure(
             "qwen4 Phase 21 currently supports exactly 1 PLE layer in ple_layer_ids");
     }
-    out.ple_layer_ids.reserve(ids_it->size());
+    out_ids.reserve(ids_it->size());
     for (const nlohmann::json& item : *ids_it) {
         uint64_t lid = 0ULL;
         if (!parse_u64(item, lid) || lid == 0ULL || lid > num_hidden_layers) {
             return Result<bool>::failure(
                 "qwen4 ple_layer_ids entries must be 1-indexed integers in [1, num_hidden_layers]");
         }
-        out.ple_layer_ids.push_back(static_cast<uint32_t>(lid));
+        out_ids.push_back(static_cast<uint32_t>(lid));
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_qwen4_ple_config(const nlohmann::json& text_cfg, const nlohmann::json& root,
+                                    uint32_t num_hidden_layers, Qwen4PleConfig& out) {
+    if (auto r = parse_qwen4_ple_layer_ids(text_cfg, num_hidden_layers, out.ple_layer_ids);
+        !r.ok()) {
+        return r;
     }
 
     if (!read_pos_u32(text_cfg, "ple_embed_dim", out.ple_embed_dim)) {
         return Result<bool>::failure("qwen4 text_config missing valid positive ple_embed_dim");
     }
-    if (const auto it = text_cfg.find("ple_conv_kernel_size");
-        it != text_cfg.end() && !it->is_null() &&
-        !read_pos_u32(text_cfg, "ple_conv_kernel_size", out.ple_conv_kernel_size)) {
-        return Result<bool>::failure(
-            "qwen4 text_config.ple_conv_kernel_size must be a positive integer");
+    if (auto r = read_optional_pos_u32(text_cfg, "ple_conv_kernel_size", out.ple_conv_kernel_size);
+        !r.ok()) {
+        return r;
     }
     if (const auto it = text_cfg.find("ngram_size");
         it != text_cfg.end() && !it->is_null() &&
         (!read_pos_u32(text_cfg, "ngram_size", out.ngram_size) || out.ngram_size < 2U)) {
         return Result<bool>::failure("qwen4 text_config.ngram_size must be an integer >= 2");
     }
-    if (const auto it = text_cfg.find("heads_per_ngram");
-        it != text_cfg.end() && !it->is_null() &&
-        !read_pos_u32(text_cfg, "heads_per_ngram", out.heads_per_ngram)) {
-        return Result<bool>::failure(
-            "qwen4 text_config.heads_per_ngram must be a positive integer");
+    if (auto r = read_optional_pos_u32(text_cfg, "heads_per_ngram", out.heads_per_ngram); !r.ok()) {
+        return r;
     }
     if (const auto it = text_cfg.find("ngram_vocab_size_base");
         it != text_cfg.end() && !it->is_null() &&
@@ -147,22 +163,18 @@ Result<bool> parse_qwen4_ple_config(const nlohmann::json& text_cfg, const nlohma
         return Result<bool>::failure(
             "qwen4 text_config.ngram_vocab_size_base must be a positive integer");
     }
-    if (const auto it = text_cfg.find("make_ngram_vocab_size_divisible_by");
-        it != text_cfg.end() && !it->is_null() &&
-        !read_pos_u32(text_cfg, "make_ngram_vocab_size_divisible_by",
-                      out.make_ngram_vocab_size_divisible_by)) {
-        return Result<bool>::failure(
-            "qwen4 text_config.make_ngram_vocab_size_divisible_by must be a positive integer");
+    if (auto r = read_optional_pos_u32(text_cfg, "make_ngram_vocab_size_divisible_by",
+                                       out.make_ngram_vocab_size_divisible_by);
+        !r.ok()) {
+        return r;
     }
     if (const auto it = text_cfg.find("seed");
         it != text_cfg.end() && !it->is_null() && !parse_u64(*it, out.seed)) {
         return Result<bool>::failure("qwen4 text_config.seed must be a non-negative integer");
     }
-    if (const auto it = text_cfg.find("split_ngram_parts");
-        it != text_cfg.end() && !it->is_null() &&
-        !read_pos_u32(text_cfg, "split_ngram_parts", out.split_ngram_parts)) {
-        return Result<bool>::failure(
-            "qwen4 text_config.split_ngram_parts must be a positive integer");
+    if (auto r = read_optional_pos_u32(text_cfg, "split_ngram_parts", out.split_ngram_parts);
+        !r.ok()) {
+        return r;
     }
 
     auto eos_res = parse_eos_token_id(text_cfg, root);
@@ -470,52 +482,6 @@ Result<bool> plan_qwen4_shared_mlp_and_router(const SafetensorsCheckpoint& ckpt,
                                       layer_i32);
 }
 
-Result<MoeLayerPlan> validate_qwen4_moe_layer_3d(const SafetensorsCheckpoint& ckpt,
-                                                 const Qwen4Config& cfg, uint32_t layer_idx,
-                                                 const std::string& gate_up_name,
-                                                 const std::string& down_name,
-                                                 const TensorInfo& gu_info) {
-    if (!float_dtype_to_codec(gu_info.dtype).has_value()) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
-                        gate_up_name, dtype_name(gu_info.dtype)));
-    }
-    const uint64_t gate_up_rows = static_cast<uint64_t>(cfg.moe_intermediate_size) * 2ULL;
-    if (gu_info.shape.size() != 3U || gu_info.shape[0] != cfg.num_experts ||
-        gu_info.shape[1] != gate_up_rows || gu_info.shape[2] != cfg.hidden_size) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", gate_up_name,
-                        cfg.num_experts, gate_up_rows, cfg.hidden_size));
-    }
-
-    const TensorInfo* down_info = ckpt.find(down_name);
-    if (down_info == nullptr) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("missing required 3D expert tensor '{}'", down_name));
-    }
-    if (!float_dtype_to_codec(down_info->dtype).has_value()) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
-                        down_name, dtype_name(down_info->dtype)));
-    }
-    if (down_info->shape.size() != 3U || down_info->shape[0] != cfg.num_experts ||
-        down_info->shape[1] != cfg.hidden_size ||
-        down_info->shape[2] != cfg.moe_intermediate_size) {
-        return Result<MoeLayerPlan>::failure(
-            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", down_name,
-                        cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size));
-    }
-
-    return Result<MoeLayerPlan>::success(MoeLayerPlan{
-        .layer_index = static_cast<int32_t>(layer_idx),
-        .gate_up_src_name = gate_up_name,
-        .down_src_name = down_name,
-        .gate_up_dtype = gu_info.dtype,
-        .down_dtype = down_info->dtype,
-        .per_expert_src_names = {},
-    });
-}
-
 Result<MoeLayerPlan> validate_qwen4_moe_layer_2d(const SafetensorsCheckpoint& ckpt,
                                                  const Qwen4Config& cfg, uint32_t layer_idx,
                                                  const std::string& src_prefix,
@@ -579,8 +545,16 @@ Result<MoeLayerPlan> validate_qwen4_moe_layer_experts(const SafetensorsCheckpoin
                                                       const std::string& src_prefix) {
     const std::string gate_up_name = src_prefix + "mlp.experts.gate_up_proj";
     const std::string down_name = src_prefix + "mlp.experts.down_proj";
-    if (const TensorInfo* gu_info = ckpt.find(gate_up_name); gu_info != nullptr) {
-        return validate_qwen4_moe_layer_3d(ckpt, cfg, layer_idx, gate_up_name, down_name, *gu_info);
+    if (ckpt.contains(gate_up_name)) {
+        return validate_moe_layer_3d_experts(ckpt,
+                                             Moe3DLayerSpec{
+                                                 .layer_index = layer_idx,
+                                                 .num_experts = cfg.num_experts,
+                                                 .hidden_size = cfg.hidden_size,
+                                                 .moe_intermediate_size = cfg.moe_intermediate_size,
+                                                 .gate_up_name = gate_up_name,
+                                                 .down_name = down_name,
+                                             });
     }
     return validate_qwen4_moe_layer_2d(ckpt, cfg, layer_idx, src_prefix, gate_up_name);
 }
@@ -695,10 +669,10 @@ Result<PlePlan> plan_qwen4_ple_embedding_table(const SafetensorsCheckpoint& ckpt
 
     PlePlan ple_plan;
     ple_plan.row_dim = ple::kPleRowDim;
-    auto pop_res = !shards_res.value->empty()
-                       ? populate_qwen4_sharded_ple(ckpt, ple_cfg, *shards_res.value, ple_plan)
-                       : populate_qwen4_unsharded_ple(ckpt, src_prefix, shard_prefix, ple_plan);
-    if (!pop_res.ok()) {
+    if (auto pop_res = !shards_res.value->empty()
+                           ? populate_qwen4_sharded_ple(ckpt, ple_cfg, *shards_res.value, ple_plan)
+                           : populate_qwen4_unsharded_ple(ckpt, src_prefix, shard_prefix, ple_plan);
+        !pop_res.ok()) {
         return Result<PlePlan>::failure(std::move(pop_res.error));
     }
 
@@ -881,10 +855,10 @@ Result<bool> plan_qwen4_layer(const SafetensorsCheckpoint& ckpt, const ConvertOp
         return r;
     }
 
-    auto attn_res = (cfg.layer_types[i] == "linear_attention")
-                        ? plan_qwen4_gdn_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan)
-                        : plan_qwen4_qsa_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan);
-    if (!attn_res.ok()) {
+    if (auto attn_res = (cfg.layer_types[i] == "linear_attention")
+                            ? plan_qwen4_gdn_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan)
+                            : plan_qwen4_qsa_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan);
+        !attn_res.ok()) {
         return attn_res;
     }
 
@@ -924,33 +898,21 @@ Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCh
     }
     const std::string_view src_root = *prefix_res.value;
 
-    auto moe_layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
-        .codec = WarpCodec::NVFP4_PLANES,
-        .activation = MoeActivation::SwiGlu,
-        .router_policy = MoeRouterPolicy::SoftmaxTopK,
-        .num_layers = cfg.num_hidden_layers,
-        .num_experts = cfg.num_experts,
-        .top_k = cfg.num_experts_per_tok,
-        .hidden_size = cfg.hidden_size,
-        .intermediate_size = cfg.moe_intermediate_size,
-        .norm_topk_prob = cfg.norm_topk_prob,
-    });
-    if (!moe_layout_res.ok()) {
-        return Result<LayoutPlan>::failure(std::move(moe_layout_res.error));
+    auto moe_plan_res = init_moe_plan(options, MoeBlobLayoutSpec{
+                                                   .codec = WarpCodec::NVFP4_PLANES,
+                                                   .activation = MoeActivation::SwiGlu,
+                                                   .router_policy = MoeRouterPolicy::SoftmaxTopK,
+                                                   .num_layers = cfg.num_hidden_layers,
+                                                   .num_experts = cfg.num_experts,
+                                                   .top_k = cfg.num_experts_per_tok,
+                                                   .hidden_size = cfg.hidden_size,
+                                                   .intermediate_size = cfg.moe_intermediate_size,
+                                                   .norm_topk_prob = cfg.norm_topk_prob,
+                                               });
+    if (!moe_plan_res.ok()) {
+        return Result<LayoutPlan>::failure(std::move(moe_plan_res.error));
     }
-
-    Result<MoeExpertProfile> prof_res =
-        options.expert_profile_path.empty()
-            ? make_uniform_moe_profile(cfg.num_hidden_layers, cfg.num_experts)
-            : load_moe_profile_file(options.expert_profile_path, cfg.num_hidden_layers,
-                                    cfg.num_experts);
-    if (!prof_res.ok()) {
-        return Result<LayoutPlan>::failure(std::move(prof_res.error));
-    }
-    auto prof_bytes_res = serialize_moe_prof(*prof_res.value);
-    if (!prof_bytes_res.ok()) {
-        return Result<LayoutPlan>::failure(std::move(prof_bytes_res.error));
-    }
+    MoePlan& moe_plan = *moe_plan_res.value;
 
     populate_qwen4_meta_inputs(cfg, meta_inputs);
 
@@ -961,12 +923,6 @@ Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCh
     }
     plan.embed_plan = std::move(*embed_res.value);
     plan.dense_plan.reserve(static_cast<size_t>((cfg.num_hidden_layers * 24ULL) + 16ULL));
-
-    MoePlan moe_plan;
-    moe_plan.layout = std::move(*moe_layout_res.value);
-    moe_plan.layout_json_text = serialize_moe_layout_json(moe_plan.layout);
-    moe_plan.prof_bytes = std::move(*prof_bytes_res.value);
-    moe_plan.layers.reserve(cfg.num_hidden_layers);
 
     for (uint32_t i = 0U; i < cfg.num_hidden_layers; ++i) {
         if (auto r = plan_qwen4_layer(ckpt, options, cfg, src_root, i, plan, moe_plan); !r.ok()) {

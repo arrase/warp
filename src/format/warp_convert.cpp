@@ -135,24 +135,25 @@ Result<CollectedSlices> collect_2d_linear_slices(const SafetensorsCheckpoint& ck
 
 Result<WarpArchId> arch_id_from_hf_config(const nlohmann::json& config,
                                           const nlohmann::json& text_cfg) {
+    using enum WarpArchId;
     const std::string_view root_type = find_json_string(config, "model_type");
     const std::string_view text_type = find_json_string(text_cfg, "model_type");
     const std::string_view model_type = !root_type.empty() ? root_type : text_type;
     if (model_type == "gemma4_unified" || model_type == "gemma4_unified_text") {
-        return Result<WarpArchId>::success(WarpArchId::GEMMA4_UNIFIED);
+        return Result<WarpArchId>::success(GEMMA4_UNIFIED);
     }
     if (model_type == "gemma4" || model_type == "gemma4_text") {
-        return Result<WarpArchId>::success(WarpArchId::GEMMA4);
+        return Result<WarpArchId>::success(GEMMA4);
     }
     if (model_type == "qwen3_5" || model_type == "qwen3_5_text") {
-        return Result<WarpArchId>::success(WarpArchId::QWEN3_5);
+        return Result<WarpArchId>::success(QWEN3_5);
     }
     if (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" || model_type == "qwen4_exp" ||
         model_type == "qwen4_exp_text") {
-        return Result<WarpArchId>::success(WarpArchId::QWEN4EXP);
+        return Result<WarpArchId>::success(QWEN4EXP);
     }
     if (model_type == "embedding_gemma2" || model_type == "embedding_gemma2_text") {
-        return Result<WarpArchId>::success(WarpArchId::EMBEDDING_GEMMA2);
+        return Result<WarpArchId>::success(EMBEDDING_GEMMA2);
     }
     if (model_type.empty()) {
         return Result<WarpArchId>::failure(
@@ -239,15 +240,15 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
 
     CommonMetaInputs out;
     out.arch_id = *arch_res.value;
-    out.tokenizer_format = std::move(tokenizer_format);
     out.hf_config = std::move(*config_res.value);
     out.generation_config = std::move(*gen_cfg_res.value);
-    out.tokenizer_config = std::move(*tok_cfg_res.value);
     out.processor_config = std::move(*proc_cfg_res.value);
     out.sentence_transformers_config = std::move(*st_cfg_res.value);
     out.pooling_config = std::move(*pool_cfg_res.value);
-    out.chat_template = std::move(*chat_tpl_res.value);
-    out.tokenizer_bytes = std::move(tokenizer_data);
+    out.tokenizer.format = std::move(tokenizer_format);
+    out.tokenizer.config = std::move(*tok_cfg_res.value);
+    out.tokenizer.chat_template = std::move(*chat_tpl_res.value);
+    out.tokenizer.bytes = std::move(tokenizer_data);
     return Result<CommonMetaInputs>::success(std::move(out));
 }
 
@@ -492,7 +493,7 @@ Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
 nlohmann::json build_meta_footprint(const CommonMetaInputs& inputs, bool has_readout) {
     nlohmann::json footprint{
         {"meta", 0ULL},
-        {"tokenizer", static_cast<uint64_t>(inputs.tokenizer_bytes.size())},
+        {"tokenizer", static_cast<uint64_t>(inputs.tokenizer.bytes.size())},
         {"tensors.index", inputs.sizes.tensor_index},
         {"embeddings", inputs.sizes.embeddings},
         {"dense", inputs.sizes.dense},
@@ -531,16 +532,16 @@ void populate_optional_meta_fields(nlohmann::json& meta_json, CommonMetaInputs& 
         meta_json["pooling_config"] = std::move(inputs.pooling_config);
     }
     if (inputs.sizes.ple > 0ULL) {
-        meta_json["ple"] = std::move(inputs.ple_meta);
+        meta_json["ple"] = std::move(inputs.section_meta.ple);
     }
     if (inputs.sizes.drafter_mtp > 0ULL) {
-        meta_json["drafter"] = std::move(inputs.drafter_meta);
+        meta_json["drafter"] = std::move(inputs.section_meta.drafter);
     }
     if (inputs.sizes.vision > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
-        meta_json["vision_config"] = std::move(inputs.vision_meta);
+        meta_json["vision_config"] = std::move(inputs.section_meta.vision);
     }
     if (inputs.sizes.audio > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
-        meta_json["audio_config"] = std::move(inputs.audio_meta);
+        meta_json["audio_config"] = std::move(inputs.section_meta.audio);
     }
     if (readout_plan.has_value()) {
         meta_json["readout_temperature"] = readout_plan->temperature;
@@ -585,12 +586,12 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         {"modalities", std::move(modalities)},
         {"embed_placement", inputs.embed_placement},
         {"capabilities", std::move(inputs.capabilities)},
-        {"tokenizer_format", inputs.tokenizer_format},
+        {"tokenizer_format", inputs.tokenizer.format},
         {"footprint", build_meta_footprint(inputs, readout_plan.has_value())},
         {"hf_config", std::move(inputs.hf_config)},
         {"generation_config", std::move(inputs.generation_config)},
-        {"tokenizer_config", std::move(inputs.tokenizer_config)},
-        {"chat_template", std::move(inputs.chat_template)},
+        {"tokenizer_config", std::move(inputs.tokenizer.config)},
+        {"chat_template", std::move(inputs.tokenizer.chat_template)},
     };
     populate_optional_meta_fields(meta_json, inputs, readout_plan);
 
@@ -1825,6 +1826,79 @@ void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
     }
 }
 
+Result<MoePlan> init_moe_plan(const ConvertOptions& options, const MoeBlobLayoutSpec& spec) {
+    auto moe_layout_res = compute_moe_blob_layout(spec);
+    if (!moe_layout_res.ok()) {
+        return Result<MoePlan>::failure(std::move(moe_layout_res.error));
+    }
+
+    Result<MoeExpertProfile> prof_res =
+        options.expert_profile_path.empty()
+            ? make_uniform_moe_profile(spec.num_layers, spec.num_experts)
+            : load_moe_profile_file(options.expert_profile_path, spec.num_layers, spec.num_experts);
+    if (!prof_res.ok()) {
+        return Result<MoePlan>::failure(std::move(prof_res.error));
+    }
+    auto prof_bytes_res = serialize_moe_prof(*prof_res.value);
+    if (!prof_bytes_res.ok()) {
+        return Result<MoePlan>::failure(std::move(prof_bytes_res.error));
+    }
+
+    MoePlan moe_plan;
+    moe_plan.layout = std::move(*moe_layout_res.value);
+    moe_plan.layout_json_text = serialize_moe_layout_json(moe_plan.layout);
+    moe_plan.prof_bytes = std::move(*prof_bytes_res.value);
+    moe_plan.layers.reserve(spec.num_layers);
+    return Result<MoePlan>::success(std::move(moe_plan));
+}
+
+Result<MoeLayerPlan> validate_moe_layer_3d_experts(const SafetensorsCheckpoint& ckpt,
+                                                   const Moe3DLayerSpec& spec) {
+    const TensorInfo* gu_info = ckpt.find(spec.gate_up_name);
+    if (gu_info == nullptr) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("missing required 3D expert tensor '{}'", spec.gate_up_name));
+    }
+    if (!float_dtype_to_codec(gu_info->dtype).has_value()) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
+                        spec.gate_up_name, dtype_name(gu_info->dtype)));
+    }
+    if (const uint64_t gate_up_rows = static_cast<uint64_t>(spec.moe_intermediate_size) * 2ULL;
+        gu_info->shape.size() != 3U || gu_info->shape[0] != spec.num_experts ||
+        gu_info->shape[1] != gate_up_rows || gu_info->shape[2] != spec.hidden_size) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", spec.gate_up_name,
+                        spec.num_experts, gate_up_rows, spec.hidden_size));
+    }
+
+    const TensorInfo* down_info = ckpt.find(spec.down_name);
+    if (down_info == nullptr) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("missing required 3D expert tensor '{}'", spec.down_name));
+    }
+    if (!float_dtype_to_codec(down_info->dtype).has_value()) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
+                        spec.down_name, dtype_name(down_info->dtype)));
+    }
+    if (down_info->shape.size() != 3U || down_info->shape[0] != spec.num_experts ||
+        down_info->shape[1] != spec.hidden_size ||
+        down_info->shape[2] != spec.moe_intermediate_size) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", spec.down_name,
+                        spec.num_experts, spec.hidden_size, spec.moe_intermediate_size));
+    }
+
+    return Result<MoeLayerPlan>::success(MoeLayerPlan{
+        .layer_index = static_cast<int32_t>(spec.layer_index),
+        .gate_up_src_name = std::string(spec.gate_up_name),
+        .down_src_name = std::string(spec.down_name),
+        .gate_up_dtype = gu_info->dtype,
+        .down_dtype = down_info->dtype,
+    });
+}
+
 } // namespace warp::detail
 
 namespace warp {
@@ -2094,24 +2168,24 @@ void populate_meta_section_sizes(const detail::LayoutPlan& layout, uint64_t tens
     }
     if (layout.ple_plan.has_value()) {
         meta_inputs.sizes.ple = layout.ple_plan->section_size;
-        meta_inputs.ple_meta = layout.ple_plan->ple_meta;
+        meta_inputs.section_meta.ple = layout.ple_plan->ple_meta;
     }
     if (layout.drafter_plan.has_value()) {
         meta_inputs.sizes.drafter_mtp = layout.drafter_plan->section_size;
-        meta_inputs.drafter_meta = layout.drafter_plan->meta_json;
+        meta_inputs.section_meta.drafter = layout.drafter_plan->meta_json;
     }
     if (layout.vision_plan.has_value()) {
         meta_inputs.sizes.vision = layout.vision_plan->section_size;
-        meta_inputs.vision_meta = layout.vision_plan->vision_meta;
+        meta_inputs.section_meta.vision = layout.vision_plan->vision_meta;
     }
     if (layout.audio_plan.has_value()) {
         meta_inputs.sizes.audio = layout.audio_plan->section_size;
-        meta_inputs.audio_meta = layout.audio_plan->audio_meta;
+        meta_inputs.section_meta.audio = layout.audio_plan->audio_meta;
     }
     if (layout.unified_plan.has_value()) {
         meta_inputs.sizes.gemma4_unified = layout.unified_plan->section_size;
-        meta_inputs.vision_meta = layout.unified_plan->vision_meta;
-        meta_inputs.audio_meta = layout.unified_plan->audio_meta;
+        meta_inputs.section_meta.vision = layout.unified_plan->vision_meta;
+        meta_inputs.section_meta.audio = layout.unified_plan->audio_meta;
     }
 }
 
@@ -2288,7 +2362,7 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
 
     const detail::StreamMetaSections meta_sections{
         .meta_text = *meta_text_res.value,
-        .tokenizer_bytes = meta_inputs.tokenizer_bytes,
+        .tokenizer_bytes = meta_inputs.tokenizer.bytes,
         .tensor_index_text = tensor_index_text,
     };
     const SafetensorsCheckpoint* drafter_ckpt_ptr =

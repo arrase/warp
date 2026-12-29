@@ -1162,8 +1162,8 @@ void verify_meta_tokenizer(const nlohmann::json& doc, std::span<const SectionEnt
         errors.emplace_back("meta section tokenizer_format must be a string");
         return;
     }
-    const std::string_view fmt = tf_it->get_ref<const std::string&>();
-    if (fmt != "hf_tokenizer_json" && fmt != "tiktoken") {
+    if (const std::string_view fmt = tf_it->get_ref<const std::string&>();
+        fmt != "hf_tokenizer_json" && fmt != "tiktoken") {
         errors.push_back(std::format(
             "meta section tokenizer_format '{}' must be 'hf_tokenizer_json' or 'tiktoken'", fmt));
         return;
@@ -1180,9 +1180,7 @@ void verify_meta_tokenizer(const nlohmann::json& doc, std::span<const SectionEnt
     }
 }
 
-void verify_meta_ple_fields(const nlohmann::json& ple_obj,
-                            std::optional<VerifiedPleMeta>& out_ple_meta,
-                            std::vector<std::string>& errors) {
+bool verify_meta_ple_dims(const nlohmann::json& ple_obj, std::vector<std::string>& errors) {
     constexpr std::array<std::string_view, 6> kPosU64Keys = {
         "ple_embed_dim",
         "ple_conv_kernel_size",
@@ -1202,50 +1200,58 @@ void verify_meta_ple_fields(const nlohmann::json& ple_obj,
     if (!ple_obj.contains("ngram_size") || !parse_u64(ple_obj.at("ngram_size"), ngram_size) ||
         ngram_size < 2ULL) {
         errors.emplace_back("meta section ple.ngram_size must be an integer >= 2");
-        ok = false;
+        return false;
     }
-    if (ok) {
-        uint64_t ple_embed_dim = 0ULL;
-        uint64_t heads_per_ngram = 0ULL;
-        (void)parse_u64(ple_obj.at("ple_embed_dim"), ple_embed_dim);
-        (void)parse_u64(ple_obj.at("heads_per_ngram"), heads_per_ngram);
-        uint64_t total_heads = 0ULL;
-        uint64_t expected_embed_dim = 0ULL;
-        if (!checked_mul_u64(ngram_size - 1ULL, heads_per_ngram, total_heads) ||
-            !checked_mul_u64(total_heads, static_cast<uint64_t>(ple::kPleRowDim),
-                             expected_embed_dim)) {
-            errors.emplace_back(
-                "meta section ple.(ngram_size - 1) * heads_per_ngram * row_dim overflows uint64");
-            ok = false;
-        } else if (expected_embed_dim != ple_embed_dim) {
-            errors.push_back(std::format("meta section ple.ple_embed_dim ({}) does not match "
-                                         "(ngram_size - 1) * heads_per_ngram * {} ({})",
-                                         ple_embed_dim, ple::kPleRowDim, expected_embed_dim));
-            ok = false;
-        }
+    if (!ok) {
+        return false;
     }
+    uint64_t ple_embed_dim = 0ULL;
+    uint64_t heads_per_ngram = 0ULL;
+    (void)parse_u64(ple_obj.at("ple_embed_dim"), ple_embed_dim);
+    (void)parse_u64(ple_obj.at("heads_per_ngram"), heads_per_ngram);
+    uint64_t expected_embed_dim = 0ULL;
+    if (uint64_t total_heads = 0ULL;
+        !checked_mul_u64(ngram_size - 1ULL, heads_per_ngram, total_heads) ||
+        !checked_mul_u64(total_heads, static_cast<uint64_t>(ple::kPleRowDim), expected_embed_dim)) {
+        errors.emplace_back(
+            "meta section ple.(ngram_size - 1) * heads_per_ngram * row_dim overflows uint64");
+        return false;
+    }
+    if (expected_embed_dim != ple_embed_dim) {
+        errors.push_back(std::format("meta section ple.ple_embed_dim ({}) does not match "
+                                     "(ngram_size - 1) * heads_per_ngram * {} ({})",
+                                     ple_embed_dim, ple::kPleRowDim, expected_embed_dim));
+        return false;
+    }
+    return true;
+}
+
+void verify_meta_ple_ids_and_seeds(const nlohmann::json& ple_obj,
+                                   std::vector<std::string>& errors) {
     for (const std::string_view key : {"seed", "eos_token_id"}) {
         if (!has_valid_u64(ple_obj, key, false)) {
             errors.push_back(
                 std::format("meta section ple.{} must be a non-negative integer", key));
         }
     }
-    if (const auto lids_it = ple_obj.find("ple_layer_ids");
-        lids_it == ple_obj.end() || !lids_it->is_array() || lids_it->empty()) {
+    const auto lids_it = ple_obj.find("ple_layer_ids");
+    if (lids_it == ple_obj.end() || !lids_it->is_array() || lids_it->empty()) {
         errors.emplace_back(
             "meta section ple.ple_layer_ids must be a non-empty array of positive integers");
-    } else {
-        for (size_t i = 0U; i < lids_it->size(); ++i) {
-            uint64_t lid = 0ULL;
-            if (!parse_u64((*lids_it)[i], lid) || lid == 0ULL) {
-                errors.push_back(std::format(
-                    "meta section ple.ple_layer_ids[{}] must be a positive integer", i));
-            }
+        return;
+    }
+    for (size_t i = 0U; i < lids_it->size(); ++i) {
+        if (uint64_t lid = 0ULL; !parse_u64((*lids_it)[i], lid) || lid == 0ULL) {
+            errors.push_back(
+                std::format("meta section ple.ple_layer_ids[{}] must be a positive integer", i));
         }
     }
+}
+
+bool verify_meta_ple_codec_and_layout(const nlohmann::json& ple_obj,
+                                      std::vector<std::string>& errors) {
     if (const auto rd_it = ple_obj.find("row_dim"); rd_it != ple_obj.end() && !rd_it->is_null()) {
-        uint64_t row_dim = 0ULL;
-        if (!parse_u64(*rd_it, row_dim) || row_dim != ple::kPleRowDim) {
+        if (uint64_t row_dim = 0ULL; !parse_u64(*rd_it, row_dim) || row_dim != ple::kPleRowDim) {
             errors.push_back(
                 std::format("meta section ple.row_dim must equal {}", ple::kPleRowDim));
         }
@@ -1261,18 +1267,26 @@ void verify_meta_ple_fields(const nlohmann::json& ple_obj,
         (!meth_it->is_string() || meth_it->get_ref<const std::string&>() != kWarpPleScaleMethod)) {
         errors.emplace_back("meta section ple.iq4_nl_scale_method must be 'l2_refined'");
     }
-
-    if (const auto lay_it = ple_obj.find("ple_layout");
-        lay_it == ple_obj.end() || !lay_it->is_string()) {
+    const auto lay_it = ple_obj.find("ple_layout");
+    if (lay_it == ple_obj.end() || !lay_it->is_string()) {
         errors.emplace_back("meta section ple.ple_layout must be a string");
-        ok = false;
-    } else if (lay_it->get_ref<const std::string&>() != kWarpPleDiskLayout) {
+        return false;
+    }
+    if (lay_it->get_ref<const std::string&>() != kWarpPleDiskLayout) {
         errors.push_back(std::format("meta section ple.ple_layout '{}' must be '{}'",
                                      lay_it->get_ref<const std::string&>(), kWarpPleDiskLayout));
-        ok = false;
+        return false;
     }
+    return true;
+}
 
-    if (ok) {
+void verify_meta_ple_fields(const nlohmann::json& ple_obj,
+                            std::optional<VerifiedPleMeta>& out_ple_meta,
+                            std::vector<std::string>& errors) {
+    const bool dims_ok = verify_meta_ple_dims(ple_obj, errors);
+    verify_meta_ple_ids_and_seeds(ple_obj, errors);
+    if (const bool layout_ok = verify_meta_ple_codec_and_layout(ple_obj, errors);
+        dims_ok && layout_ok) {
         uint64_t row_count = 0ULL;
         (void)parse_u64(ple_obj.at("row_count"), row_count);
         out_ple_meta = VerifiedPleMeta{.row_count = row_count};
@@ -1282,8 +1296,7 @@ void verify_meta_ple_fields(const nlohmann::json& ple_obj,
 void verify_meta_ple(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
                      std::optional<VerifiedPleMeta>& out_ple_meta,
                      std::vector<std::string>& errors) {
-    const SectionEntry* ple_sec = find_active_section(active_sections, kSectionPle);
-    if (ple_sec == nullptr) {
+    if (find_active_section(active_sections, kSectionPle) == nullptr) {
         if (const auto ple_it = doc.find("ple"); ple_it != doc.end() && !ple_it->is_null()) {
             errors.emplace_back("meta section contains 'ple' metadata without a 'ple' section");
         }
@@ -2468,8 +2481,8 @@ void verify_ple_section(int fd, std::span<const SectionEntry> active_sections,
         return;
     }
 
-    const uint64_t expected_bytes = ple::compute_ple_section_bytes(ple_meta->row_count);
-    if (expected_bytes == 0ULL || ple_sec->size != expected_bytes) {
+    if (const uint64_t expected_bytes = ple::compute_ple_section_bytes(ple_meta->row_count);
+        expected_bytes == 0ULL || ple_sec->size != expected_bytes) {
         errors.push_back(std::format(
             "ple section size ({}) does not match expected compute_ple_section_bytes({}) ({})",
             ple_sec->size, ple_meta->row_count, expected_bytes));
@@ -2489,10 +2502,9 @@ void verify_ple_section(int fd, std::span<const SectionEntry> active_sections,
 
     const size_t requested = (num_threads == 0U) ? default_worker_threads(8U)
                                                  : std::min<size_t>(num_threads, kMaxVerifyThreads);
-    const auto active_threads = static_cast<size_t>(
-        std::min<uint64_t>(requested, std::max<uint64_t>(1ULL, state.num_chunks)));
-
-    if (active_threads <= 1U) {
+    if (const auto active_threads = static_cast<size_t>(
+            std::min<uint64_t>(requested, std::max<uint64_t>(1ULL, state.num_chunks)));
+        active_threads <= 1U) {
         run_ple_verify_worker(state, false, &buf);
     } else {
         std::vector<std::jthread> pool;
@@ -2638,6 +2650,37 @@ Result<bool> verify_int4_tensor_scales(int fd, const WarpTensorDesc& desc,
         });
 }
 
+struct Iq4NlChunkView {
+    std::string_view tensor_name;
+    std::span<const std::byte> data;
+    uint64_t row_base = 0ULL;
+    uint64_t chunk_rows = 0ULL;
+    uint64_t row_bytes = 0ULL;
+    uint64_t blocks_per_row = 0ULL;
+    uint64_t chunk_file_offset = 0ULL;
+};
+
+Result<bool> check_iq4_nl_chunk_scales(const Iq4NlChunkView& chunk) {
+    for (uint64_t r = 0ULL; r < chunk.chunk_rows; ++r) {
+        for (uint64_t blk = 0ULL; blk < chunk.blocks_per_row; ++blk) {
+            const auto scale_off =
+                static_cast<size_t>((r * chunk.row_bytes) + (blk * ple::kPleBlockBytes) +
+                                    ple::kPleBlockScaleOffsetBytes);
+            const auto lo = std::to_integer<uint16_t>(chunk.data[scale_off]);
+            const auto hi = std::to_integer<uint16_t>(chunk.data[scale_off + 1U]);
+            if (const auto raw_scale = static_cast<uint16_t>(lo | static_cast<uint16_t>(hi << 8U));
+                (raw_scale & 0x7C00U) == 0x7C00U) {
+                return Result<bool>::failure(std::format(
+                    "IQ4_NL_ROW tensor '{}' contains non-finite FP16 scale 0x{:04X} at row "
+                    "{}, block {} (file offset {})",
+                    chunk.tensor_name, raw_scale, chunk.row_base + r, blk,
+                    chunk.chunk_file_offset + scale_off));
+            }
+        }
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> verify_iq4_nl_tensor_scales(int fd, const WarpTensorDesc& desc,
                                          uint64_t data_file_offset, std::vector<std::byte>& buf) {
     if (desc.shape.size() != 2U) {
@@ -2650,9 +2693,9 @@ Result<bool> verify_iq4_nl_tensor_scales(int fd, const WarpTensorDesc& desc,
     }
     const uint64_t blocks_per_row = desc.shape[1] / ple::kPleBlockElems;
     const uint64_t rows_per_chunk = std::max<uint64_t>(1ULL, kVerifyChunkBytes / row_bytes);
-    const auto cap =
-        static_cast<size_t>(std::min<uint64_t>(desc.data_size, rows_per_chunk * row_bytes));
-    if (buf.size() < cap) {
+    if (const auto cap =
+            static_cast<size_t>(std::min<uint64_t>(desc.data_size, rows_per_chunk * row_bytes));
+        buf.size() < cap) {
         buf.resize(cap);
     }
 
@@ -2666,26 +2709,21 @@ Result<bool> verify_iq4_nl_tensor_scales(int fd, const WarpTensorDesc& desc,
             const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
             result = Result<bool>::failure(std::format(
                 "failed reading IQ4_NL_ROW data for tensor '{}': {}", desc.name, detail));
-            break;
+        } else if (auto chk = check_iq4_nl_chunk_scales(Iq4NlChunkView{
+                       .tensor_name = desc.name,
+                       .data =
+                           std::span<const std::byte>(buf.data(), static_cast<size_t>(chunk_bytes)),
+                       .row_base = row_done,
+                       .chunk_rows = chunk_rows,
+                       .row_bytes = row_bytes,
+                       .blocks_per_row = blocks_per_row,
+                       .chunk_file_offset = chunk_off,
+                   });
+                   !chk.ok()) {
+            result = std::move(chk);
+        } else {
+            row_done += chunk_rows;
         }
-        for (uint64_t r = 0ULL; r < chunk_rows && result.ok(); ++r) {
-            for (uint64_t blk = 0ULL; blk < blocks_per_row; ++blk) {
-                const auto scale_off = static_cast<size_t>(
-                    (r * row_bytes) + (blk * ple::kPleBlockBytes) + ple::kPleBlockScaleOffsetBytes);
-                const auto lo = std::to_integer<uint16_t>(buf[scale_off]);
-                const auto hi = std::to_integer<uint16_t>(buf[scale_off + 1U]);
-                if (const auto raw_scale =
-                        static_cast<uint16_t>(lo | static_cast<uint16_t>(hi << 8U));
-                    (raw_scale & 0x7C00U) == 0x7C00U) {
-                    result = Result<bool>::failure(std::format(
-                        "IQ4_NL_ROW tensor '{}' contains non-finite FP16 scale 0x{:04X} at row "
-                        "{}, block {} (file offset {})",
-                        desc.name, raw_scale, row_done + r, blk, chunk_off + scale_off));
-                    break;
-                }
-            }
-        }
-        row_done += chunk_rows;
     }
     (void)::posix_fadvise(fd, static_cast<off_t>(data_file_offset),
                           static_cast<off_t>(desc.data_size), POSIX_FADV_DONTNEED);

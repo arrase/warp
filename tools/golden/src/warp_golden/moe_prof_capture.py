@@ -97,13 +97,13 @@ class _PrecomputedPleProtocol(Protocol):
 
 
 def _precomputed_ple_forward(
-    self: object,
+    self: _PrecomputedPleProtocol,
     input_ids: torch.Tensor,
     cache: object = None,
     **_kwargs: object,
 ) -> torch.Tensor:
     _ = (input_ids, cache)
-    embeddings = cast("torch.Tensor | None", getattr(self, "current_embeddings", None))
+    embeddings = self.current_embeddings
     if embeddings is None:
         raise GoldenError("precomputed PLE embeddings were not set before layer forward")
     return embeddings
@@ -358,8 +358,10 @@ def _detect_qwen4_text_prefix(weight_map: dict[str, Path]) -> str:
 
 def _resolve_streaming_device(device: str) -> torch.device:
     if device == "auto":
-        return cast("torch.device", _TORCH.device("cuda" if _TORCH.cuda.is_available() else "cpu"))
-    return cast("torch.device", _TORCH.device(device))
+        resolved: torch.device = _TORCH.device("cuda" if _TORCH.cuda.is_available() else "cpu")
+        return resolved
+    explicit: torch.device = _TORCH.device(device)
+    return explicit
 
 
 def _gather_rows_from_shards(

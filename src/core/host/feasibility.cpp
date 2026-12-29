@@ -705,6 +705,30 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     return true;
 }
 
+void apply_readout_and_batch_defaults(const nlohmann::json& meta, const MetaFootprintBytes& fp,
+                                      ModelFootprintSpec& spec) {
+    if (spec.embedding_dim == 0U) {
+        if (const auto pc_it = meta.find("pooling_config");
+            pc_it != meta.end() && pc_it->is_object()) {
+            (void)read_json_u32(*pc_it, "embedding_dimension", spec.embedding_dim);
+        }
+    }
+
+    if (fp.readout > 0ULL || meta.contains("readout_codes")) {
+        spec.stateless_readout = true;
+    }
+    if (spec.stateless_readout && (spec.gdn.layers > 0U || spec.kv.global_layers > 0U)) {
+        spec.uses_quantized_scales = true;
+    }
+    if (spec.pipeline_kind == WARP_PIPELINE_B) {
+        spec.default_max_batch = kDefaultPipeBMaxBatch;
+    } else if (spec.stateless_readout) {
+        spec.default_max_batch = 1U;
+    } else {
+        spec.default_max_batch = 4U;
+    }
+}
+
 [[nodiscard]] Result<ModelFootprintSpec>
 parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprintBytes fp) {
     const nlohmann::json meta = nlohmann::json::parse(meta_json, nullptr, false);
@@ -731,26 +755,7 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprint
         return Result<ModelFootprintSpec>::failure(
             "file cannot contain both independent vision/audio and unified media sections");
     }
-    if (spec.embedding_dim == 0U) {
-        if (const auto pc_it = meta.find("pooling_config");
-            pc_it != meta.end() && pc_it->is_object()) {
-            (void)read_json_u32(*pc_it, "embedding_dimension", spec.embedding_dim);
-        }
-    }
-
-    if (fp.readout > 0ULL || meta.contains("readout_codes")) {
-        spec.stateless_readout = true;
-    }
-    if (spec.stateless_readout && (spec.gdn.layers > 0U || spec.kv.global_layers > 0U)) {
-        spec.uses_quantized_scales = true;
-    }
-    if (spec.pipeline_kind == WARP_PIPELINE_B) {
-        spec.default_max_batch = kDefaultPipeBMaxBatch;
-    } else if (spec.stateless_readout) {
-        spec.default_max_batch = 1U;
-    } else {
-        spec.default_max_batch = 4U;
-    }
+    apply_readout_and_batch_defaults(meta, fp, spec);
 
     std::string_view embed_placement = "pinned_ram";
     if (const auto ep_it = meta.find("embed_placement");
@@ -805,8 +810,14 @@ struct ModelKvGeometry {
     if (spec.kv.swa_layers > 0U) {
         uint32_t bt = 0U;
         uint32_t ids = 1U;
-        if (!compute_codec_block_tokens(spec.kv.swa_kv_heads, spec.kv.swa_head_dim, false, codec,
-                                        bt, ids)) {
+        if (!compute_codec_block_tokens(
+                CodecBlockQuery{
+                    .kv_heads = spec.kv.swa_kv_heads,
+                    .head_dim = spec.kv.swa_head_dim,
+                    .k_eq_v = false,
+                    .codec = codec,
+                },
+                bt, ids)) {
             geom.valid = false;
             return geom;
         }
@@ -824,8 +835,15 @@ struct ModelKvGeometry {
         uint32_t bt = 0U;
         uint32_t ids = 1U;
         if (!compute_codec_block_tokens(
-                spec.kv.global_kv_heads, spec.kv.global_head_dim, spec.kv.global_k_eq_v, codec, bt,
-                ids, spec.kv.qsa_indexer_head_dim, spec.kv.qsa_indexer_compress_ratio)) {
+                CodecBlockQuery{
+                    .kv_heads = spec.kv.global_kv_heads,
+                    .head_dim = spec.kv.global_head_dim,
+                    .k_eq_v = spec.kv.global_k_eq_v,
+                    .codec = codec,
+                    .qsa_indexer_head_dim = spec.kv.qsa_indexer_head_dim,
+                    .qsa_indexer_compress_ratio = spec.kv.qsa_indexer_compress_ratio,
+                },
+                bt, ids)) {
             geom.valid = false;
             return geom;
         }
@@ -1168,6 +1186,22 @@ struct EvalContextCheck {
     uint64_t ram_deficit = 0ULL;
 };
 
+struct ActiveVramBytes {
+    uint64_t weights = 0ULL;
+    uint64_t moe = 0ULL;
+    uint64_t vision = 0ULL;
+    uint64_t audio = 0ULL;
+    uint64_t gdn = 0ULL;
+};
+
+struct ActivePinnedBytes {
+    uint64_t embed = 0ULL;
+    uint64_t gdn_snap = 0ULL;
+    uint64_t moe = 0ULL;
+    uint64_t vision = 0ULL;
+    uint64_t audio = 0ULL;
+};
+
 struct ActiveEvalParams {
     const ModelFootprintSpec& spec;
     const BudgetSnapshot& budget;
@@ -1176,16 +1210,8 @@ struct ActiveEvalParams {
     uint32_t max_chunk_tokens = kDefaultMaxChunkTokens;
     uint32_t eval_lm_head_micro_batch = kDefaultEvalLmHeadMicroBatch;
     bool prefix_cache = true;
-    uint64_t vram_weights = 0ULL;
-    uint64_t vram_moe = 0ULL;
-    uint64_t vram_vision = 0ULL;
-    uint64_t vram_audio = 0ULL;
-    uint64_t vram_gdn = 0ULL;
-    uint64_t pinned_embed = 0ULL;
-    uint64_t gdn_snap_pinned = 0ULL;
-    uint64_t pinned_moe = 0ULL;
-    uint64_t pinned_vision = 0ULL;
-    uint64_t pinned_audio = 0ULL;
+    ActiveVramBytes vram{};
+    ActivePinnedBytes pinned{};
     uint64_t host_ple_bytes = 0ULL;
     uint64_t arena_avail_no_park = 0ULL;
     uint64_t arena_avail_with_park = 0ULL;
@@ -1204,13 +1230,13 @@ struct ActiveEvalParams {
     const PersistentAndStagingSizes ps = compute_persistent_and_staging(
         p.spec, p.kv_geom, p.max_batch, ctx, p.max_chunk_tokens, p.eval_lm_head_micro_batch);
     res.persistent_scratch_bytes = ps.persistent_scratch_bytes;
-    res.pinned_total_bytes = p.pinned_embed + p.gdn_snap_pinned + p.pinned_moe + p.pinned_vision +
-                             p.pinned_audio + ps.pinned_staging_bytes;
+    res.pinned_total_bytes = p.pinned.embed + p.pinned.gdn_snap + p.pinned.moe + p.pinned.vision +
+                             p.pinned.audio + ps.pinned_staging_bytes;
     res.vram_mmu_bytes = pinned_mmu_vram_overhead_bytes(res.pinned_total_bytes);
     res.driver_ram_bytes = pinned_driver_ram_overhead_bytes(res.pinned_total_bytes);
 
-    res.vram_total_required = p.vram_weights + p.vram_moe + p.vram_vision + p.vram_audio +
-                              res.vram_kv_bytes + p.vram_gdn +
+    res.vram_total_required = p.vram.weights + p.vram.moe + p.vram.vision + p.vram.audio +
+                              res.vram_kv_bytes + p.vram.gdn +
                               p.budget.vram_reserved_runtime_overhead_bytes + res.vram_mmu_bytes;
     res.vram_deficit = sat_sub_u64(res.vram_total_required, p.vram_available);
     res.vram_ok = (res.vram_deficit == 0ULL);
@@ -1328,8 +1354,8 @@ struct ActiveEvalParams {
         return native_ctx;
     }
     uint64_t max_stage_bytes = std::numeric_limits<uint64_t>::max();
-    const uint64_t base_pinned = p.pinned_embed + p.gdn_snap_pinned + p.pinned_moe +
-                                 p.pinned_vision + p.pinned_audio + ps1.pinned_fixed_bytes;
+    const uint64_t base_pinned = p.pinned.embed + p.pinned.gdn_snap + p.pinned.moe +
+                                 p.pinned.vision + p.pinned.audio + ps1.pinned_fixed_bytes;
     if (p.budget.host.pinned_budget_bytes > 0ULL) {
         const uint64_t pinned_rem =
             sat_sub_u64(p.budget.host.pinned_budget_bytes, p.budget.host.pinned_used_bytes);
@@ -1419,8 +1445,8 @@ struct ActiveEvalParams {
     }
     const EvalContextCheck check1 = evaluate_active_at_ctx(p, 1U);
     const uint64_t kv_vram_avail =
-        sat_sub_u64(p.arena_avail_with_park, p.vram_weights + p.vram_moe + p.vram_vision +
-                                                 p.vram_audio + p.vram_gdn + check1.vram_mmu_bytes);
+        sat_sub_u64(p.arena_avail_with_park, p.vram.weights + p.vram.moe + p.vram.vision +
+                                                 p.vram.audio + p.vram.gdn + check1.vram_mmu_bytes);
     const uint64_t total_kv_pages = kv_vram_avail / kVmmPageBytes;
 
     const bool has_swa_ring = p.kv_geom.swa.active && p.kv_geom.swa.ring_capacity_tokens > 0U &&
@@ -1585,17 +1611,23 @@ normalize_feasibility_request(const ModelFootprintSpec& spec,
     return req;
 }
 
-[[nodiscard]] warp_feasibility_t make_policy_infeasible(
-    const ModelFootprintSpec& spec, const BudgetSnapshot& budget, const FeasibilityRequest& req,
-    warp_infeasible_reason_t reason, warp_kv_codec_t recommended_codec,
-    warp_vision_mode_t recommended_vision_mode = WARP_VISION_MODE_DISABLED,
-    warp_audio_mode_t recommended_audio_mode = WARP_AUDIO_MODE_DISABLED,
-    warp_ple_placement_t recommended_ple_placement = WARP_PLE_PLACEMENT_AUTO) noexcept {
+struct PolicyInfeasibleDetail {
+    warp_infeasible_reason_t reason = WARP_INFEASIBLE_NONE;
+    warp_kv_codec_t recommended_codec = WARP_KV_CODEC_BF16;
+    warp_vision_mode_t recommended_vision_mode = WARP_VISION_MODE_DISABLED;
+    warp_audio_mode_t recommended_audio_mode = WARP_AUDIO_MODE_DISABLED;
+    warp_ple_placement_t recommended_ple_placement = WARP_PLE_PLACEMENT_AUTO;
+};
+
+[[nodiscard]] warp_feasibility_t
+make_policy_infeasible(const ModelFootprintSpec& spec, const BudgetSnapshot& budget,
+                       const FeasibilityRequest& req,
+                       const PolicyInfeasibleDetail& detail) noexcept {
     const VramAvailability avail = compute_vram_availability(budget);
     warp_feasibility_t out{};
     out.feasible = 0U;
-    out.infeasible_reason = static_cast<uint32_t>(reason);
-    out.recommended_kv_codec = static_cast<uint32_t>(recommended_codec);
+    out.infeasible_reason = static_cast<uint32_t>(detail.reason);
+    out.recommended_kv_codec = static_cast<uint32_t>(detail.recommended_codec);
     out.recommended_profile =
         static_cast<uint32_t>(MemoryGovernorCore::resolve_profile(spec, budget, req.flags));
     out.recommended_max_batch = req.max_batch;
@@ -1607,9 +1639,9 @@ normalize_feasibility_request(const ModelFootprintSpec& spec,
     out.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(out.pinned_ram_bytes);
     out.pinned_driver_ram_overhead_bytes = pinned_driver_ram_overhead_bytes(out.pinned_ram_bytes);
     out.host_ram_bytes = spec.weights.host_ram_bytes;
-    out.recommended_vision_mode = static_cast<uint32_t>(recommended_vision_mode);
-    out.recommended_audio_mode = static_cast<uint32_t>(recommended_audio_mode);
-    out.recommended_ple_placement = static_cast<uint32_t>(recommended_ple_placement);
+    out.recommended_vision_mode = static_cast<uint32_t>(detail.recommended_vision_mode);
+    out.recommended_audio_mode = static_cast<uint32_t>(detail.recommended_audio_mode);
+    out.recommended_ple_placement = static_cast<uint32_t>(detail.recommended_ple_placement);
     out.reserved_ple = 0U;
     out.host_ple_bytes = 0ULL;
     return out;
@@ -1955,7 +1987,7 @@ void apply_active_infeasible_recommendation(
             ActiveEvalParams b1 = base;
             b1.max_batch = 1U;
             compute_gdn_vram_and_pinned(base.spec, 1U, req.resolved_spec, base.prefix_cache,
-                                        b1.vram_gdn, b1.gdn_snap_pinned);
+                                        b1.vram.gdn, b1.pinned.gdn_snap);
             return solve_max_ctx_analytical(b1, req.native_ctx);
         };
         const uint32_t b1_primary = solve_b1(params);
@@ -1975,11 +2007,11 @@ void apply_active_infeasible_recommendation(
 
     // Recommend RAM_PARKED if weights fit in host RAM, otherwise UNLOADED.
     const uint64_t park_weights =
-        ((params.pinned_moe > 0ULL) ? params.vram_weights
-                                    : (params.vram_weights + params.vram_moe)) +
-        params.vram_vision + params.vram_audio;
+        ((params.pinned.moe > 0ULL) ? params.vram.weights
+                                    : (params.vram.weights + params.vram.moe)) +
+        params.vram.vision + params.vram.audio;
     const uint64_t park_pinned =
-        params.pinned_embed + params.pinned_moe + params.pinned_vision + params.pinned_audio;
+        params.pinned.embed + params.pinned.moe + params.pinned.vision + params.pinned.audio;
     const uint64_t park_ram_need = params.budget.host.ram_used_by_models_bytes + park_weights +
                                    park_pinned + pinned_driver_ram_overhead_bytes(park_pinned) +
                                    params.spec.weights.host_ram_bytes + params.host_ple_bytes;
@@ -2015,13 +2047,13 @@ struct ActiveMoePlan {
     // driver RAM + pinned/512 VRAM MMU) and size VA_MoE to remaining headroom after fixed
     // weights, GDN, MMU, and >= 1 GiB KV.
     ActiveEvalParams probe_params = base_params;
-    probe_params.vram_moe = 0ULL;
-    probe_params.pinned_moe = base_params.spec.moe.vram_experts_bytes;
+    probe_params.vram.moe = 0ULL;
+    probe_params.pinned.moe = base_params.spec.moe.vram_experts_bytes;
     const EvalContextCheck probe_eval = evaluate_active_at_ctx(probe_params, eval_ctx);
     const uint64_t kv_floor = base_params.spec.has_kv_cache() ? kGiB : 0ULL;
     const uint64_t kv_reserve = std::max(probe_eval.vram_kv_bytes, kv_floor);
-    const uint64_t non_moe_vram = base_params.vram_weights + base_params.vram_vision +
-                                  base_params.vram_audio + base_params.vram_gdn +
+    const uint64_t non_moe_vram = base_params.vram.weights + base_params.vram.vision +
+                                  base_params.vram.audio + base_params.vram.gdn +
                                   probe_eval.vram_mmu_bytes + kv_reserve;
     const uint64_t raw_moe_headroom = sat_sub_u64(arena_budget_bytes, non_moe_vram);
     return align_down_u64(std::min(base_params.spec.moe.vram_experts_bytes,
@@ -2040,22 +2072,22 @@ struct ActiveMoePlan {
 
     const uint64_t experts_bytes = spec.moe.vram_experts_bytes;
     plan.moe_min_bytes = min_moe_vram_bytes(spec);
-    plan.full_params.vram_moe = experts_bytes;
-    plan.full_params.pinned_moe = 0ULL;
-    plan.hybrid_min_params.vram_moe = plan.moe_min_bytes;
-    plan.hybrid_min_params.pinned_moe = experts_bytes;
+    plan.full_params.vram.moe = experts_bytes;
+    plan.full_params.pinned.moe = 0ULL;
+    plan.hybrid_min_params.vram.moe = plan.moe_min_bytes;
+    plan.hybrid_min_params.pinned.moe = experts_bytes;
 
     if (req.moe_vram_budget_bytes > 0ULL) {
         if (const uint64_t capped_moe =
                 align_down_u64(std::min(req.moe_vram_budget_bytes, experts_bytes), kVmmPageBytes);
             capped_moe >= experts_bytes) {
-            params.vram_moe = experts_bytes;
-            params.pinned_moe = 0ULL;
+            params.vram.moe = experts_bytes;
+            params.pinned.moe = 0ULL;
             out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
         } else {
             plan.explicit_moe_below_min = (capped_moe < plan.moe_min_bytes);
-            params.vram_moe = capped_moe;
-            params.pinned_moe = experts_bytes;
+            params.vram.moe = capped_moe;
+            params.pinned.moe = experts_bytes;
             out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC);
         }
         return plan;
@@ -2066,8 +2098,8 @@ struct ActiveMoePlan {
         params.arena_avail_no_park + params.budget.vram_reserved_runtime_overhead_bytes;
     const EvalContextCheck full_eval = evaluate_active_at_ctx(plan.full_params, eval_ctx);
     if (full_eval.vram_total_required <= vram_avail_no_park) {
-        params.vram_moe = experts_bytes;
-        params.pinned_moe = 0ULL;
+        params.vram.moe = experts_bytes;
+        params.pinned.moe = 0ULL;
         out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
         return plan;
     }
@@ -2076,21 +2108,21 @@ struct ActiveMoePlan {
             evaluate_active_at_ctx(plan.hybrid_min_params, eval_ctx);
         hybrid_min_eval.vram_total_required <= vram_avail_no_park && hybrid_min_eval.pinned_ok &&
         hybrid_min_eval.host_ram_ok) {
-        params.vram_moe = size_auto_hybrid_moe_vram(params, plan.moe_min_bytes, eval_ctx,
+        params.vram.moe = size_auto_hybrid_moe_vram(params, plan.moe_min_bytes, eval_ctx,
                                                     params.arena_avail_no_park);
-        params.pinned_moe = experts_bytes;
+        params.pinned.moe = experts_bytes;
         out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC);
         return plan;
     }
 
     if (full_eval.vram_ok) {
-        params.vram_moe = experts_bytes;
-        params.pinned_moe = 0ULL;
+        params.vram.moe = experts_bytes;
+        params.pinned.moe = 0ULL;
         out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
     } else {
-        params.vram_moe = size_auto_hybrid_moe_vram(params, plan.moe_min_bytes, eval_ctx,
+        params.vram.moe = size_auto_hybrid_moe_vram(params, plan.moe_min_bytes, eval_ctx,
                                                     params.arena_avail_with_park);
-        params.pinned_moe = experts_bytes;
+        params.pinned.moe = experts_bytes;
         out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC);
     }
     return plan;
@@ -2128,16 +2160,22 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
         .max_chunk_tokens = req.max_chunk,
         .eval_lm_head_micro_batch = req.eval_mb,
         .prefix_cache = prefix_cache,
-        .vram_weights = fixed_weights,
-        .vram_moe = 0ULL,
-        .vram_vision = vram_vision,
-        .vram_audio = vram_audio,
-        .vram_gdn = gdn_vram,
-        .pinned_embed = pinned_embed,
-        .gdn_snap_pinned = gdn_snap_pinned,
-        .pinned_moe = 0ULL,
-        .pinned_vision = pinned_vision,
-        .pinned_audio = pinned_audio,
+        .vram =
+            ActiveVramBytes{
+                .weights = fixed_weights,
+                .moe = 0ULL,
+                .vision = vram_vision,
+                .audio = vram_audio,
+                .gdn = gdn_vram,
+            },
+        .pinned =
+            ActivePinnedBytes{
+                .embed = pinned_embed,
+                .gdn_snap = gdn_snap_pinned,
+                .moe = 0ULL,
+                .vision = pinned_vision,
+                .audio = pinned_audio,
+            },
         .host_ple_bytes = req.resolved_host_ple_bytes,
         .arena_avail_no_park = avail.arena_avail_no_park,
         .arena_avail_with_park = avail.arena_avail_with_park,
@@ -2151,7 +2189,7 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
         req_eval.vram_ok = false;
         req_eval.fits = false;
         req_eval.vram_deficit =
-            std::max(req_eval.vram_deficit, sat_sub_u64(moe_plan.moe_min_bytes, params.vram_moe));
+            std::max(req_eval.vram_deficit, sat_sub_u64(moe_plan.moe_min_bytes, params.vram.moe));
     }
 
     if (!kv_geom.valid || moe_plan.explicit_moe_below_min) {
@@ -2161,10 +2199,10 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
         const uint32_t hybrid_ctx =
             solve_max_ctx_analytical(moe_plan.hybrid_min_params, req.native_ctx);
         out.max_achievable_context_tokens = std::max(full_ctx, hybrid_ctx);
-        if (params.pinned_moe > 0ULL && (!req_eval.pinned_ok || !req_eval.host_ram_ok) &&
+        if (params.pinned.moe > 0ULL && (!req_eval.pinned_ok || !req_eval.host_ram_ok) &&
             full_ctx > hybrid_ctx) {
-            params.vram_moe = moe_plan.full_params.vram_moe;
-            params.pinned_moe = moe_plan.full_params.pinned_moe;
+            params.vram.moe = moe_plan.full_params.vram.moe;
+            params.pinned.moe = moe_plan.full_params.pinned.moe;
             req_eval = evaluate_active_at_ctx(params, eval_ctx);
             out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
         }
@@ -2172,12 +2210,12 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
         out.max_achievable_context_tokens = solve_max_ctx_analytical(params, req.native_ctx);
     }
 
-    out.vram_weights_bytes = params.vram_weights;
-    out.vram_moe_budget_bytes = params.vram_moe;
-    out.vram_vision_bytes = params.vram_vision;
-    out.pinned_vision_bytes = params.pinned_vision;
-    out.vram_audio_bytes = params.vram_audio;
-    out.pinned_audio_bytes = params.pinned_audio;
+    out.vram_weights_bytes = params.vram.weights;
+    out.vram_moe_budget_bytes = params.vram.moe;
+    out.vram_vision_bytes = params.vram.vision;
+    out.pinned_vision_bytes = params.pinned.vision;
+    out.vram_audio_bytes = params.vram.audio;
+    out.pinned_audio_bytes = params.pinned.audio;
     out.vram_kv_budget_bytes = req_eval.vram_kv_bytes;
     out.vram_gdn_bytes = gdn_vram;
     out.vram_mmu_overhead_bytes = req_eval.vram_mmu_bytes;
@@ -2252,6 +2290,123 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
 
     evaluate_vram_active_feasibility(spec, budget, req, avail, out, out_pages);
     return out;
+}
+
+[[nodiscard]] warp_audio_mode_t
+recommended_audio_mode_on_failure(const ModelFootprintSpec& spec,
+                                  warp_vision_mode_t resolved_vision_mode) noexcept {
+    if (spec.audio.bytes > 0ULL) {
+        return WARP_AUDIO_MODE_ENCODER_REGION;
+    }
+    if (spec.vision.has_audio && resolved_vision_mode != WARP_VISION_MODE_DISABLED) {
+        return WARP_AUDIO_MODE_VRAM;
+    }
+    return WARP_AUDIO_MODE_DISABLED;
+}
+
+[[nodiscard]] std::optional<warp_feasibility_t>
+resolve_feasibility_request_modes(const ModelFootprintSpec& spec, const BudgetSnapshot& budget,
+                                  uint32_t codec_mask, FeasibilityRequest& req) noexcept {
+    const Result<warp_kv_codec_t> codec_res =
+        MemoryGovernorCore::validate_kv_codec(spec, req.req_codec);
+    if (!codec_res.ok()) {
+        return make_policy_infeasible(spec, budget, req,
+                                      {
+                                          .reason = WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC,
+                                          .recommended_codec = default_codec_for_mask(codec_mask),
+                                      });
+    }
+
+    const Result<warp_speculative_mode_t> spec_res =
+        MemoryGovernorCore::validate_speculative(spec, req.req_spec);
+    if (!spec_res.ok()) {
+        return make_policy_infeasible(spec, budget, req,
+                                      {
+                                          .reason = WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE,
+                                          .recommended_codec = *codec_res.value,
+                                      });
+    }
+
+    req.resolved_codec = *codec_res.value;
+    req.resolved_spec = *spec_res.value;
+
+    const Result<warp_vision_mode_t> vis_res = resolve_vision_mode(spec, budget, req);
+    if (!vis_res.ok()) {
+        const warp_vision_mode_t rec_mode =
+            (spec.vision.bytes > 0ULL && spec.vision.always_resident) ? WARP_VISION_MODE_VRAM
+                                                                      : WARP_VISION_MODE_DISABLED;
+        return make_policy_infeasible(spec, budget, req,
+                                      {
+                                          .reason = WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE,
+                                          .recommended_codec = req.resolved_codec,
+                                          .recommended_vision_mode = rec_mode,
+                                      });
+    }
+    req.resolved_vision_mode = *vis_res.value;
+
+    const Result<warp_audio_mode_t> aud_res = resolve_audio_mode(spec, budget, req);
+    if (!aud_res.ok()) {
+        const warp_audio_mode_t rec_audio =
+            recommended_audio_mode_on_failure(spec, req.resolved_vision_mode);
+        return make_policy_infeasible(spec, budget, req,
+                                      {
+                                          .reason = WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE,
+                                          .recommended_codec = req.resolved_codec,
+                                          .recommended_vision_mode = req.resolved_vision_mode,
+                                          .recommended_audio_mode = rec_audio,
+                                      });
+    }
+    req.resolved_audio_mode = *aud_res.value;
+
+    const Result<ResolvedPlePlacement> ple_res =
+        resolve_ple_placement(spec, budget, req.req_ple_placement);
+    if (!ple_res.ok()) {
+        return make_policy_infeasible(spec, budget, req,
+                                      {
+                                          .reason = WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT,
+                                          .recommended_codec = req.resolved_codec,
+                                          .recommended_vision_mode = req.resolved_vision_mode,
+                                          .recommended_audio_mode = req.resolved_audio_mode,
+                                          .recommended_ple_placement = WARP_PLE_PLACEMENT_AUTO,
+                                      });
+    }
+    req.resolved_ple_placement = ple_res.value->placement;
+    req.resolved_host_ple_bytes = ple_res.value->host_ple_bytes;
+    return std::nullopt;
+}
+
+[[nodiscard]] bool is_better_auto_ple_result(const warp_feasibility_t& current,
+                                             const warp_feasibility_t& candidate) noexcept {
+    return candidate.feasible != 0U ||
+           candidate.max_achievable_context_tokens > current.max_achievable_context_tokens ||
+           (current.infeasible_reason == static_cast<uint32_t>(WARP_INFEASIBLE_HOST_RAM_BUDGET) &&
+            candidate.infeasible_reason != static_cast<uint32_t>(WARP_INFEASIBLE_HOST_RAM_BUDGET));
+}
+
+[[nodiscard]] warp_feasibility_t
+evaluate_feasibility_with_auto_ple(const ModelFootprintSpec& spec, const BudgetSnapshot& budget,
+                                   const FeasibilityRequest& base_req, uint64_t iouring_ram,
+                                   KvPageCounts* pages_out) noexcept {
+    KvPageCounts p0{};
+    warp_feasibility_t res = evaluate_feasibility_for_codec(spec, budget, base_req, &p0);
+    if (base_req.req_ple_placement == static_cast<uint32_t>(WARP_PLE_PLACEMENT_AUTO) &&
+        base_req.resolved_ple_placement == WARP_PLE_PLACEMENT_HOST_RAM && res.feasible == 0U &&
+        res.ram_deficit_bytes > 0ULL) {
+        FeasibilityRequest io_req = base_req;
+        io_req.resolved_ple_placement = WARP_PLE_PLACEMENT_NVME_IOURING;
+        io_req.resolved_host_ple_bytes = iouring_ram;
+        KvPageCounts p1{};
+        if (const warp_feasibility_t io_res =
+                evaluate_feasibility_for_codec(spec, budget, io_req, &p1);
+            is_better_auto_ple_result(res, io_res)) {
+            res = io_res;
+            p0 = p1;
+        }
+    }
+    if (pages_out != nullptr) {
+        *pages_out = p0;
+    }
+    return res;
 }
 
 [[nodiscard]] Result<ModelFootprintSpec> inspect_warp_file(const std::filesystem::path& path) {
@@ -2499,22 +2654,21 @@ inspect_safetensors_dir(const std::filesystem::path& path) {
 
 } // namespace
 
-bool compute_codec_block_tokens(uint32_t kv_heads, uint32_t head_dim, bool k_eq_v,
-                                warp_kv_codec_t codec, uint32_t& out_block_tokens,
-                                uint32_t& out_ids_per_logical, uint32_t qsa_indexer_head_dim,
-                                uint32_t qsa_indexer_compress_ratio) noexcept {
-    if (kv_heads == 0U || head_dim == 0U) {
+bool compute_codec_block_tokens(const CodecBlockQuery& query, uint32_t& out_block_tokens,
+                                uint32_t& out_ids_per_logical) noexcept {
+    if (query.kv_heads == 0U || query.head_dim == 0U) {
         return false;
     }
-    if (codec == WARP_KV_CODEC_BF16 || codec == WARP_KV_CODEC_AUTO) {
+    if (query.codec == WARP_KV_CODEC_BF16 || query.codec == WARP_KV_CODEC_AUTO) {
         const attn::AttnLayerConfig cfg{
-            .n_head = static_cast<int>(kv_heads),
-            .n_kv = static_cast<int>(kv_heads),
-            .head_dim = static_cast<int>(head_dim),
+            .n_head = static_cast<int>(query.kv_heads),
+            .n_kv = static_cast<int>(query.kv_heads),
+            .head_dim = static_cast<int>(query.head_dim),
             .window_size = 0,
             .attn_scale = 1.0F,
-            .k_eq_v = k_eq_v,
-            .kv_layout = k_eq_v ? attn::KvStorageLayout::VOnly : attn::KvStorageLayout::UnifiedKV,
+            .k_eq_v = query.k_eq_v,
+            .kv_layout =
+                query.k_eq_v ? attn::KvStorageLayout::VOnly : attn::KvStorageLayout::UnifiedKV,
             .sub_block_bytes = kKvSubBlock64KiB,
             .ring_capacity_tokens = 0,
             .max_chunk_tokens = 1,
@@ -2528,21 +2682,21 @@ bool compute_codec_block_tokens(uint32_t kv_heads, uint32_t head_dim, bool k_eq_
         return true;
     }
 
-    if (k_eq_v) {
+    if (query.k_eq_v) {
         return false;
     }
     qsa::QsaKvCodec qsa_codec = qsa::QsaKvCodec::Int8;
-    if (!qsa::qsa_kv_codec_from_c(codec, qsa_codec)) {
+    if (!qsa::qsa_kv_codec_from_c(query.codec, qsa_codec)) {
         return false;
     }
     qsa::QsaConfig qsa_cfg{};
-    qsa_cfg.num_q_heads = kv_heads;
-    qsa_cfg.num_kv_heads = kv_heads;
-    qsa_cfg.head_dim = head_dim;
+    qsa_cfg.num_q_heads = query.kv_heads;
+    qsa_cfg.num_kv_heads = query.kv_heads;
+    qsa_cfg.head_dim = query.head_dim;
     qsa_cfg.indexer_head_dim =
-        (qsa_indexer_head_dim > 0U) ? qsa_indexer_head_dim : qsa_cfg.indexer_head_dim;
-    qsa_cfg.indexer_compress_ratio = (qsa_indexer_compress_ratio > 0U)
-                                         ? qsa_indexer_compress_ratio
+        (query.qsa_indexer_head_dim > 0U) ? query.qsa_indexer_head_dim : qsa_cfg.indexer_head_dim;
+    qsa_cfg.indexer_compress_ratio = (query.qsa_indexer_compress_ratio > 0U)
+                                         ? query.qsa_indexer_compress_ratio
                                          : qsa::kQsaDefaultCompressRatio;
     qsa_cfg.indexer_budget = qsa_cfg.indexer_compress_ratio * qsa::kQsaDefaultTopKGroups;
     if (const uint32_t min_dim = std::min(qsa_cfg.head_dim, qsa_cfg.indexer_head_dim);
@@ -3056,85 +3210,15 @@ warp_feasibility_t MemoryGovernorCore::evaluate_feasibility(const ModelFootprint
 
     FeasibilityRequest req = normalize_feasibility_request(spec, req_cfg);
     const uint32_t mask = effective_kv_codec_mask(spec);
-    const Result<warp_kv_codec_t> codec_res = validate_kv_codec(spec, req.req_codec);
-    if (!codec_res.ok()) {
-        return make_policy_infeasible(spec, budget, req, WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC,
-                                      default_codec_for_mask(mask));
+    if (const auto policy_err = resolve_feasibility_request_modes(spec, budget, mask, req);
+        policy_err.has_value()) {
+        return *policy_err;
     }
-
-    const Result<warp_speculative_mode_t> spec_res = validate_speculative(spec, req.req_spec);
-    if (!spec_res.ok()) {
-        return make_policy_infeasible(spec, budget, req, WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE,
-                                      *codec_res.value);
-    }
-
-    req.resolved_codec = *codec_res.value;
-    req.resolved_spec = *spec_res.value;
-
-    const Result<warp_vision_mode_t> vis_res = resolve_vision_mode(spec, budget, req);
-    if (!vis_res.ok()) {
-        const warp_vision_mode_t rec_mode =
-            (spec.vision.bytes > 0ULL && spec.vision.always_resident) ? WARP_VISION_MODE_VRAM
-                                                                      : WARP_VISION_MODE_DISABLED;
-        return make_policy_infeasible(spec, budget, req, WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE,
-                                      req.resolved_codec, rec_mode);
-    }
-    req.resolved_vision_mode = *vis_res.value;
-
-    const Result<warp_audio_mode_t> aud_res = resolve_audio_mode(spec, budget, req);
-    if (!aud_res.ok()) {
-        warp_audio_mode_t rec_audio = WARP_AUDIO_MODE_DISABLED;
-        if (spec.audio.bytes > 0ULL) {
-            rec_audio = WARP_AUDIO_MODE_ENCODER_REGION;
-        } else if (spec.vision.has_audio && req.resolved_vision_mode != WARP_VISION_MODE_DISABLED) {
-            rec_audio = WARP_AUDIO_MODE_VRAM;
-        }
-        return make_policy_infeasible(spec, budget, req, WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE,
-                                      req.resolved_codec, req.resolved_vision_mode, rec_audio);
-    }
-    req.resolved_audio_mode = *aud_res.value;
-
-    const Result<ResolvedPlePlacement> ple_res =
-        resolve_ple_placement(spec, budget, req.req_ple_placement);
-    if (!ple_res.ok()) {
-        return make_policy_infeasible(spec, budget, req, WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT,
-                                      req.resolved_codec, req.resolved_vision_mode,
-                                      req.resolved_audio_mode, WARP_PLE_PLACEMENT_AUTO);
-    }
-    req.resolved_ple_placement = ple_res.value->placement;
-    req.resolved_host_ple_bytes = ple_res.value->host_ple_bytes;
 
     const uint64_t iouring_ram = effective_ple_iouring_ram_bytes(spec);
-    auto eval_with_auto_ple = [&](const FeasibilityRequest& base_req,
-                                  KvPageCounts* pages_out) noexcept -> warp_feasibility_t {
-        KvPageCounts p0{};
-        warp_feasibility_t res = evaluate_feasibility_for_codec(spec, budget, base_req, &p0);
-        if (base_req.req_ple_placement == static_cast<uint32_t>(WARP_PLE_PLACEMENT_AUTO) &&
-            base_req.resolved_ple_placement == WARP_PLE_PLACEMENT_HOST_RAM && res.feasible == 0U &&
-            res.ram_deficit_bytes > 0ULL) {
-            FeasibilityRequest io_req = base_req;
-            io_req.resolved_ple_placement = WARP_PLE_PLACEMENT_NVME_IOURING;
-            io_req.resolved_host_ple_bytes = iouring_ram;
-            KvPageCounts p1{};
-            if (const warp_feasibility_t io_res =
-                    evaluate_feasibility_for_codec(spec, budget, io_req, &p1);
-                io_res.feasible != 0U ||
-                io_res.max_achievable_context_tokens > res.max_achievable_context_tokens ||
-                (res.infeasible_reason == static_cast<uint32_t>(WARP_INFEASIBLE_HOST_RAM_BUDGET) &&
-                 io_res.infeasible_reason !=
-                     static_cast<uint32_t>(WARP_INFEASIBLE_HOST_RAM_BUDGET))) {
-                res = io_res;
-                p0 = p1;
-            }
-        }
-        if (pages_out != nullptr) {
-            *pages_out = p0;
-        }
-        return res;
-    };
-
     KvPageCounts pages{};
-    warp_feasibility_t primary = eval_with_auto_ple(req, &pages);
+    warp_feasibility_t primary =
+        evaluate_feasibility_with_auto_ple(spec, budget, req, iouring_ram, &pages);
 
     // When AUTO resolves to INT8 on a dual INT8+NVFP4 architecture and VRAM is tight, automatically
     // fall through to NVFP4_FWHT256 if NVFP4 makes the request feasible or achieves more context.
@@ -3145,8 +3229,9 @@ warp_feasibility_t MemoryGovernorCore::evaluate_feasibility(const ModelFootprint
         FeasibilityRequest fp4_req = req;
         fp4_req.resolved_codec = WARP_KV_CODEC_NVFP4_FWHT256;
         KvPageCounts fp4_pages{};
-        const warp_feasibility_t fp4 = eval_with_auto_ple(fp4_req, &fp4_pages);
-        if (fp4.feasible != 0U ||
+        if (const warp_feasibility_t fp4 =
+                evaluate_feasibility_with_auto_ple(spec, budget, fp4_req, iouring_ram, &fp4_pages);
+            fp4.feasible != 0U ||
             fp4.max_achievable_context_tokens > primary.max_achievable_context_tokens) {
             primary = fp4;
             pages = fp4_pages;

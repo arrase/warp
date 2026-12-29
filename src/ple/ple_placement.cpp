@@ -4,6 +4,7 @@
 #include "warp/kernels/quantize.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,13 +13,9 @@
 namespace warp::ple {
 namespace {
 
-[[nodiscard]] constexpr bool is_power_of_two_u32(uint32_t value) noexcept {
-    return value != 0U && (value & (value - 1U)) == 0U;
-}
-
 [[nodiscard]] constexpr bool is_valid_placement(PlePlacement placement) noexcept {
-    return placement == PlePlacement::Auto || placement == PlePlacement::NvmeIoUring ||
-           placement == PlePlacement::HostRam;
+    using enum PlePlacement;
+    return placement == Auto || placement == NvmeIoUring || placement == HostRam;
 }
 
 [[nodiscard]] bool append_aligned_slice(size_t& cursor, size_t raw_bytes, size_t& offset_out,
@@ -172,7 +169,7 @@ uint64_t compute_ple_row_cache_bytes(uint32_t cache_rows) noexcept {
     if (cache_rows == 0U) {
         return 0ULL;
     }
-    if (!is_power_of_two_u32(cache_rows) || cache_rows < kPleRowCacheWays) {
+    if (!std::has_single_bit(cache_rows) || cache_rows < kPleRowCacheWays) {
         return 0ULL;
     }
     uint64_t payload_bytes = 0ULL;
@@ -180,8 +177,8 @@ uint64_t compute_ple_row_cache_bytes(uint32_t cache_rows) noexcept {
     uint64_t set_meta_bytes = 0ULL;
     uint64_t subtotal = 0ULL;
     uint64_t total = 0ULL;
-    const auto num_sets = static_cast<uint64_t>(cache_rows / kPleRowCacheWays);
-    if (!checked_mul(static_cast<uint64_t>(cache_rows), static_cast<uint64_t>(kPleRowBytes),
+    if (const auto num_sets = static_cast<uint64_t>(cache_rows / kPleRowCacheWays);
+        !checked_mul(static_cast<uint64_t>(cache_rows), static_cast<uint64_t>(kPleRowBytes),
                      payload_bytes) ||
         !checked_mul(static_cast<uint64_t>(cache_rows), kPleRowCacheTagBytes, tag_bytes) ||
         !checked_mul(num_sets, kPleRowCacheSetMetaBytes, set_meta_bytes)) {
@@ -219,35 +216,35 @@ warp_status_t resolve_ple_placement(PlePlacement requested, uint64_t ple_section
                                     uint64_t effective_host_total_bytes,
                                     uint64_t host_ram_available_bytes, PlePlacement& out_resolved,
                                     uint64_t& out_host_ple_bytes) noexcept {
-    out_resolved = PlePlacement::NvmeIoUring;
+    using enum PlePlacement;
+    out_resolved = NvmeIoUring;
     out_host_ple_bytes = 0ULL;
 
     if (!is_valid_placement(requested)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (ple_section_bytes == 0ULL) {
-        out_resolved = (requested == PlePlacement::HostRam) ? PlePlacement::HostRam
-                                                            : PlePlacement::NvmeIoUring;
+        out_resolved = (requested == HostRam) ? HostRam : NvmeIoUring;
         out_host_ple_bytes = 0ULL;
         return WARP_OK;
     }
-    if (requested == PlePlacement::NvmeIoUring) {
-        out_resolved = PlePlacement::NvmeIoUring;
+    if (requested == NvmeIoUring) {
+        out_resolved = NvmeIoUring;
         out_host_ple_bytes = ple_iouring_ram_bytes;
         return WARP_OK;
     }
-    if (requested == PlePlacement::HostRam) {
-        out_resolved = PlePlacement::HostRam;
+    if (requested == HostRam) {
+        out_resolved = HostRam;
         out_host_ple_bytes = ple_section_bytes;
         return WARP_OK;
     }
 
     if (effective_host_total_bytes >= kPleAutoHostRamThresholdBytes &&
         host_ram_available_bytes >= ple_section_bytes) {
-        out_resolved = PlePlacement::HostRam;
+        out_resolved = HostRam;
         out_host_ple_bytes = ple_section_bytes;
     } else {
-        out_resolved = PlePlacement::NvmeIoUring;
+        out_resolved = NvmeIoUring;
         out_host_ple_bytes = ple_iouring_ram_bytes;
     }
     return WARP_OK;

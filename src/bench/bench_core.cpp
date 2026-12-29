@@ -612,6 +612,46 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     return {};
 }
 
+std::string validate_l1_case_filter(const BenchCliOptions& options, bool saw_cases) {
+    if (!saw_cases) {
+        return {};
+    }
+    if (options.suite == "embgemma2_encoders") {
+        const auto parsed = parse_l1_embgemma2_case_filter(options.case_filter);
+        return parsed.ok() ? std::string{} : parsed.error;
+    }
+    if (options.suite == "qwen4_prims") {
+        const auto parsed = parse_l1_qwen4_prims_case_filter(options.case_filter);
+        return parsed.ok() ? std::string{} : parsed.error;
+    }
+    return "--cases / --case-filter is only accepted for --level l2 or --level l1 "
+           "--suite embgemma2_encoders|qwen4_prims";
+}
+
+std::string validate_l1_options(const BenchCliOptions& options, const ParsedFlagUsage& usage,
+                                bool has_l2_flags) {
+    if (options.suite.empty()) {
+        return "--level and --suite must both be specified";
+    }
+    if (has_l2_flags) {
+        return "--model and L2 benchmark flags are only accepted for --level l2";
+    }
+    if (std::string err = validate_l1_suite(options); !err.empty()) {
+        return err;
+    }
+    if (std::string err = validate_l1_case_filter(options, usage.saw_cases); !err.empty()) {
+        return err;
+    }
+    if (options.suite != "io" && (usage.saw_io_mib || usage.saw_threads)) {
+        return "--io-mib and --threads are only accepted for --level l1 --suite io";
+    }
+    if (options.suite != "gemm_int4" && options.suite != "gemm_sm120a" &&
+        !options.reference_path.empty()) {
+        return "--reference is only accepted for --level l1 --suite gemm_int4 or gemm_sm120a";
+    }
+    return {};
+}
+
 std::string validate_mode_options(const BenchCliOptions& options, const ParsedFlagUsage& usage) {
     const bool has_l2_flags = !options.model_id.empty() || usage.saw_l2_knob;
     const bool has_suite_flags = !options.level.empty() || !options.suite.empty() ||
@@ -639,39 +679,7 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     if (options.level != "l1") {
         return std::format("unsupported --level '{}' (expected 'l1' or 'l2')", options.level);
     }
-    if (options.suite.empty()) {
-        return "--level and --suite must both be specified";
-    }
-    if (has_l2_flags) {
-        return "--model and L2 benchmark flags are only accepted for --level l2";
-    }
-    if (std::string err = validate_l1_suite(options); !err.empty()) {
-        return err;
-    }
-    if (usage.saw_cases) {
-        if (options.suite == "embgemma2_encoders") {
-            if (const auto parsed = parse_l1_embgemma2_case_filter(options.case_filter);
-                !parsed.ok()) {
-                return parsed.error;
-            }
-        } else if (options.suite == "qwen4_prims") {
-            if (const auto parsed = parse_l1_qwen4_prims_case_filter(options.case_filter);
-                !parsed.ok()) {
-                return parsed.error;
-            }
-        } else {
-            return "--cases / --case-filter is only accepted for --level l2 or --level l1 "
-                   "--suite embgemma2_encoders|qwen4_prims";
-        }
-    }
-    if (options.suite != "io" && (usage.saw_io_mib || usage.saw_threads)) {
-        return "--io-mib and --threads are only accepted for --level l1 --suite io";
-    }
-    if (options.suite != "gemm_int4" && options.suite != "gemm_sm120a" &&
-        !options.reference_path.empty()) {
-        return "--reference is only accepted for --level l1 --suite gemm_int4 or gemm_sm120a";
-    }
-    return {};
+    return validate_l1_options(options, usage, has_l2_flags);
 }
 
 std::string validate_numeric_options(const BenchCliOptions& options) {

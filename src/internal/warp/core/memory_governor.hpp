@@ -57,11 +57,18 @@ lifecycle_to_residency(ModelLifecycleState state) noexcept {
     return WARP_RESIDENCY_UNLOADED;
 }
 
-[[nodiscard]] bool compute_codec_block_tokens(uint32_t kv_heads, uint32_t head_dim, bool k_eq_v,
-                                              warp_kv_codec_t codec, uint32_t& out_block_tokens,
-                                              uint32_t& out_ids_per_logical,
-                                              uint32_t qsa_indexer_head_dim = 0U,
-                                              uint32_t qsa_indexer_compress_ratio = 0U) noexcept;
+struct CodecBlockQuery {
+    uint32_t kv_heads = 0U;
+    uint32_t head_dim = 0U;
+    bool k_eq_v = false;
+    warp_kv_codec_t codec = WARP_KV_CODEC_BF16;
+    uint32_t qsa_indexer_head_dim = 0U;
+    uint32_t qsa_indexer_compress_ratio = 0U;
+};
+
+[[nodiscard]] bool compute_codec_block_tokens(const CodecBlockQuery& query,
+                                              uint32_t& out_block_tokens,
+                                              uint32_t& out_ids_per_logical) noexcept;
 
 enum class ArenaAccountingClass : uint8_t {
     VramFixed = 0U,

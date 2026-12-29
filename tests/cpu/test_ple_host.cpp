@@ -9,13 +9,14 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
-#include <new>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -121,7 +122,7 @@ struct ScopedTempFile {
 // Injectable fake liburing + POSIX fault-injection harness
 // ============================================================================
 
-struct FakeRing {
+struct FakeRing final : PleIoUringRing {
     struct QueuedSqe {
         bool is_cancel = false;
         PleIoReadOp read_op{};
@@ -137,7 +138,7 @@ struct FakeRing {
     uint32_t registered_files = 0U;
 };
 
-struct FakeIoState {
+struct FakeIoState final : PleIoUringContext {
     const std::vector<uint8_t>* image = nullptr;
     uint64_t section_offset = 0ULL;
 
@@ -167,7 +168,7 @@ struct FakeIoState {
     int cqes_emitted = 0;
     int cqes_seen = 0;
 
-    static int fake_open(void* ctx, const char* /*path*/, int flags) noexcept {
+    static int fake_open(PleIoUringContext* ctx, const char* /*path*/, int flags) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
         const bool is_direct =
             (static_cast<unsigned int>(flags) & static_cast<unsigned int>(O_DIRECT)) != 0U;
@@ -180,13 +181,13 @@ struct FakeIoState {
         return fd;
     }
 
-    static int fake_close(void* ctx, int /*fd*/) noexcept {
+    static int fake_close(PleIoUringContext* ctx, int /*fd*/) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
         --s->open_fds;
         return 0;
     }
 
-    static ssize_t fake_pread(void* ctx, int /*fd*/, void* buf, size_t count,
+    static ssize_t fake_pread(PleIoUringContext* ctx, int /*fd*/, std::byte* buf, size_t count,
                               off_t offset) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
         ++s->pread_calls;
@@ -216,7 +217,7 @@ struct FakeIoState {
         return static_cast<ssize_t>(to_copy);
     }
 
-    static int fake_fadvise(void* ctx, int /*fd*/, off_t /*offset*/, off_t /*len*/,
+    static int fake_fadvise(PleIoUringContext* ctx, int /*fd*/, off_t /*offset*/, off_t /*len*/,
                             int advice) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
         if (advice == POSIX_FADV_DONTNEED) {
@@ -225,39 +226,35 @@ struct FakeIoState {
         return 0;
     }
 
-    static int fake_queue_init(void* ctx, const PleIoRingInitParams& /*params*/,
-                               void** out_ring) noexcept {
+    static int fake_queue_init(PleIoUringContext* ctx, const PleIoRingInitParams& /*params*/,
+                               std::unique_ptr<PleIoUringRing>& out_ring) {
         auto* s = static_cast<FakeIoState*>(ctx);
-        auto* r = new (std::nothrow) FakeRing();
-        if (r == nullptr) {
-            return -ENOMEM;
-        }
+        out_ring = std::make_unique<FakeRing>();
         ++s->active_rings;
-        *out_ring = r;
         return 0;
     }
 
-    static void fake_queue_exit(void* ctx, void* ring) noexcept {
+    static void fake_queue_exit(PleIoUringContext* ctx, PleIoUringRing* /*ring*/) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
-        auto* r = static_cast<FakeRing*>(ring);
-        delete r;
         --s->active_rings;
         ++s->ring_exit_calls;
     }
 
-    static int fake_register_files(void* /*ctx*/, void* ring, const int* /*fds*/,
-                                   uint32_t nr_files) noexcept {
+    static int fake_register_files(PleIoUringContext* /*ctx*/, PleIoUringRing* ring,
+                                   const int* /*fds*/, uint32_t nr_files) noexcept {
         static_cast<FakeRing*>(ring)->registered_files = nr_files;
         return 0;
     }
 
-    static int fake_register_buffers(void* /*ctx*/, void* ring, void* const* /*bufs*/,
-                                     const size_t* /*lens*/, uint32_t nr_bufs) noexcept {
+    static int fake_register_buffers(PleIoUringContext* /*ctx*/, PleIoUringRing* ring,
+                                     std::byte* const* /*bufs*/, const size_t* /*lens*/,
+                                     uint32_t nr_bufs) noexcept {
         static_cast<FakeRing*>(ring)->registered_bufs = nr_bufs;
         return 0;
     }
 
-    static int fake_prep_read_fixed(void* /*ctx*/, void* ring, const PleIoReadOp& op) noexcept {
+    static int fake_prep_read_fixed(PleIoUringContext* /*ctx*/, PleIoUringRing* ring,
+                                    const PleIoReadOp& op) noexcept {
         auto* r = static_cast<FakeRing*>(ring);
         FakeRing::QueuedSqe sqe{};
         sqe.is_cancel = false;
@@ -266,8 +263,9 @@ struct FakeIoState {
         return 0;
     }
 
-    static int fake_prep_cancel(void* /*ctx*/, void* ring, uint64_t target_user_data,
-                                uint64_t cancel_user_data, uint32_t /*flags*/) noexcept {
+    static int fake_prep_cancel(PleIoUringContext* /*ctx*/, PleIoUringRing* ring,
+                                uint64_t target_user_data, uint64_t cancel_user_data,
+                                uint32_t /*flags*/) noexcept {
         auto* r = static_cast<FakeRing*>(ring);
         FakeRing::QueuedSqe sqe{};
         sqe.is_cancel = true;
@@ -277,7 +275,8 @@ struct FakeIoState {
         return 0;
     }
 
-    static int fake_submit_and_wait(void* ctx, void* ring, uint32_t wait_nr) noexcept {
+    static int fake_submit_and_wait(PleIoUringContext* ctx, PleIoUringRing* ring,
+                                    uint32_t wait_nr) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
         auto* r = static_cast<FakeRing*>(ring);
         s->max_wait_nr = std::max(s->max_wait_nr, wait_nr);
@@ -377,7 +376,8 @@ struct FakeIoState {
         return 0;
     }
 
-    static int fake_peek_cqe(void* ctx, void* ring, PleIoCqe& out_cqe) noexcept {
+    static int fake_peek_cqe(PleIoUringContext* ctx, PleIoUringRing* ring,
+                             PleIoCqe& out_cqe) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
         auto* r = static_cast<FakeRing*>(ring);
         ++s->peek_cqe_calls;
@@ -392,7 +392,7 @@ struct FakeIoState {
         return 0;
     }
 
-    static void fake_cqe_seen(void* ctx, void* ring) noexcept {
+    static void fake_cqe_seen(PleIoUringContext* ctx, PleIoUringRing* ring) noexcept {
         auto* s = static_cast<FakeIoState*>(ctx);
         auto* r = static_cast<FakeRing*>(ring);
         if (r->cqe_pending_seen && !r->cq.empty()) {

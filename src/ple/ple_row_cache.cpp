@@ -2,21 +2,15 @@
 
 #include "warp/noexcept_mutex_lock.hpp"
 
-#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <utility>
+#include <vector>
 
 namespace warp::ple {
 namespace {
 
 constexpr uint32_t kInitialLruOrderWay8 = 0x76543210U;
-
-[[nodiscard]] void* alloc_aligned_4k(size_t bytes) noexcept {
-    void* ptr = nullptr;
-    if (::posix_memalign(&ptr, kPlePageBytes, bytes) != 0) {
-        return nullptr;
-    }
-    return ptr;
-}
 
 [[nodiscard]] constexpr uint32_t promote_mru(uint32_t order, uint32_t way) noexcept {
     for (uint32_t pos = 0U; pos < kPleRowCacheWays; ++pos) {
@@ -41,16 +35,16 @@ constexpr uint32_t kInitialLruOrderWay8 = 0x76543210U;
 } // namespace
 
 warp_status_t PleRowCache::init(uint32_t cache_rows) {
-    payload_.reset();
-    tags_.reset();
-    lru_order_.reset();
+    std::vector<uint8_t>{}.swap(payload_);
+    std::vector<uint64_t>{}.swap(tags_);
+    std::vector<uint32_t>{}.swap(lru_order_);
     capacity_rows_ = 0U;
     num_sets_ = 0U;
     set_mask_ = 0U;
     total_ram_bytes_ = 0ULL;
-    hits_.store(0ULL, std::memory_order_relaxed);
-    misses_.store(0ULL, std::memory_order_relaxed);
-    insertions_.store(0ULL, std::memory_order_relaxed);
+    hits_.store(0ULL);
+    misses_.store(0ULL);
+    insertions_.store(0ULL);
 
     if (cache_rows == 0U) {
         return WARP_OK;
@@ -64,36 +58,18 @@ warp_status_t PleRowCache::init(uint32_t cache_rows) {
     const uint32_t num_sets = cache_rows / kPleRowCacheWays;
     const size_t payload_bytes =
         static_cast<size_t>(cache_rows) * static_cast<size_t>(kPleRowBytes);
-    const size_t tag_bytes = static_cast<size_t>(cache_rows) * sizeof(uint64_t);
-    const size_t lru_bytes = static_cast<size_t>(num_sets) * sizeof(uint32_t);
 
-    auto* raw_payload = static_cast<uint8_t*>(alloc_aligned_4k(payload_bytes));
-    if (raw_payload == nullptr) {
+    try {
+        std::vector<uint8_t> new_payload(payload_bytes, 0U);
+        std::vector<uint64_t> new_tags(cache_rows, kEmptyTag);
+        std::vector<uint32_t> new_lru(num_sets, kInitialLruOrderWay8);
+
+        payload_ = std::move(new_payload);
+        tags_ = std::move(new_tags);
+        lru_order_ = std::move(new_lru);
+    } catch (const std::bad_alloc&) {
         return WARP_ERR_OUT_OF_MEMORY;
     }
-    std::unique_ptr<uint8_t[], FreeDeleter> payload_guard(raw_payload);
-
-    auto* raw_tags = static_cast<uint64_t*>(alloc_aligned_4k(tag_bytes));
-    if (raw_tags == nullptr) {
-        return WARP_ERR_OUT_OF_MEMORY;
-    }
-    std::unique_ptr<uint64_t[], FreeDeleter> tags_guard(raw_tags);
-    for (uint32_t i = 0U; i < cache_rows; ++i) {
-        raw_tags[i] = kEmptyTag;
-    }
-
-    auto* raw_lru = static_cast<uint32_t*>(alloc_aligned_4k(lru_bytes));
-    if (raw_lru == nullptr) {
-        return WARP_ERR_OUT_OF_MEMORY;
-    }
-    std::unique_ptr<uint32_t[], FreeDeleter> lru_guard(raw_lru);
-    for (uint32_t s = 0U; s < num_sets; ++s) {
-        raw_lru[s] = kInitialLruOrderWay8;
-    }
-
-    payload_ = std::move(payload_guard);
-    tags_ = std::move(tags_guard);
-    lru_order_ = std::move(lru_guard);
     capacity_rows_ = cache_rows;
     num_sets_ = num_sets;
     set_mask_ = num_sets - 1U;
@@ -101,24 +77,27 @@ warp_status_t PleRowCache::init(uint32_t cache_rows) {
     return WARP_OK;
 }
 
+void PleRowCache::clear_stripe(size_t stripe) noexcept {
+    const NoexceptMutexLock lock(stripes_[stripe].mu);
+    for (auto set = static_cast<uint32_t>(stripe); set < num_sets_;
+         set += static_cast<uint32_t>(kStripeCount)) {
+        const size_t base = static_cast<size_t>(set) * static_cast<size_t>(kPleRowCacheWays);
+        for (uint32_t w = 0U; w < kPleRowCacheWays; ++w) {
+            tags_[base + w] = kEmptyTag;
+        }
+        lru_order_[set] = kInitialLruOrderWay8;
+    }
+}
+
 void PleRowCache::clear() noexcept {
     if (capacity_rows_ != 0U) {
         for (size_t stripe = 0U; stripe < kStripeCount; ++stripe) {
-            const NoexceptMutexLock lock(stripes_[stripe].mu);
-            for (auto set = static_cast<uint32_t>(stripe); set < num_sets_;
-                 set += static_cast<uint32_t>(kStripeCount)) {
-                const size_t base =
-                    static_cast<size_t>(set) * static_cast<size_t>(kPleRowCacheWays);
-                for (uint32_t w = 0U; w < kPleRowCacheWays; ++w) {
-                    tags_[base + w] = kEmptyTag;
-                }
-                lru_order_[set] = kInitialLruOrderWay8;
-            }
+            clear_stripe(stripe);
         }
     }
-    hits_.store(0ULL, std::memory_order_relaxed);
-    misses_.store(0ULL, std::memory_order_relaxed);
-    insertions_.store(0ULL, std::memory_order_relaxed);
+    hits_.store(0ULL);
+    misses_.store(0ULL);
+    insertions_.store(0ULL);
 }
 
 uint32_t PleRowCache::set_index_for(uint64_t row_id) const noexcept {
@@ -131,7 +110,7 @@ uint32_t PleRowCache::set_index_for(uint64_t row_id) const noexcept {
 
 bool PleRowCache::lookup(uint64_t row_id, std::span<uint8_t, kPleRowBytes> out_row) noexcept {
     if (capacity_rows_ == 0U || row_id == kEmptyTag) {
-        misses_.fetch_add(1ULL, std::memory_order_relaxed);
+        misses_.fetch_add(1ULL);
         return false;
     }
 
@@ -141,15 +120,15 @@ bool PleRowCache::lookup(uint64_t row_id, std::span<uint8_t, kPleRowBytes> out_r
 
     for (uint32_t w = 0U; w < kPleRowCacheWays; ++w) {
         if (tags_[base + w] == row_id) {
-            const uint8_t* const src = payload_.get() + ((base + w) * kPleRowBytes);
+            const uint8_t* const src = payload_.data() + ((base + w) * kPleRowBytes);
             std::memcpy(out_row.data(), src, kPleRowBytes);
             lru_order_[set_idx] = promote_mru(lru_order_[set_idx], w);
-            hits_.fetch_add(1ULL, std::memory_order_relaxed);
+            hits_.fetch_add(1ULL);
             return true;
         }
     }
 
-    misses_.fetch_add(1ULL, std::memory_order_relaxed);
+    misses_.fetch_add(1ULL);
     return false;
 }
 
@@ -183,16 +162,16 @@ void PleRowCache::insert(uint64_t row_id, std::span<const uint8_t, kPleRowBytes>
     lru_order_[set_idx] = promote_mru(lru_order_[set_idx], target_way);
 
     tags_[base + target_way] = row_id;
-    uint8_t* const dst = payload_.get() + ((base + target_way) * kPleRowBytes);
+    uint8_t* const dst = payload_.data() + ((base + target_way) * kPleRowBytes);
     std::memcpy(dst, row.data(), kPleRowBytes);
-    insertions_.fetch_add(1ULL, std::memory_order_relaxed);
+    insertions_.fetch_add(1ULL);
 }
 
 PleRowCacheStats PleRowCache::stats() const noexcept {
     return PleRowCacheStats{
-        .hits = hits_.load(std::memory_order_relaxed),
-        .misses = misses_.load(std::memory_order_relaxed),
-        .insertions = insertions_.load(std::memory_order_relaxed),
+        .hits = hits_.load(),
+        .misses = misses_.load(),
+        .insertions = insertions_.load(),
     };
 }
 
