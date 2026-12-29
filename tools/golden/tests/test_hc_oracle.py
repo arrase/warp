@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
-import torch
 from safetensors import safe_open
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
-from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
 
 from warp_golden.cli import run_cli as run_golden_cli
 from warp_golden.hc_oracle import (
@@ -32,9 +30,30 @@ from warp_golden.hc_oracle import (
 )
 from warp_golden.package import TENSORS_FILENAME, GoldenError, verify_package
 
+_TORCH: Any
+_QWEN4_TEXT_CONFIG: Any
+_QWEN4_GATED_RESIDUAL: Any
+try:
+    import torch as _torch_mod
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig as _Qwen4TextCfgCls
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual as _Qwen4GatedResidualCls
 
-def _make_hf_hc_config(hidden_size: int, hc_lowrank: int, hc_count: int = HC_COUNT) -> Qwen4ExpTextConfig:
-    return Qwen4ExpTextConfig(
+    _TORCH = _torch_mod
+    _QWEN4_TEXT_CONFIG = _Qwen4TextCfgCls
+    _QWEN4_GATED_RESIDUAL = _Qwen4GatedResidualCls
+except ModuleNotFoundError:
+    _TORCH = None
+    _QWEN4_TEXT_CONFIG = None
+    _QWEN4_GATED_RESIDUAL = None
+
+_SKIP_NO_HF = pytest.mark.skipif(
+    _TORCH is None or _QWEN4_TEXT_CONFIG is None or _QWEN4_GATED_RESIDUAL is None,
+    reason="requires optional warp-golden[hf] deps (torch + transformers qwen4_exp)",
+)
+
+
+def _make_hf_hc_config(hidden_size: int, hc_lowrank: int, hc_count: int = HC_COUNT) -> Any:
+    return _QWEN4_TEXT_CONFIG(
         vocab_size=512,
         hidden_size=hidden_size,
         num_hidden_layers=1,
@@ -52,7 +71,7 @@ def _make_hf_hc_config(hidden_size: int, hc_lowrank: int, hc_count: int = HC_COU
     )
 
 
-def _weights_from_hf(module: Qwen4ExpTextGatedResidual) -> HcWeights:
+def _weights_from_hf(module: Any) -> HcWeights:
     return HcWeights(
         hc_norm_w=module.hc_norm.weight.detach().float().numpy(),
         input_mix_weight_down=module.input_mix_weight_down.weight.detach().float().numpy(),
@@ -65,17 +84,18 @@ def _weights_from_hf(module: Qwen4ExpTextGatedResidual) -> HcWeights:
     )
 
 
+@_SKIP_NO_HF
 @pytest.mark.parametrize("hc_lowrank", [256, 320])
 def test_hc_mix_combine_and_final_mixer_match_hf_qwen4_exp(hc_lowrank: int) -> None:
-    torch.manual_seed(100 + hc_lowrank)
+    _TORCH.manual_seed(100 + hc_lowrank)
     hidden_size = 256
     seq_len = 7
     cfg = _make_hf_hc_config(hidden_size=hidden_size, hc_lowrank=hc_lowrank)
 
-    hf_attn_hc = Qwen4ExpTextGatedResidual(cfg, use_combine=True).eval()
-    hf_mlp_hc = Qwen4ExpTextGatedResidual(cfg, use_combine=True).eval()
-    hf_final_hc = Qwen4ExpTextGatedResidual(cfg, use_combine=False).eval()
-    with torch.no_grad():
+    hf_attn_hc = _QWEN4_GATED_RESIDUAL(cfg, use_combine=True).eval()
+    hf_mlp_hc = _QWEN4_GATED_RESIDUAL(cfg, use_combine=True).eval()
+    hf_final_hc = _QWEN4_GATED_RESIDUAL(cfg, use_combine=False).eval()
+    with _TORCH.no_grad():
         for mod in (hf_attn_hc, hf_mlp_hc, hf_final_hc):
             mod.hc_norm.weight.uniform_(-0.4, 0.5)
 
@@ -83,11 +103,11 @@ def test_hc_mix_combine_and_final_mixer_match_hf_qwen4_exp(hc_lowrank: int) -> N
     w_mlp = _weights_from_hf(hf_mlp_hc)
     w_final = _weights_from_hf(hf_final_hc)
 
-    embed_t = torch.randn(1, seq_len, hidden_size, dtype=torch.float32)
-    attn_out_t = torch.randn(1, seq_len, hidden_size, dtype=torch.float32)
-    mlp_out_t = torch.randn(1, seq_len, hidden_size, dtype=torch.float32)
+    embed_t = _TORCH.randn(1, seq_len, hidden_size, dtype=_TORCH.float32)
+    attn_out_t = _TORCH.randn(1, seq_len, hidden_size, dtype=_TORCH.float32)
+    mlp_out_t = _TORCH.randn(1, seq_len, hidden_size, dtype=_TORCH.float32)
 
-    with torch.no_grad():
+    with _TORCH.no_grad():
         hf_streams0 = embed_t.repeat(1, 1, HC_COUNT)
         hf_attn_in, hf_hyper0, hf_attn_inj = hf_attn_hc(hf_streams0)
         hf_streams1 = hf_hyper0 + (attn_out_t.unsqueeze(-2) * hf_attn_inj.unsqueeze(-1)).flatten(-2)
@@ -125,7 +145,7 @@ def test_hc_mix_combine_and_final_mixer_match_hf_qwen4_exp(hc_lowrank: int) -> N
     assert np.allclose(final_out, hf_final_out.squeeze(0).numpy(), rtol=0.0, atol=2e-6)
 
     # Verify grouped RMSNorm matches HF hc_norm directly.
-    with torch.no_grad():
+    with _TORCH.no_grad():
         hf_normed = hf_attn_hc.hc_norm(hf_streams1).squeeze(0).numpy()
     ref_normed = grouped_rmsnorm_one_plus_w_f64(streams1_seq.reshape(seq_len, -1), w_attn.hc_norm_w, hidden_size)
     assert np.allclose(ref_normed, hf_normed, rtol=0.0, atol=2e-6)

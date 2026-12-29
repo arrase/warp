@@ -124,8 +124,8 @@ typedef enum warp_audio_mode_t {
 
 typedef enum warp_ple_placement_t {
     WARP_PLE_PLACEMENT_AUTO = 0,
-    WARP_PLE_PLACEMENT_NVME_IOURING = 1,
-    WARP_PLE_PLACEMENT_HOST_RAM = 2
+    WARP_PLE_PLACEMENT_NVME_IOURING,
+    WARP_PLE_PLACEMENT_HOST_RAM
 } warp_ple_placement_t;
 
 typedef enum warp_media_kind_t {

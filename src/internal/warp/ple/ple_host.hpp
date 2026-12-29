@@ -147,9 +147,9 @@ class PleRowCache {
 
     void clear() noexcept;
 
-    [[nodiscard]] bool lookup(uint64_t row_id, uint8_t out_row[kPleRowBytes]) noexcept;
+    [[nodiscard]] bool lookup(uint64_t row_id, std::span<uint8_t, kPleRowBytes> out_row) noexcept;
 
-    void insert(uint64_t row_id, const uint8_t row[kPleRowBytes]) noexcept;
+    void insert(uint64_t row_id, std::span<const uint8_t, kPleRowBytes> row) noexcept;
 
     [[nodiscard]] PleRowCacheStats stats() const noexcept;
     [[nodiscard]] uint64_t total_ram_bytes() const noexcept { return total_ram_bytes_; }
@@ -321,6 +321,8 @@ class PleIoUringEngine {
     static constexpr uint32_t kMaxShortReadRetries = 4U;
 
     [[nodiscard]] uint64_t alloc_sqe_tag() noexcept;
+    [[nodiscard]] warp_status_t open_backing_fd() noexcept;
+    [[nodiscard]] warp_status_t init_uring_resources();
     [[nodiscard]] warp_status_t switch_to_buffered_pread() noexcept;
     [[nodiscard]] warp_status_t fetch_misses_via_pread(uint8_t* dst_rows_72b) noexcept;
     [[nodiscard]] warp_status_t fetch_misses_via_uring(uint8_t* dst_rows_72b) noexcept;

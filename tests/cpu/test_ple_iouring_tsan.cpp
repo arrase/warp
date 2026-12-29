@@ -327,12 +327,12 @@ TEST(PleIoUringTsanTest, RowCacheConcurrentMultiThreadLookupInsertClearStress) {
                 const auto key = static_cast<uint64_t>(((tid * 131U) + (i * 17U)) % 1024U);
                 if ((i & 3U) == 0U) {
                     fill_row(key, row.data());
-                    cache.insert(key, row.data());
+                    cache.insert(key, row);
                 } else if (tid == 0U && i == (kItersPerThread / 2U)) {
                     cache.clear();
                 } else {
                     actual.fill(kByteSentinel);
-                    if (cache.lookup(key, actual.data())) {
+                    if (cache.lookup(key, actual)) {
                         fill_row(key, expected.data());
                         if (actual != expected) {
                             corrupt_reads.fetch_add(1, std::memory_order_relaxed);

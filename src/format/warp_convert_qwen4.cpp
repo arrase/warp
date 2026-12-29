@@ -470,55 +470,56 @@ Result<bool> plan_qwen4_shared_mlp_and_router(const SafetensorsCheckpoint& ckpt,
                                       layer_i32);
 }
 
-Result<MoeLayerPlan> validate_qwen4_moe_layer_experts(const SafetensorsCheckpoint& ckpt,
-                                                      const Qwen4Config& cfg, uint32_t layer_idx,
-                                                      const std::string& src_prefix) {
-    const std::string gate_up_name = src_prefix + "mlp.experts.gate_up_proj";
-    const std::string down_name = src_prefix + "mlp.experts.down_proj";
-
-    if (const TensorInfo* gu_info = ckpt.find(gate_up_name); gu_info != nullptr) {
-        if (!float_dtype_to_codec(gu_info->dtype).has_value()) {
-            return Result<MoeLayerPlan>::failure(std::format(
-                "3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
-                gate_up_name, dtype_name(gu_info->dtype)));
-        }
-        const uint64_t gate_up_rows = static_cast<uint64_t>(cfg.moe_intermediate_size) * 2ULL;
-        if (gu_info->shape.size() != 3U || gu_info->shape[0] != cfg.num_experts ||
-            gu_info->shape[1] != gate_up_rows || gu_info->shape[2] != cfg.hidden_size) {
-            return Result<MoeLayerPlan>::failure(
-                std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", gate_up_name,
-                            cfg.num_experts, gate_up_rows, cfg.hidden_size));
-        }
-
-        const TensorInfo* down_info = ckpt.find(down_name);
-        if (down_info == nullptr) {
-            return Result<MoeLayerPlan>::failure(
-                std::format("missing required 3D expert tensor '{}'", down_name));
-        }
-        if (!float_dtype_to_codec(down_info->dtype).has_value()) {
-            return Result<MoeLayerPlan>::failure(std::format(
-                "3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
-                down_name, dtype_name(down_info->dtype)));
-        }
-        if (down_info->shape.size() != 3U || down_info->shape[0] != cfg.num_experts ||
-            down_info->shape[1] != cfg.hidden_size ||
-            down_info->shape[2] != cfg.moe_intermediate_size) {
-            return Result<MoeLayerPlan>::failure(
-                std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", down_name,
-                            cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size));
-        }
-
-        return Result<MoeLayerPlan>::success(MoeLayerPlan{
-            .layer_index = static_cast<int32_t>(layer_idx),
-            .gate_up_src_name = gate_up_name,
-            .down_src_name = down_name,
-            .gate_up_dtype = gu_info->dtype,
-            .down_dtype = down_info->dtype,
-            .per_expert_src_names = {},
-        });
+Result<MoeLayerPlan> validate_qwen4_moe_layer_3d(const SafetensorsCheckpoint& ckpt,
+                                                 const Qwen4Config& cfg, uint32_t layer_idx,
+                                                 const std::string& gate_up_name,
+                                                 const std::string& down_name,
+                                                 const TensorInfo& gu_info) {
+    if (!float_dtype_to_codec(gu_info.dtype).has_value()) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
+                        gate_up_name, dtype_name(gu_info.dtype)));
+    }
+    const uint64_t gate_up_rows = static_cast<uint64_t>(cfg.moe_intermediate_size) * 2ULL;
+    if (gu_info.shape.size() != 3U || gu_info.shape[0] != cfg.num_experts ||
+        gu_info.shape[1] != gate_up_rows || gu_info.shape[2] != cfg.hidden_size) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", gate_up_name,
+                        cfg.num_experts, gate_up_rows, cfg.hidden_size));
     }
 
-    // Fallback: 2D per-expert layout (mlp.experts.<E>.{gate,up,down}_proj.weight).
+    const TensorInfo* down_info = ckpt.find(down_name);
+    if (down_info == nullptr) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("missing required 3D expert tensor '{}'", down_name));
+    }
+    if (!float_dtype_to_codec(down_info->dtype).has_value()) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
+                        down_name, dtype_name(down_info->dtype)));
+    }
+    if (down_info->shape.size() != 3U || down_info->shape[0] != cfg.num_experts ||
+        down_info->shape[1] != cfg.hidden_size ||
+        down_info->shape[2] != cfg.moe_intermediate_size) {
+        return Result<MoeLayerPlan>::failure(
+            std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", down_name,
+                        cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size));
+    }
+
+    return Result<MoeLayerPlan>::success(MoeLayerPlan{
+        .layer_index = static_cast<int32_t>(layer_idx),
+        .gate_up_src_name = gate_up_name,
+        .down_src_name = down_name,
+        .gate_up_dtype = gu_info.dtype,
+        .down_dtype = down_info->dtype,
+        .per_expert_src_names = {},
+    });
+}
+
+Result<MoeLayerPlan> validate_qwen4_moe_layer_2d(const SafetensorsCheckpoint& ckpt,
+                                                 const Qwen4Config& cfg, uint32_t layer_idx,
+                                                 const std::string& src_prefix,
+                                                 const std::string& gate_up_name) {
     MoeLayerPlan layer_plan;
     layer_plan.layer_index = static_cast<int32_t>(layer_idx);
     layer_plan.per_expert_src_names.reserve(cfg.num_experts);
@@ -573,18 +574,26 @@ Result<MoeLayerPlan> validate_qwen4_moe_layer_experts(const SafetensorsCheckpoin
     return Result<MoeLayerPlan>::success(std::move(layer_plan));
 }
 
-Result<PlePlan> plan_qwen4_ple_embedding_table(const SafetensorsCheckpoint& ckpt,
-                                               const Qwen4PleConfig& ple_cfg,
-                                               const std::string& src_prefix) {
-    const std::string shard_prefix = src_prefix + "ple.ple_embedding.ngram_embedding.shard_";
+Result<MoeLayerPlan> validate_qwen4_moe_layer_experts(const SafetensorsCheckpoint& ckpt,
+                                                      const Qwen4Config& cfg, uint32_t layer_idx,
+                                                      const std::string& src_prefix) {
+    const std::string gate_up_name = src_prefix + "mlp.experts.gate_up_proj";
+    const std::string down_name = src_prefix + "mlp.experts.down_proj";
+    if (const TensorInfo* gu_info = ckpt.find(gate_up_name); gu_info != nullptr) {
+        return validate_qwen4_moe_layer_3d(ckpt, cfg, layer_idx, gate_up_name, down_name, *gu_info);
+    }
+    return validate_qwen4_moe_layer_2d(ckpt, cfg, layer_idx, src_prefix, gate_up_name);
+}
+
+struct IndexedPleShard {
+    uint64_t index = 0ULL;
+    std::string name;
+};
+
+Result<std::vector<IndexedPleShard>> collect_qwen4_ple_shards(const SafetensorsCheckpoint& ckpt,
+                                                              const std::string& shard_prefix) {
     constexpr std::string_view kWeightSuffix = ".weight";
-
-    struct IndexedShard {
-        uint64_t index = 0ULL;
-        std::string name;
-    };
-    std::vector<IndexedShard> shards;
-
+    std::vector<IndexedPleShard> shards;
     for (const std::string& name : ckpt.tensor_names()) {
         if (!name.starts_with(shard_prefix) || !name.ends_with(kWeightSuffix)) {
             continue;
@@ -592,7 +601,7 @@ Result<PlePlan> plan_qwen4_ple_embedding_table(const SafetensorsCheckpoint& ckpt
         const std::string_view idx_sv = std::string_view(name).substr(
             shard_prefix.size(), name.size() - shard_prefix.size() - kWeightSuffix.size());
         if (idx_sv.empty()) {
-            return Result<PlePlan>::failure(
+            return Result<std::vector<IndexedPleShard>>::failure(
                 std::format("invalid PLE shard tensor name '{}'", name));
         }
         uint64_t shard_idx = 0ULL;
@@ -600,73 +609,97 @@ Result<PlePlan> plan_qwen4_ple_embedding_table(const SafetensorsCheckpoint& ckpt
         const char* end = begin + idx_sv.size();
         const auto [ptr, ec] = std::from_chars(begin, end, shard_idx);
         if (ec != std::errc{} || ptr != end) {
-            return Result<PlePlan>::failure(
+            return Result<std::vector<IndexedPleShard>>::failure(
                 std::format("non-numeric PLE shard index in '{}'", name));
         }
-        shards.push_back(IndexedShard{.index = shard_idx, .name = name});
+        shards.push_back(IndexedPleShard{.index = shard_idx, .name = name});
+    }
+    return Result<std::vector<IndexedPleShard>>::success(std::move(shards));
+}
+
+Result<bool> populate_qwen4_sharded_ple(const SafetensorsCheckpoint& ckpt,
+                                        const Qwen4PleConfig& ple_cfg,
+                                        std::vector<IndexedPleShard>& shards, PlePlan& ple_plan) {
+    std::ranges::sort(shards, [](const IndexedPleShard& a, const IndexedPleShard& b) {
+        return a.index < b.index;
+    });
+    for (size_t i = 0U; i < shards.size(); ++i) {
+        if (shards[i].index != i) {
+            return Result<bool>::failure(std::format(
+                "PLE shards must be contiguous 0..N-1 (missing or duplicate index {})", i));
+        }
+    }
+    if (ple_cfg.split_ngram_parts > 0U && shards.size() != ple_cfg.split_ngram_parts) {
+        return Result<bool>::failure(
+            std::format("PLE shard count ({}) does not match config split_ngram_parts ({})",
+                        shards.size(), ple_cfg.split_ngram_parts));
+    }
+    ple_plan.sources.reserve(shards.size());
+    for (const IndexedPleShard& s : shards) {
+        const TensorInfo* info = ckpt.find(s.name);
+        if (info == nullptr || !float_dtype_to_codec(info->dtype).has_value()) {
+            return Result<bool>::failure(
+                std::format("PLE shard '{}' must be BF16/F16/F32", s.name));
+        }
+        if (info->shape.size() != 2U || info->shape[0] == 0ULL ||
+            info->shape[1] != ple::kPleRowDim) {
+            return Result<bool>::failure(std::format("PLE shard '{}' must have 2D shape [rows, {}]",
+                                                     s.name, ple::kPleRowDim));
+        }
+        if (!checked_add_u64(ple_plan.row_count, info->shape[0], ple_plan.row_count)) {
+            return Result<bool>::failure("PLE total row_count overflow");
+        }
+        ple_plan.sources.push_back(PleShardSource{
+            .src_name = s.name,
+            .dtype = info->dtype,
+            .row_count = info->shape[0],
+        });
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> populate_qwen4_unsharded_ple(const SafetensorsCheckpoint& ckpt,
+                                          const std::string& src_prefix,
+                                          const std::string& shard_prefix, PlePlan& ple_plan) {
+    const std::string unsharded = src_prefix + "ple.ple_embedding.ngram_embedding.weight";
+    const TensorInfo* info = ckpt.find(unsharded);
+    if (info == nullptr) {
+        return Result<bool>::failure(
+            std::format("missing PLE embedding table (expected '{}' or '{}0.weight')", unsharded,
+                        shard_prefix));
+    }
+    if (!float_dtype_to_codec(info->dtype).has_value()) {
+        return Result<bool>::failure(std::format("PLE table '{}' must be BF16/F16/F32", unsharded));
+    }
+    if (info->shape.size() != 2U || info->shape[0] == 0ULL || info->shape[1] != ple::kPleRowDim) {
+        return Result<bool>::failure(std::format("PLE table '{}' must have 2D shape [rows, {}]",
+                                                 unsharded, ple::kPleRowDim));
+    }
+    ple_plan.row_count = info->shape[0];
+    ple_plan.sources.push_back(PleShardSource{
+        .src_name = unsharded,
+        .dtype = info->dtype,
+        .row_count = info->shape[0],
+    });
+    return Result<bool>::success(true);
+}
+
+Result<PlePlan> plan_qwen4_ple_embedding_table(const SafetensorsCheckpoint& ckpt,
+                                               const Qwen4PleConfig& ple_cfg,
+                                               const std::string& src_prefix) {
+    const std::string shard_prefix = src_prefix + "ple.ple_embedding.ngram_embedding.shard_";
+    auto shards_res = collect_qwen4_ple_shards(ckpt, shard_prefix);
+    if (!shards_res.ok()) {
+        return Result<PlePlan>::failure(std::move(shards_res.error));
     }
 
     PlePlan ple_plan;
     ple_plan.row_dim = ple::kPleRowDim;
-
-    if (!shards.empty()) {
-        std::ranges::sort(
-            shards, [](const IndexedShard& a, const IndexedShard& b) { return a.index < b.index; });
-        for (size_t i = 0U; i < shards.size(); ++i) {
-            if (shards[i].index != i) {
-                return Result<PlePlan>::failure(std::format(
-                    "PLE shards must be contiguous 0..N-1 (missing or duplicate index {})", i));
-            }
-        }
-        if (ple_cfg.split_ngram_parts > 0U && shards.size() != ple_cfg.split_ngram_parts) {
-            return Result<PlePlan>::failure(
-                std::format("PLE shard count ({}) does not match config split_ngram_parts ({})",
-                            shards.size(), ple_cfg.split_ngram_parts));
-        }
-        ple_plan.sources.reserve(shards.size());
-        for (const IndexedShard& s : shards) {
-            const TensorInfo* info = ckpt.find(s.name);
-            if (info == nullptr || !float_dtype_to_codec(info->dtype).has_value()) {
-                return Result<PlePlan>::failure(
-                    std::format("PLE shard '{}' must be BF16/F16/F32", s.name));
-            }
-            if (info->shape.size() != 2U || info->shape[0] == 0ULL ||
-                info->shape[1] != ple::kPleRowDim) {
-                return Result<PlePlan>::failure(std::format(
-                    "PLE shard '{}' must have 2D shape [rows, {}]", s.name, ple::kPleRowDim));
-            }
-            if (!checked_add_u64(ple_plan.row_count, info->shape[0], ple_plan.row_count)) {
-                return Result<PlePlan>::failure("PLE total row_count overflow");
-            }
-            ple_plan.sources.push_back(PleShardSource{
-                .src_name = s.name,
-                .dtype = info->dtype,
-                .row_count = info->shape[0],
-            });
-        }
-    } else {
-        const std::string unsharded = src_prefix + "ple.ple_embedding.ngram_embedding.weight";
-        const TensorInfo* info = ckpt.find(unsharded);
-        if (info == nullptr) {
-            return Result<PlePlan>::failure(
-                std::format("missing PLE embedding table (expected '{}' or '{}0.weight')",
-                            unsharded, shard_prefix));
-        }
-        if (!float_dtype_to_codec(info->dtype).has_value()) {
-            return Result<PlePlan>::failure(
-                std::format("PLE table '{}' must be BF16/F16/F32", unsharded));
-        }
-        if (info->shape.size() != 2U || info->shape[0] == 0ULL ||
-            info->shape[1] != ple::kPleRowDim) {
-            return Result<PlePlan>::failure(std::format(
-                "PLE table '{}' must have 2D shape [rows, {}]", unsharded, ple::kPleRowDim));
-        }
-        ple_plan.row_count = info->shape[0];
-        ple_plan.sources.push_back(PleShardSource{
-            .src_name = unsharded,
-            .dtype = info->dtype,
-            .row_count = info->shape[0],
-        });
+    auto pop_res = !shards_res.value->empty()
+                       ? populate_qwen4_sharded_ple(ckpt, ple_cfg, *shards_res.value, ple_plan)
+                       : populate_qwen4_unsharded_ple(ckpt, src_prefix, shard_prefix, ple_plan);
+    if (!pop_res.ok()) {
+        return Result<PlePlan>::failure(std::move(pop_res.error));
     }
 
     ple_plan.section_size = ple::compute_ple_section_bytes(ple_plan.row_count);
@@ -800,6 +833,81 @@ Result<bool> plan_qwen4_tail(const SafetensorsCheckpoint& ckpt, const Qwen4Confi
     return append_dense_fp8(ckpt, "model.language_model.lm_head.weight", {lm_slice}, plan, -1);
 }
 
+void populate_qwen4_meta_inputs(const Qwen4Config& cfg, CommonMetaInputs& meta_inputs) {
+    meta_inputs.default_model_id = std::string(kDefaultQwen4ModelId);
+    meta_inputs.default_upstream_repo = std::string(kDefaultQwen4Repo);
+    meta_inputs.pipeline = "A";
+    meta_inputs.embed_placement = "pinned_ram";
+    meta_inputs.variant_codec = "NVFP4_FP8_IQ4_NL_ROW";
+    meta_inputs.capabilities = nlohmann::json{
+        {"chat", true},
+        {"tools", true},
+        {"thinking", true},
+        {"structured_outputs", true},
+        {"vision", false},
+        {"audio", false},
+        {"moe", true},
+        {"ple", true},
+        {"mtp", false},
+        {"dflash", false},
+        {"suffix_drafter", true},
+        {"tie_word_embeddings", cfg.tie_word_embeddings},
+        {"kv_codecs", nlohmann::json::array({"int8", "nvfp4_fwht256"})},
+    };
+}
+
+Result<bool> plan_qwen4_layer(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
+                              const Qwen4Config& cfg, std::string_view src_root, uint32_t i,
+                              LayoutPlan& plan, MoePlan& moe_plan) {
+    const auto layer_i32 = static_cast<int32_t>(i);
+    const std::string dst_prefix = std::format("model.language_model.layers.{}.", i);
+    const std::string src_prefix = std::format("{}layers.{}.", src_root, i);
+
+    if (std::ranges::find(cfg.ple.ple_layer_ids, i + 1U) != cfg.ple.ple_layer_ids.end()) {
+        if (auto r = plan_qwen4_ple_layer_dense(ckpt, cfg, dst_prefix, src_prefix, layer_i32, plan);
+            !r.ok()) {
+            return r;
+        }
+        auto ple_res = plan_qwen4_ple_embedding_table(ckpt, cfg.ple, src_prefix);
+        if (!ple_res.ok()) {
+            return Result<bool>::failure(std::move(ple_res.error));
+        }
+        plan.ple_plan = std::move(*ple_res.value);
+    }
+
+    if (auto r = plan_qwen4_hc_block(ckpt, dst_prefix, src_prefix, "attn_hyper_connection", true,
+                                     plan, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+
+    auto attn_res = (cfg.layer_types[i] == "linear_attention")
+                        ? plan_qwen4_gdn_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan)
+                        : plan_qwen4_qsa_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan);
+    if (!attn_res.ok()) {
+        return attn_res;
+    }
+
+    if (auto r = plan_qwen4_hc_block(ckpt, dst_prefix, src_prefix, "mlp_hyper_connection", true,
+                                     plan, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+
+    if (auto r = plan_qwen4_shared_mlp_and_router(ckpt, options, dst_prefix, src_prefix, layer_i32,
+                                                  plan);
+        !r.ok()) {
+        return r;
+    }
+
+    auto exp_res = validate_qwen4_moe_layer_experts(ckpt, cfg, i, src_prefix);
+    if (!exp_res.ok()) {
+        return Result<bool>::failure(std::move(exp_res.error));
+    }
+    moe_plan.layers.push_back(std::move(*exp_res.value));
+    return Result<bool>::success(true);
+}
+
 } // namespace
 
 Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCheckpoint& ckpt,
@@ -844,26 +952,7 @@ Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCh
         return Result<LayoutPlan>::failure(std::move(prof_bytes_res.error));
     }
 
-    meta_inputs.default_model_id = std::string(kDefaultQwen4ModelId);
-    meta_inputs.default_upstream_repo = std::string(kDefaultQwen4Repo);
-    meta_inputs.pipeline = "A";
-    meta_inputs.embed_placement = "pinned_ram";
-    meta_inputs.variant_codec = "NVFP4_FP8_IQ4_NL_ROW";
-    meta_inputs.capabilities = nlohmann::json{
-        {"chat", true},
-        {"tools", true},
-        {"thinking", true},
-        {"structured_outputs", true},
-        {"vision", false},
-        {"audio", false},
-        {"moe", true},
-        {"ple", true},
-        {"mtp", false},
-        {"dflash", false},
-        {"suffix_drafter", true},
-        {"tie_word_embeddings", cfg.tie_word_embeddings},
-        {"kv_codecs", nlohmann::json::array({"int8", "nvfp4_fwht256"})},
-    };
+    populate_qwen4_meta_inputs(cfg, meta_inputs);
 
     LayoutPlan plan;
     auto embed_res = plan_qwen4_embeddings(ckpt, options, cfg, src_root, plan);
@@ -871,7 +960,6 @@ Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCh
         return Result<LayoutPlan>::failure(std::move(embed_res.error));
     }
     plan.embed_plan = std::move(*embed_res.value);
-
     plan.dense_plan.reserve(static_cast<size_t>((cfg.num_hidden_layers * 24ULL) + 16ULL));
 
     MoePlan moe_plan;
@@ -881,64 +969,14 @@ Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCh
     moe_plan.layers.reserve(cfg.num_hidden_layers);
 
     for (uint32_t i = 0U; i < cfg.num_hidden_layers; ++i) {
-        const auto layer_i32 = static_cast<int32_t>(i);
-        const std::string dst_prefix = std::format("model.language_model.layers.{}.", i);
-        const std::string src_prefix = std::format("{}layers.{}.", src_root, i);
-
-        if (std::ranges::find(cfg.ple.ple_layer_ids, i + 1U) != cfg.ple.ple_layer_ids.end()) {
-            if (auto r =
-                    plan_qwen4_ple_layer_dense(ckpt, cfg, dst_prefix, src_prefix, layer_i32, plan);
-                !r.ok()) {
-                return Result<LayoutPlan>::failure(std::move(r.error));
-            }
-            auto ple_res = plan_qwen4_ple_embedding_table(ckpt, cfg.ple, src_prefix);
-            if (!ple_res.ok()) {
-                return Result<LayoutPlan>::failure(std::move(ple_res.error));
-            }
-            plan.ple_plan = std::move(*ple_res.value);
-        }
-
-        if (auto r = plan_qwen4_hc_block(ckpt, dst_prefix, src_prefix, "attn_hyper_connection",
-                                         true, plan, layer_i32);
-            !r.ok()) {
+        if (auto r = plan_qwen4_layer(ckpt, options, cfg, src_root, i, plan, moe_plan); !r.ok()) {
             return Result<LayoutPlan>::failure(std::move(r.error));
         }
-
-        if (cfg.layer_types[i] == "linear_attention") {
-            if (auto r = plan_qwen4_gdn_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan);
-                !r.ok()) {
-                return Result<LayoutPlan>::failure(std::move(r.error));
-            }
-        } else {
-            if (auto r = plan_qwen4_qsa_attn(ckpt, dst_prefix, src_prefix, layer_i32, plan);
-                !r.ok()) {
-                return Result<LayoutPlan>::failure(std::move(r.error));
-            }
-        }
-
-        if (auto r = plan_qwen4_hc_block(ckpt, dst_prefix, src_prefix, "mlp_hyper_connection", true,
-                                         plan, layer_i32);
-            !r.ok()) {
-            return Result<LayoutPlan>::failure(std::move(r.error));
-        }
-
-        if (auto r = plan_qwen4_shared_mlp_and_router(ckpt, options, dst_prefix, src_prefix,
-                                                      layer_i32, plan);
-            !r.ok()) {
-            return Result<LayoutPlan>::failure(std::move(r.error));
-        }
-
-        auto exp_res = validate_qwen4_moe_layer_experts(ckpt, cfg, i, src_prefix);
-        if (!exp_res.ok()) {
-            return Result<LayoutPlan>::failure(std::move(exp_res.error));
-        }
-        moe_plan.layers.push_back(std::move(*exp_res.value));
     }
 
     if (!plan.ple_plan.has_value()) {
         return Result<LayoutPlan>::failure("qwen4 checkpoint missing planned PLE table");
     }
-
     if (auto r = plan_qwen4_tail(ckpt, cfg, src_root, plan); !r.ok()) {
         return Result<LayoutPlan>::failure(std::move(r.error));
     }

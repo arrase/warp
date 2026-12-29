@@ -60,15 +60,17 @@ constexpr std::array<double, 15U> kIq4NlMidF64 = {
 }
 
 template <DType SrcDType>
-[[nodiscard]] bool decode_block_32(const std::byte* src, uint64_t elem_offset,
+[[nodiscard]] bool decode_block_32(std::span<const std::byte> src, uint64_t elem_offset,
                                    std::array<double, ple::kPleBlockElems>& vals,
                                    double& max_signed_val) noexcept {
     double max_abs = 0.0;
     double signed_extreme = 0.0;
 
     if constexpr (SrcDType == DType::BF16) {
+        constexpr size_t kElemBytes = 2U;
         std::array<uint16_t, ple::kPleBlockElems> raw{};
-        std::memcpy(raw.data(), src + (elem_offset * sizeof(uint16_t)), sizeof(raw));
+        const auto slice = src.subspan(static_cast<size_t>(elem_offset) * kElemBytes, sizeof(raw));
+        std::memcpy(raw.data(), slice.data(), sizeof(raw));
         for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
             if ((raw[j] & 0x7F80U) == 0x7F80U) {
                 return false;
@@ -81,8 +83,10 @@ template <DType SrcDType>
             }
         }
     } else if constexpr (SrcDType == DType::F16) {
+        constexpr size_t kElemBytes = 2U;
         std::array<uint16_t, ple::kPleBlockElems> raw{};
-        std::memcpy(raw.data(), src + (elem_offset * sizeof(uint16_t)), sizeof(raw));
+        const auto slice = src.subspan(static_cast<size_t>(elem_offset) * kElemBytes, sizeof(raw));
+        std::memcpy(raw.data(), slice.data(), sizeof(raw));
         for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
             if ((raw[j] & 0x7C00U) == 0x7C00U) {
                 return false;
@@ -95,8 +99,10 @@ template <DType SrcDType>
             }
         }
     } else {
+        constexpr size_t kElemBytes = 4U;
         std::array<float, ple::kPleBlockElems> raw{};
-        std::memcpy(raw.data(), src + (elem_offset * sizeof(float)), sizeof(raw));
+        const auto slice = src.subspan(static_cast<size_t>(elem_offset) * kElemBytes, sizeof(raw));
+        std::memcpy(raw.data(), slice.data(), sizeof(raw));
         for (size_t j = 0U; j < ple::kPleBlockElems; ++j) {
             if (!std::isfinite(raw[j])) {
                 return false;
@@ -115,7 +121,7 @@ template <DType SrcDType>
 }
 
 template <DType SrcDType>
-[[nodiscard]] bool quantize_iq4_nl_block(const std::byte* src, uint64_t elem_offset,
+[[nodiscard]] bool quantize_iq4_nl_block(std::span<const std::byte> src, uint64_t elem_offset,
                                          uint8_t* dst_block) noexcept {
     std::array<double, ple::kPleBlockElems> vals{};
     double max_val = 0.0;
@@ -184,8 +190,8 @@ template <DType SrcDType>
 }
 
 template <DType SrcDType>
-[[nodiscard]] bool run_iq4_nl_quantize(const std::byte* src, uint64_t row_count, uint64_t row_dim,
-                                       uint8_t* dst, size_t active_threads) {
+[[nodiscard]] bool run_iq4_nl_quantize(std::span<const std::byte> src, uint64_t row_count,
+                                       uint64_t row_dim, uint8_t* dst, size_t active_threads) {
     const uint64_t blocks_per_row = row_dim / ple::kPleBlockElems;
     const uint64_t row_bytes = blocks_per_row * ple::kPleBlockBytes;
     const uint64_t num_chunks = (row_count + kRowsPerWorkChunk - 1ULL) / kRowsPerWorkChunk;
@@ -269,13 +275,13 @@ Result<bool> quantize_iq4_nl_rows(std::span<const std::byte> src_bytes, DType sr
 
     bool ok = false;
     if (src_dtype == DType::BF16) {
-        ok = run_iq4_nl_quantize<DType::BF16>(src_bytes.data(), row_count, row_dim,
-                                              dst_bytes.data(), active_threads);
+        ok = run_iq4_nl_quantize<DType::BF16>(src_bytes, row_count, row_dim, dst_bytes.data(),
+                                              active_threads);
     } else if (src_dtype == DType::F16) {
-        ok = run_iq4_nl_quantize<DType::F16>(src_bytes.data(), row_count, row_dim, dst_bytes.data(),
+        ok = run_iq4_nl_quantize<DType::F16>(src_bytes, row_count, row_dim, dst_bytes.data(),
                                              active_threads);
     } else {
-        ok = run_iq4_nl_quantize<DType::F32>(src_bytes.data(), row_count, row_dim, dst_bytes.data(),
+        ok = run_iq4_nl_quantize<DType::F32>(src_bytes, row_count, row_dim, dst_bytes.data(),
                                              active_threads);
     }
 

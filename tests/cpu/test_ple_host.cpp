@@ -799,16 +799,16 @@ TEST(PleHostTest, RowCacheWay8LruEvictionAndExactRam) {
 
     for (size_t i = 0U; i < kWays; ++i) {
         fill_deterministic_row(keys[i], row.data());
-        cache.insert(keys[i], row.data());
+        cache.insert(keys[i], row);
     }
     // Touch keys[0] so keys[1] becomes the exact LRU victim.
-    ASSERT_TRUE(cache.lookup(keys[0U], out.data()));
+    ASSERT_TRUE(cache.lookup(keys[0U], out));
 
     fill_deterministic_row(keys[kWays], row.data());
-    cache.insert(keys[kWays], row.data());
+    cache.insert(keys[kWays], row);
 
     out.fill(kByteSentinel);
-    EXPECT_FALSE(cache.lookup(keys[1U], out.data()));
+    EXPECT_FALSE(cache.lookup(keys[1U], out));
     EXPECT_EQ(out[0U], kByteSentinel);
     for (size_t i = 0U; i <= kWays; ++i) {
         if (i == 1U) {
@@ -816,7 +816,7 @@ TEST(PleHostTest, RowCacheWay8LruEvictionAndExactRam) {
         }
         fill_deterministic_row(keys[i], row.data());
         out.fill(kByteSentinel);
-        EXPECT_TRUE(cache.lookup(keys[i], out.data()));
+        EXPECT_TRUE(cache.lookup(keys[i], out));
         EXPECT_EQ(out, row);
     }
 

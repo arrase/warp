@@ -129,8 +129,8 @@ uint32_t PleRowCache::set_index_for(uint64_t row_id) const noexcept {
     return static_cast<uint32_t>(mixed >> 32U) & set_mask_;
 }
 
-bool PleRowCache::lookup(uint64_t row_id, uint8_t out_row[kPleRowBytes]) noexcept {
-    if (capacity_rows_ == 0U || row_id == kEmptyTag || out_row == nullptr) {
+bool PleRowCache::lookup(uint64_t row_id, std::span<uint8_t, kPleRowBytes> out_row) noexcept {
+    if (capacity_rows_ == 0U || row_id == kEmptyTag) {
         misses_.fetch_add(1ULL, std::memory_order_relaxed);
         return false;
     }
@@ -142,7 +142,7 @@ bool PleRowCache::lookup(uint64_t row_id, uint8_t out_row[kPleRowBytes]) noexcep
     for (uint32_t w = 0U; w < kPleRowCacheWays; ++w) {
         if (tags_[base + w] == row_id) {
             const uint8_t* const src = payload_.get() + ((base + w) * kPleRowBytes);
-            std::memcpy(out_row, src, kPleRowBytes);
+            std::memcpy(out_row.data(), src, kPleRowBytes);
             lru_order_[set_idx] = promote_mru(lru_order_[set_idx], w);
             hits_.fetch_add(1ULL, std::memory_order_relaxed);
             return true;
@@ -153,8 +153,8 @@ bool PleRowCache::lookup(uint64_t row_id, uint8_t out_row[kPleRowBytes]) noexcep
     return false;
 }
 
-void PleRowCache::insert(uint64_t row_id, const uint8_t row[kPleRowBytes]) noexcept {
-    if (capacity_rows_ == 0U || row_id == kEmptyTag || row == nullptr) {
+void PleRowCache::insert(uint64_t row_id, std::span<const uint8_t, kPleRowBytes> row) noexcept {
+    if (capacity_rows_ == 0U || row_id == kEmptyTag) {
         return;
     }
 
@@ -184,7 +184,7 @@ void PleRowCache::insert(uint64_t row_id, const uint8_t row[kPleRowBytes]) noexc
 
     tags_[base + target_way] = row_id;
     uint8_t* const dst = payload_.get() + ((base + target_way) * kPleRowBytes);
-    std::memcpy(dst, row, kPleRowBytes);
+    std::memcpy(dst, row.data(), kPleRowBytes);
     insertions_.fetch_add(1ULL, std::memory_order_relaxed);
 }
 

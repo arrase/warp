@@ -8,18 +8,7 @@ from typing import Any
 import ml_dtypes
 import numpy as np
 import pytest
-import torch
 from safetensors import safe_open
-from transformers.cache_utils import DynamicCache
-from transformers.masking_utils import create_compression_mask
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
-from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpTextAttention,
-    Qwen4ExpTextQSAIndexer,
-    Qwen4ExpTextRMSNorm,
-    Qwen4ExpTextRotaryEmbedding,
-    apply_rotary_pos_emb,
-)
 
 from warp_golden.cli import run_cli as run_golden_cli
 from warp_golden.package import TENSORS_FILENAME, GoldenError, verify_package
@@ -60,6 +49,61 @@ from warp_golden.qsa_oracle import (
 )
 from warp_golden.quant_oracle import UE4M3_MAX_CODE
 
+_TORCH: Any
+_DYNAMIC_CACHE: Any
+_CREATE_COMPRESSION_MASK: Any
+_QWEN4_TEXT_CONFIG: Any
+_QWEN4_ATTENTION: Any
+_QWEN4_QSA_INDEXER: Any
+_QWEN4_RMS_NORM: Any
+_QWEN4_ROTARY_EMB: Any
+_APPLY_ROTARY_POS_EMB: Any
+try:
+    import torch as _torch_mod
+    from transformers.cache_utils import DynamicCache as _DynamicCacheCls
+    from transformers.masking_utils import create_compression_mask as _create_compression_mask_fn
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig as _Qwen4TextCfgCls
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextAttention as _Qwen4AttnCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextQSAIndexer as _Qwen4IndexerCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextRMSNorm as _Qwen4RmsNormCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextRotaryEmbedding as _Qwen4RotaryEmbCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        apply_rotary_pos_emb as _apply_rotary_pos_emb_fn,
+    )
+
+    _TORCH = _torch_mod
+    _DYNAMIC_CACHE = _DynamicCacheCls
+    _CREATE_COMPRESSION_MASK = _create_compression_mask_fn
+    _QWEN4_TEXT_CONFIG = _Qwen4TextCfgCls
+    _QWEN4_ATTENTION = _Qwen4AttnCls
+    _QWEN4_QSA_INDEXER = _Qwen4IndexerCls
+    _QWEN4_RMS_NORM = _Qwen4RmsNormCls
+    _QWEN4_ROTARY_EMB = _Qwen4RotaryEmbCls
+    _APPLY_ROTARY_POS_EMB = _apply_rotary_pos_emb_fn
+except ModuleNotFoundError:
+    _TORCH = None
+    _DYNAMIC_CACHE = None
+    _CREATE_COMPRESSION_MASK = None
+    _QWEN4_TEXT_CONFIG = None
+    _QWEN4_ATTENTION = None
+    _QWEN4_QSA_INDEXER = None
+    _QWEN4_RMS_NORM = None
+    _QWEN4_ROTARY_EMB = None
+    _APPLY_ROTARY_POS_EMB = None
+
+_SKIP_NO_HF = pytest.mark.skipif(
+    _TORCH is None or _QWEN4_TEXT_CONFIG is None or _QWEN4_ATTENTION is None,
+    reason="requires optional warp-golden[hf] deps (torch + transformers qwen4_exp)",
+)
+
 
 def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     a64 = np.asarray(a, dtype=np.float64).reshape(-1)
@@ -74,8 +118,8 @@ def _make_hf_qsa_config(
     num_attention_heads: int = QSA_NUM_ATTENTION_HEADS,
     num_kv_heads: int = QSA_NUM_KV_HEADS,
     head_dim: int = QSA_HEAD_DIM,
-) -> Qwen4ExpTextConfig:
-    cfg = Qwen4ExpTextConfig(
+) -> Any:
+    cfg = _QWEN4_TEXT_CONFIG(
         vocab_size=1024,
         hidden_size=hidden_size,
         num_hidden_layers=1,
@@ -121,15 +165,16 @@ def test_qsa_constants_match_qwen4_35b_a3b() -> None:
     assert QSA_MAX_SELECTED_KEYS == 2051
 
 
+@_SKIP_NO_HF
 def test_mrope_3d_and_rmsnorm_match_hf_qwen4_exp() -> None:
     cfg = _make_hf_qsa_config()
-    hf_rope = Qwen4ExpTextRotaryEmbedding(cfg)
-    hf_norm = Qwen4ExpTextRMSNorm(QSA_HEAD_DIM, eps=1e-6)
+    hf_rope = _QWEN4_ROTARY_EMB(cfg)
+    hf_norm = _QWEN4_RMS_NORM(QSA_HEAD_DIM, eps=1e-6)
 
     rng = np.random.default_rng(11)
     norm_w = rng.uniform(-0.5, 0.7, size=(QSA_HEAD_DIM,)).astype(np.float32)
-    with torch.no_grad():
-        hf_norm.weight.copy_(torch.from_numpy(norm_w))
+    with _TORCH.no_grad():
+        hf_norm.weight.copy_(_TORCH.from_numpy(norm_w))
 
     # 3D multimodal (T, H, W) positions with distinct spatial coords.
     pos_3d = np.array(
@@ -147,12 +192,11 @@ def test_mrope_3d_and_rmsnorm_match_hf_qwen4_exp() -> None:
     assert cos_ref.shape == (8, QSA_ROTARY_DIM)
     assert sin_ref.shape == (8, QSA_ROTARY_DIM)
 
-    apply_rope_fn: Any = apply_rotary_pos_emb
-    with torch.no_grad():
-        x_t = torch.from_numpy(x_f32).unsqueeze(0)  # [1, T, H, D]
-        pos_t = torch.from_numpy(pos_3d).unsqueeze(1)  # [3, 1, T]
+    with _TORCH.no_grad():
+        x_t = _TORCH.from_numpy(x_f32).unsqueeze(0)  # [1, T, H, D]
+        pos_t = _TORCH.from_numpy(pos_3d).unsqueeze(1)  # [3, 1, T]
         hf_cos, hf_sin = hf_rope(x_t, pos_t)
-        hf_rot = apply_rope_fn(x_t, cos=hf_cos, sin=hf_sin, unsqueeze_dim=2).squeeze(0).numpy()
+        hf_rot = _APPLY_ROTARY_POS_EMB(x_t, cos=hf_cos, sin=hf_sin, unsqueeze_dim=2).squeeze(0).numpy()
         hf_normed = hf_norm(x_t).squeeze(0).numpy()
 
     assert np.allclose(cos_ref, hf_cos.squeeze(0).numpy(), rtol=0.0, atol=2e-6)
@@ -167,12 +211,13 @@ def test_mrope_3d_and_rmsnorm_match_hf_qwen4_exp() -> None:
     assert np.allclose(norm_ref, hf_normed, rtol=0.0, atol=1e-6)
 
 
+@_SKIP_NO_HF
 def test_qsa_indexer_matches_hf_across_group_boundaries_and_tail() -> None:
-    torch.manual_seed(17)
+    _TORCH.manual_seed(17)
     cfg = _make_hf_qsa_config(hidden_size=128, indexer_budget=12)
-    hf_rope = Qwen4ExpTextRotaryEmbedding(cfg)
-    hf_indexer = Qwen4ExpTextQSAIndexer(cfg, layer_idx=0).eval()
-    with torch.no_grad():
+    hf_rope = _QWEN4_ROTARY_EMB(cfg)
+    hf_indexer = _QWEN4_QSA_INDEXER(cfg, layer_idx=0).eval()
+    with _TORCH.no_grad():
         hf_indexer.q_layernorm.weight.uniform_(-0.3, 0.4)
         hf_indexer.k_layernorm.weight.uniform_(-0.3, 0.4)
 
@@ -185,12 +230,12 @@ def test_qsa_indexer_matches_hf_across_group_boundaries_and_tail() -> None:
 
     # Full 25-token pass (6 complete groups + 1 tail token; budget=12 -> topk_3*4 + 3 tail = 15 indices).
     seq_len = 25
-    h_t = torch.randn(1, seq_len, 128, dtype=torch.float32)
-    pos_3d = torch.arange(seq_len, dtype=torch.long).view(1, 1, -1).expand(3, 1, -1)
+    h_t = _TORCH.randn(1, seq_len, 128, dtype=_TORCH.float32)
+    pos_3d = _TORCH.arange(seq_len, dtype=_TORCH.long).view(1, 1, -1).expand(3, 1, -1)
 
-    with torch.no_grad():
+    with _TORCH.no_grad():
         hf_cos, hf_sin = hf_rope(h_t, pos_3d)
-        comp_mask = create_compression_mask(config=cfg, inputs_embeds=h_t, attention_mask=None, layer_idx=0)
+        comp_mask = _CREATE_COMPRESSION_MASK(config=cfg, inputs_embeds=h_t, attention_mask=None, layer_idx=0)
         hf_topk = hf_indexer(h_t, (hf_cos, hf_sin), comp_mask).squeeze(0).numpy()
 
     cos_ref, sin_ref = compute_mrope_cos_sin_f64(np.arange(seq_len, dtype=np.int64))
@@ -210,21 +255,21 @@ def test_qsa_indexer_matches_hf_across_group_boundaries_and_tail() -> None:
     assert res_full.topk_indices_i32[24, 12:].tolist() == [24, -1, -1]
 
     # Multi-step streaming with HF DynamicCache: prefill 13 (3 groups + 1 tail) -> chunk 5 -> decode 7.
-    cache = DynamicCache(config=cfg)
+    cache = _DYNAMIC_CACHE(config=cfg)
     h_np = h_t.squeeze(0).numpy()
     state = None
     chunks = [(0, 13), (13, 18), (18, 25)]
     for start, end in chunks:
-        with torch.no_grad():
+        with _TORCH.no_grad():
             h_chunk = h_t[:, start:end]
             p_chunk = pos_3d[:, :, start:end]
             c_cos, c_sin = hf_rope(h_chunk, p_chunk)
-            c_mask = create_compression_mask(
+            c_mask = _CREATE_COMPRESSION_MASK(
                 config=cfg, inputs_embeds=h_chunk, attention_mask=None, cache=cache, layer_idx=0
             )
             hf_step = hf_indexer(h_chunk, (c_cos, c_sin), c_mask, cache=cache).squeeze(0).numpy()
             # Advance cache seq_len via dummy K/V update so get_query_offset matches end.
-            dummy_kv = torch.zeros(1, QSA_NUM_KV_HEADS, end - start, QSA_HEAD_DIM)
+            dummy_kv = _TORCH.zeros(1, QSA_NUM_KV_HEADS, end - start, QSA_HEAD_DIM)
             cache.update(dummy_kv, dummy_kv, 0)
 
         step_res = qsa_indexer_step_ref(
@@ -304,11 +349,12 @@ def test_fwht256_orthogonality_and_kv_quant_roundtrip() -> None:
     int8_q = quantize_kv_int8(k_with_zero, group_size=32)
     assert int8_q.scales_f16.dtype == np.dtype(np.float16)
     assert int8_q.scales_f16.shape == (6, QSA_NUM_KV_HEADS, QSA_HEAD_DIM // 32)
-    # Match torch.float16 bit pattern exactly.
-    assert np.array_equal(
-        int8_q.scales_f16.view(np.uint16),
-        torch.from_numpy(int8_q.scales_f16).to(torch.float16).numpy().view(np.uint16),
-    )
+    # Match torch.float16 bit pattern exactly when torch is installed.
+    if _TORCH is not None:
+        assert np.array_equal(
+            int8_q.scales_f16.view(np.uint16),
+            _TORCH.from_numpy(int8_q.scales_f16).to(_TORCH.float16).numpy().view(np.uint16),
+        )
     int8_deq = dequantize_kv_int8(int8_q)
     assert np.array_equal(int8_deq[0, 0], np.zeros(QSA_HEAD_DIM))
     assert _rel_l2(int8_deq, k_with_zero) < 0.015
@@ -342,12 +388,13 @@ def test_fwht256_orthogonality_and_kv_quant_roundtrip() -> None:
         )
 
 
+@_SKIP_NO_HF
 def test_full_qsa_attention_matches_hf_and_verify_rollback_exact() -> None:
-    torch.manual_seed(43)
+    _TORCH.manual_seed(43)
     cfg = _make_hf_qsa_config(hidden_size=128, indexer_budget=16)
-    hf_rope = Qwen4ExpTextRotaryEmbedding(cfg)
-    hf_attn = Qwen4ExpTextAttention(cfg, layer_idx=0).eval()
-    with torch.no_grad():
+    hf_rope = _QWEN4_ROTARY_EMB(cfg)
+    hf_attn = _QWEN4_ATTENTION(cfg, layer_idx=0).eval()
+    with _TORCH.no_grad():
         hf_attn.q_norm.weight.uniform_(-0.3, 0.4)
         hf_attn.k_norm.weight.uniform_(-0.3, 0.4)
         hf_attn.indexer.q_layernorm.weight.uniform_(-0.3, 0.4)
@@ -369,11 +416,11 @@ def test_full_qsa_attention_matches_hf_and_verify_rollback_exact() -> None:
     )
 
     seq_len = 29
-    h_t = torch.randn(1, seq_len, 128, dtype=torch.float32)
-    pos_3d = torch.arange(seq_len, dtype=torch.long).view(1, 1, -1).expand(3, 1, -1)
-    with torch.no_grad():
+    h_t = _TORCH.randn(1, seq_len, 128, dtype=_TORCH.float32)
+    pos_3d = _TORCH.arange(seq_len, dtype=_TORCH.long).view(1, 1, -1).expand(3, 1, -1)
+    with _TORCH.no_grad():
         hf_cos, hf_sin = hf_rope(h_t, pos_3d)
-        comp_mask = create_compression_mask(config=cfg, inputs_embeds=h_t, attention_mask=None, layer_idx=0)
+        comp_mask = _CREATE_COMPRESSION_MASK(config=cfg, inputs_embeds=h_t, attention_mask=None, layer_idx=0)
         hf_out, _ = hf_attn(h_t, (hf_cos, hf_sin), attention_mask=comp_mask)
 
     h_np = h_t.squeeze(0).numpy()

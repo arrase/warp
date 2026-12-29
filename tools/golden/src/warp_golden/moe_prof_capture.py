@@ -11,7 +11,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 from safetensors import SafetensorError, safe_open
@@ -21,7 +21,6 @@ from warp_golden.ple_oracle import PleConfig, PleHashParams, build_ple_hash_para
 
 if TYPE_CHECKING:
     import torch
-    from torch.nn import Module as _TorchModuleBase
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRotaryEmbedding
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -54,8 +53,6 @@ try:
     _QWEN4_ROTARY_EMB = _Qwen4RotaryEmbCls
     _CREATE_COMPRESSION_MASK = create_compression_mask
     _CREATE_RECURRENT_MASK = create_recurrent_attention_mask
-    if not TYPE_CHECKING:
-        _TorchModuleBase = _torch_mod.nn.Module
 except ModuleNotFoundError:
     _TORCH = None
     _AUTO_MODEL = None
@@ -65,8 +62,6 @@ except ModuleNotFoundError:
     _QWEN4_ROTARY_EMB = None
     _CREATE_COMPRESSION_MASK = None
     _CREATE_RECURRENT_MASK = None
-    if not TYPE_CHECKING:
-        _TorchModuleBase = object
 
 WARP_MOE_PROF_MAGIC = b"WARPPROF"
 WARP_MOE_PROF_VERSION = 1
@@ -97,23 +92,29 @@ _CALIBRATION_PROMPTS: tuple[str, ...] = (
 )
 
 
-class _PrecomputedPleModule(_TorchModuleBase):
-    """Lightweight torch.nn.Module replacing Qwen4ExpTextNGramEmbedding during layer-streamed capture."""
+class _PrecomputedPleProtocol(Protocol):
+    current_embeddings: torch.Tensor | None
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.current_embeddings: torch.Tensor | None = None
 
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        cache: object = None,
-        **_kwargs: object,
-    ) -> torch.Tensor:
-        _ = (input_ids, cache)
-        if self.current_embeddings is None:
-            raise GoldenError("precomputed PLE embeddings were not set before layer forward")
-        return self.current_embeddings
+def _precomputed_ple_forward(
+    self: object,
+    input_ids: torch.Tensor,
+    cache: object = None,
+    **_kwargs: object,
+) -> torch.Tensor:
+    _ = (input_ids, cache)
+    embeddings = cast("torch.Tensor | None", getattr(self, "current_embeddings", None))
+    if embeddings is None:
+        raise GoldenError("precomputed PLE embeddings were not set before layer forward")
+    return embeddings
+
+
+def _make_precomputed_ple_module() -> _PrecomputedPleProtocol:
+    """Create a lightweight torch.nn.Module replacing Qwen4ExpTextNGramEmbedding during capture."""
+    mod_cls = type("_PrecomputedPleModule", (_TORCH.nn.Module,), {"forward": _precomputed_ple_forward})
+    mod = cast("_PrecomputedPleProtocol", mod_cls())
+    mod.current_embeddings = None
+    return mod
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,9 +560,10 @@ def _run_streamed_qwen4_layer(
     layer.requires_grad_(requires_grad=False).eval()
 
     ple_batches: list[torch.Tensor] | None = None
-    ple_lookup = _PrecomputedPleModule()
+    ple_lookup: _PrecomputedPleProtocol | None = None
     if layer.ple is not None:
         ple_batches = _prepare_ple_layer_batches(ctx, layer_idx, layer_prefix)
+        ple_lookup = _make_precomputed_ple_module()
         layer.ple.ple_embedding = ple_lookup
 
     captured: list[torch.Tensor] = []
@@ -585,7 +587,7 @@ def _run_streamed_qwen4_layer(
                 else None
             )
             conv_mask = _CREATE_RECURRENT_MASK(config=ctx.text_cfg, inputs_embeds=h, attention_mask=mask_dev)
-            if ple_batches is not None:
+            if ple_batches is not None and ple_lookup is not None:
                 ple_lookup.current_embeddings = ple_batches[b_idx].to(device=ctx.torch_device, dtype=_TORCH.bfloat16)
             captured.clear()
             h_out = layer(

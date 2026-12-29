@@ -62,8 +62,8 @@ inline constexpr uint64_t kPleLayerSeedPrime = 10007ULL;
 
 enum class PlePlacement : uint8_t {
     Auto = 0U,
-    NvmeIoUring = 1U,
-    HostRam = 2U,
+    NvmeIoUring,
+    HostRam,
 };
 
 // 256 B-aligned, pairwise disjoint workspace slices inside VA_Scratch for PLE layer execution

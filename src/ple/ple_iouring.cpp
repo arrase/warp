@@ -212,71 +212,56 @@ PleIoUringEngine::~PleIoUringEngine() noexcept {
     close();
 }
 
-warp_status_t PleIoUringEngine::open(const PleIoUringConfig& cfg, PleRowCache* row_cache,
-                                     const PleIoUringOps* ops) {
-    close();
+namespace {
 
-    if (cfg.file_path.empty() || cfg.queue_depth == 0U || cfg.queue_depth > kMaxQueueDepth ||
-        (cfg.section_file_offset % kPlePageBytes) != 0ULL) {
-        return WARP_ERR_INVALID_ARG;
-    }
-
-    ops_ = (ops != nullptr) ? *ops : default_ple_iouring_ops();
+[[nodiscard]] PleIoUringOps resolve_ple_iouring_ops(const PleIoUringOps* ops) noexcept {
     const PleIoUringOps defaults = default_ple_iouring_ops();
-    if (ops_.open_fn == nullptr) {
-        ops_.open_fn = defaults.open_fn;
+    PleIoUringOps resolved = (ops != nullptr) ? *ops : defaults;
+    if (resolved.open_fn == nullptr) {
+        resolved.open_fn = defaults.open_fn;
     }
-    if (ops_.close_fn == nullptr) {
-        ops_.close_fn = defaults.close_fn;
+    if (resolved.close_fn == nullptr) {
+        resolved.close_fn = defaults.close_fn;
     }
-    if (ops_.pread_fn == nullptr) {
-        ops_.pread_fn = defaults.pread_fn;
+    if (resolved.pread_fn == nullptr) {
+        resolved.pread_fn = defaults.pread_fn;
     }
-    if (ops_.fadvise_fn == nullptr) {
-        ops_.fadvise_fn = defaults.fadvise_fn;
+    if (resolved.fadvise_fn == nullptr) {
+        resolved.fadvise_fn = defaults.fadvise_fn;
     }
-    if (ops_.queue_init_params_fn == nullptr) {
-        ops_.queue_init_params_fn = defaults.queue_init_params_fn;
+    if (resolved.queue_init_params_fn == nullptr) {
+        resolved.queue_init_params_fn = defaults.queue_init_params_fn;
     }
-    if (ops_.queue_exit_fn == nullptr) {
-        ops_.queue_exit_fn = defaults.queue_exit_fn;
+    if (resolved.queue_exit_fn == nullptr) {
+        resolved.queue_exit_fn = defaults.queue_exit_fn;
     }
-    if (ops_.register_files_fn == nullptr) {
-        ops_.register_files_fn = defaults.register_files_fn;
+    if (resolved.register_files_fn == nullptr) {
+        resolved.register_files_fn = defaults.register_files_fn;
     }
-    if (ops_.register_buffers_fn == nullptr) {
-        ops_.register_buffers_fn = defaults.register_buffers_fn;
+    if (resolved.register_buffers_fn == nullptr) {
+        resolved.register_buffers_fn = defaults.register_buffers_fn;
     }
-    if (ops_.prep_read_fixed_fn == nullptr) {
-        ops_.prep_read_fixed_fn = defaults.prep_read_fixed_fn;
+    if (resolved.prep_read_fixed_fn == nullptr) {
+        resolved.prep_read_fixed_fn = defaults.prep_read_fixed_fn;
     }
-    if (ops_.prep_cancel_fn == nullptr) {
-        ops_.prep_cancel_fn = defaults.prep_cancel_fn;
+    if (resolved.prep_cancel_fn == nullptr) {
+        resolved.prep_cancel_fn = defaults.prep_cancel_fn;
     }
-    if (ops_.submit_and_wait_fn == nullptr) {
-        ops_.submit_and_wait_fn = defaults.submit_and_wait_fn;
+    if (resolved.submit_and_wait_fn == nullptr) {
+        resolved.submit_and_wait_fn = defaults.submit_and_wait_fn;
     }
-    if (ops_.peek_cqe_fn == nullptr) {
-        ops_.peek_cqe_fn = defaults.peek_cqe_fn;
+    if (resolved.peek_cqe_fn == nullptr) {
+        resolved.peek_cqe_fn = defaults.peek_cqe_fn;
     }
-    if (ops_.cqe_seen_fn == nullptr) {
-        ops_.cqe_seen_fn = defaults.cqe_seen_fn;
+    if (resolved.cqe_seen_fn == nullptr) {
+        resolved.cqe_seen_fn = defaults.cqe_seen_fn;
     }
+    return resolved;
+}
 
-    cfg_ = cfg;
-    row_cache_ = row_cache;
-    queue_depth_ = cfg.queue_depth;
-    keepalive_buf_index_ = cfg.queue_depth;
-    cancel_requested_.store(false, std::memory_order_release);
+} // namespace
 
-    if (cfg.row_count > 0ULL) {
-        const uint64_t sec_bytes = compute_ple_section_bytes(cfg.row_count);
-        uint64_t section_end = 0ULL;
-        if (sec_bytes == 0ULL || !checked_add(cfg.section_file_offset, sec_bytes, section_end)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    }
-
+warp_status_t PleIoUringEngine::open_backing_fd() noexcept {
     int opened_fd = ops_.open_fn(ops_.ctx, cfg_.file_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (opened_fd < 0 && errno == EINVAL) {
         direct_fallback_events_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -293,6 +278,67 @@ warp_status_t PleIoUringEngine::open(const PleIoUringConfig& cfg, PleRowCache* r
         use_pread_fallback_ = false;
     }
     fd_ = opened_fd;
+    return WARP_OK;
+}
+
+warp_status_t PleIoUringEngine::init_uring_resources() {
+    const uint32_t entries = next_pow2_u32(std::max<uint32_t>(queue_depth_ * 2U, 16U));
+    const PleIoRingInitParams init_params{.entries = entries};
+    int rc = ops_.queue_init_params_fn(ops_.ctx, init_params, &ring_);
+    if (rc < 0) {
+        close();
+        return (rc == -ENOMEM) ? WARP_ERR_OUT_OF_MEMORY : WARP_ERR_IO;
+    }
+
+    const uint32_t num_bufs = queue_depth_ + 1U;
+    std::vector<void*> buf_ptrs(num_bufs, nullptr);
+    std::vector<size_t> buf_lens(num_bufs, 0U);
+    for (uint32_t i = 0U; i < queue_depth_; ++i) {
+        buf_ptrs[i] = bounce_mem_.get() + (static_cast<size_t>(i) * kPleBounceSlotBytes);
+        buf_lens[i] = kPleBounceSlotBytes;
+    }
+    buf_ptrs[keepalive_buf_index_] =
+        bounce_mem_.get() + (static_cast<size_t>(queue_depth_) * kPleBounceSlotBytes);
+    buf_lens[keepalive_buf_index_] = kPleKeepAliveBufBytes;
+
+    rc = ops_.register_buffers_fn(ops_.ctx, ring_, buf_ptrs.data(), buf_lens.data(), num_bufs);
+    if (rc < 0) {
+        close();
+        return (rc == -ENOMEM) ? WARP_ERR_OUT_OF_MEMORY : WARP_ERR_IO;
+    }
+
+    rc = ops_.register_files_fn(ops_.ctx, ring_, &fd_, 1U);
+    fixed_file_registered_ = (rc == 0);
+    return WARP_OK;
+}
+
+warp_status_t PleIoUringEngine::open(const PleIoUringConfig& cfg, PleRowCache* row_cache,
+                                     const PleIoUringOps* ops) {
+    close();
+
+    if (cfg.file_path.empty() || cfg.queue_depth == 0U || cfg.queue_depth > kMaxQueueDepth ||
+        (cfg.section_file_offset % kPlePageBytes) != 0ULL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    ops_ = resolve_ple_iouring_ops(ops);
+    cfg_ = cfg;
+    row_cache_ = row_cache;
+    queue_depth_ = cfg.queue_depth;
+    keepalive_buf_index_ = cfg.queue_depth;
+    cancel_requested_.store(false, std::memory_order_release);
+
+    if (cfg.row_count > 0ULL) {
+        const uint64_t sec_bytes = compute_ple_section_bytes(cfg.row_count);
+        uint64_t section_end = 0ULL;
+        if (sec_bytes == 0ULL || !checked_add(cfg.section_file_offset, sec_bytes, section_end)) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    }
+
+    if (const warp_status_t fd_status = open_backing_fd(); fd_status != WARP_OK) {
+        return fd_status;
+    }
 
     const size_t bounce_total =
         (static_cast<size_t>(queue_depth_) * static_cast<size_t>(kPleBounceSlotBytes)) +
@@ -305,37 +351,7 @@ warp_status_t PleIoUringEngine::open(const PleIoUringConfig& cfg, PleRowCache* r
     bounce_mem_.reset(raw_bounce);
     slots_.assign(queue_depth_, InflightSlot{});
 
-    if (!use_pread_fallback_) {
-        const uint32_t entries = next_pow2_u32(std::max<uint32_t>(queue_depth_ * 2U, 16U));
-        const PleIoRingInitParams init_params{.entries = entries};
-        int rc = ops_.queue_init_params_fn(ops_.ctx, init_params, &ring_);
-        if (rc < 0) {
-            close();
-            return (rc == -ENOMEM) ? WARP_ERR_OUT_OF_MEMORY : WARP_ERR_IO;
-        }
-
-        const uint32_t num_bufs = queue_depth_ + 1U;
-        std::vector<void*> buf_ptrs(num_bufs, nullptr);
-        std::vector<size_t> buf_lens(num_bufs, 0U);
-        for (uint32_t i = 0U; i < queue_depth_; ++i) {
-            buf_ptrs[i] = bounce_mem_.get() + (static_cast<size_t>(i) * kPleBounceSlotBytes);
-            buf_lens[i] = kPleBounceSlotBytes;
-        }
-        buf_ptrs[keepalive_buf_index_] =
-            bounce_mem_.get() + (static_cast<size_t>(queue_depth_) * kPleBounceSlotBytes);
-        buf_lens[keepalive_buf_index_] = kPleKeepAliveBufBytes;
-
-        rc = ops_.register_buffers_fn(ops_.ctx, ring_, buf_ptrs.data(), buf_lens.data(), num_bufs);
-        if (rc < 0) {
-            close();
-            return (rc == -ENOMEM) ? WARP_ERR_OUT_OF_MEMORY : WARP_ERR_IO;
-        }
-
-        rc = ops_.register_files_fn(ops_.ctx, ring_, &fd_, 1U);
-        fixed_file_registered_ = (rc == 0);
-    }
-
-    return WARP_OK;
+    return use_pread_fallback_ ? WARP_OK : init_uring_resources();
 }
 
 void PleIoUringEngine::teardown_ring() noexcept {
@@ -478,7 +494,8 @@ void PleIoUringEngine::scatter_completed_miss(uint32_t miss_idx, const uint8_t* 
                                               uint8_t* dst_rows_72b) noexcept {
     UniqueMiss& miss = unique_misses_[miss_idx];
     if (row_cache_ != nullptr) {
-        row_cache_->insert(miss.row_id, row_data);
+        row_cache_->insert(miss.row_id,
+                           std::span<const uint8_t, kPleRowBytes>{row_data, kPleRowBytes});
     }
     int32_t out_idx = miss.first_out_idx;
     while (out_idx >= 0) {
@@ -761,7 +778,8 @@ warp_status_t PleIoUringEngine::fetch_rows(const uint64_t* row_ids, size_t num_r
     for (size_t i = 0U; i < num_rows; ++i) {
         const uint64_t row_id = row_ids[i];
         uint8_t* const out_ptr = dst_rows_72b + (i * kPleRowBytes);
-        if (row_cache_ != nullptr && row_cache_->lookup(row_id, out_ptr)) {
+        if (row_cache_ != nullptr &&
+            row_cache_->lookup(row_id, std::span<uint8_t, kPleRowBytes>{out_ptr, kPleRowBytes})) {
             ++hits;
             continue;
         }

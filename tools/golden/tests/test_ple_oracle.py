@@ -9,17 +9,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-import torch
 from safetensors import safe_open
-from safetensors.torch import save_file as save_torch_file
-from transformers.cache_utils import DynamicCache
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
-from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpTextModel,
-    Qwen4ExpTextNGramEmbedding,
-    Qwen4ExpTextPLELayer,
-    _build_layer_multipliers,
-)
 
 from warp_golden.cli import run_cli as run_golden_cli
 from warp_golden.moe_prof_capture import (
@@ -63,6 +53,55 @@ from warp_golden.ple_oracle import (
     signed_sqrt_cross_gate_f64,
 )
 
+_TORCH: Any
+_SAVE_TORCH_FILE: Any
+_DYNAMIC_CACHE: Any
+_QWEN4_TEXT_CONFIG: Any
+_QWEN4_TEXT_MODEL: Any
+_QWEN4_NGRAM_EMBED: Any
+_QWEN4_PLE_LAYER: Any
+_HF_BUILD_LAYER_MULTIPLIERS: Any
+try:
+    import torch as _torch_mod
+    from safetensors.torch import save_file as _save_torch_file_fn
+    from transformers.cache_utils import DynamicCache as _DynamicCacheCls
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig as _Qwen4TextCfgCls
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextModel as _Qwen4TextModelCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextNGramEmbedding as _Qwen4NGramEmbedCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextPLELayer as _Qwen4PleLayerCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        _build_layer_multipliers as _hf_build_layer_multipliers_fn,
+    )
+
+    _TORCH = _torch_mod
+    _SAVE_TORCH_FILE = _save_torch_file_fn
+    _DYNAMIC_CACHE = _DynamicCacheCls
+    _QWEN4_TEXT_CONFIG = _Qwen4TextCfgCls
+    _QWEN4_TEXT_MODEL = _Qwen4TextModelCls
+    _QWEN4_NGRAM_EMBED = _Qwen4NGramEmbedCls
+    _QWEN4_PLE_LAYER = _Qwen4PleLayerCls
+    _HF_BUILD_LAYER_MULTIPLIERS = _hf_build_layer_multipliers_fn
+except ModuleNotFoundError:
+    _TORCH = None
+    _SAVE_TORCH_FILE = None
+    _DYNAMIC_CACHE = None
+    _QWEN4_TEXT_CONFIG = None
+    _QWEN4_TEXT_MODEL = None
+    _QWEN4_NGRAM_EMBED = None
+    _QWEN4_PLE_LAYER = None
+    _HF_BUILD_LAYER_MULTIPLIERS = None
+
+_SKIP_NO_HF = pytest.mark.skipif(
+    _TORCH is None or _QWEN4_TEXT_CONFIG is None or _QWEN4_PLE_LAYER is None,
+    reason="requires optional warp-golden[hf] deps (torch + transformers qwen4_exp)",
+)
+
 
 def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     a64 = np.asarray(a, dtype=np.float64).reshape(-1)
@@ -80,8 +119,8 @@ def _make_hf_ple_config(
     make_divisible_by: int = 16,
     eos_token_id: int = 2,
     num_hidden_layers: int = 2,
-) -> Qwen4ExpTextConfig:
-    return Qwen4ExpTextConfig(
+) -> Any:
+    return _QWEN4_TEXT_CONFIG(
         vocab_size=vocab_size,
         hidden_size=hidden_size,
         num_hidden_layers=num_hidden_layers,
@@ -126,24 +165,26 @@ def test_qwen4_35b_a3b_prime_head_sizes_and_splitmix64_exact_match() -> None:
     assert params.padded_vocab_size % 128 == 0  # Divisible by split_ngram_parts=128.
 
     # Verify exact SplitMix64 multipliers against upstream modeling_qwen4_exp._build_layer_multipliers.
-    hf_mults = _build_layer_multipliers(PLE_UNIGRAM_VOCAB_SIZE, PLE_NGRAM_SIZE, 0, 1234).numpy()
     ref_mults = build_layer_multipliers(PLE_UNIGRAM_VOCAB_SIZE, PLE_NGRAM_SIZE, 0, 1234)
-    assert np.array_equal(ref_mults, hf_mults)
-    assert np.array_equal(params.multipliers_i64, hf_mults)
+    assert np.array_equal(params.multipliers_i64, ref_mults)
+    if _HF_BUILD_LAYER_MULTIPLIERS is not None:
+        hf_mults = _HF_BUILD_LAYER_MULTIPLIERS(PLE_UNIGRAM_VOCAB_SIZE, PLE_NGRAM_SIZE, 0, 1234).numpy()
+        assert np.array_equal(ref_mults, hf_mults)
     assert PLE_NGRAM_VOCAB_SIZE_BASE == 10_000_000
     assert PLE_HEADS_PER_NGRAM == 8
     assert PLE_EOS_TOKEN_ID == 248044
 
 
+@_SKIP_NO_HF
 def test_ngram_shift_and_caching_match_hf_qwen4_exp() -> None:
     cfg = _make_hf_ple_config()
     assert cfg.ple_embed_dim is not None
     ple_embed_dim = cfg.ple_embed_dim
-    hf_embed = Qwen4ExpTextNGramEmbedding(cfg, ple_embed_dim, layer_idx=1, ple_layer_index=0).eval()
+    hf_embed = _QWEN4_NGRAM_EMBED(cfg, ple_embed_dim, layer_idx=1, ple_layer_index=0).eval()
     # Encode row index directly into embedding column 0 so we can read back exact hashed row IDs from HF forward!
     num_rows, head_dim = hf_embed.ngram_embedding.weight.shape
-    with torch.no_grad():
-        row_ids = torch.arange(num_rows, dtype=torch.float32).unsqueeze(1).expand(num_rows, head_dim)
+    with _TORCH.no_grad():
+        row_ids = _TORCH.arange(num_rows, dtype=_TORCH.float32).unsqueeze(1).expand(num_rows, head_dim)
         hf_embed.ngram_embedding.weight.copy_(row_ids)
 
     oracle_cfg = PleConfig(
@@ -167,25 +208,25 @@ def test_ngram_shift_and_caching_match_hf_qwen4_exp() -> None:
     # Test _shift_right_ignore_eos across start-of-seq, mid-seq EOS, and consecutive EOS.
     tok_seq = np.array([10, 20, 2, 30, 40, 2, 2, 50, 60, 70], dtype=np.int64)
     for shift in (0, 1, 2):
-        hf_shifted = hf_embed._shift_right_ignore_eos(torch.from_numpy(tok_seq).unsqueeze(0), shift).squeeze(0).numpy()
+        hf_shifted = hf_embed._shift_right_ignore_eos(_TORCH.from_numpy(tok_seq).unsqueeze(0), shift).squeeze(0).numpy()
         ref_shifted = shift_right_ignore_eos(tok_seq, shift, eos_token_id=2)
         assert np.array_equal(ref_shifted, hf_shifted)
 
     # Full pass vs HF forward.
-    with torch.no_grad():
-        hf_out_full = hf_embed(torch.from_numpy(tok_seq).unsqueeze(0), cache=None).squeeze(0)
+    with _TORCH.no_grad():
+        hf_out_full = hf_embed(_TORCH.from_numpy(tok_seq).unsqueeze(0), cache=None).squeeze(0)
         hf_ids_full = hf_out_full.reshape(tok_seq.size, oracle_cfg.ngram_heads, head_dim)[:, :, 0].long().numpy()
     ref_ids_full, ref_ctx_full = compute_ngram_ids(tok_seq, params=params, config=oracle_cfg)
     assert np.array_equal(ref_ids_full, hf_ids_full)
     assert ref_ctx_full.tolist() == [60, 70]
 
     # Multi-step cached pass (prefill 1 token < context_len=2, then 4, then 5) matches HF DynamicCache bit-exact.
-    cache = DynamicCache(config=cfg)
+    cache = _DYNAMIC_CACHE(config=cfg)
     ctx: np.ndarray | None = None
     for start, end in ((0, 1), (1, 5), (5, 10)):
         chunk = tok_seq[start:end]
-        with torch.no_grad():
-            hf_chunk = hf_embed(torch.from_numpy(chunk).unsqueeze(0), cache=cache).squeeze(0)
+        with _TORCH.no_grad():
+            hf_chunk = hf_embed(_TORCH.from_numpy(chunk).unsqueeze(0), cache=cache).squeeze(0)
             hf_chunk_ids = hf_chunk.reshape(chunk.size, oracle_cfg.ngram_heads, head_dim)[:, :, 0].long().numpy()
         ref_chunk_ids, ctx = compute_ngram_ids(chunk, params=params, config=oracle_cfg, prev_context=ctx)
         assert np.array_equal(ref_chunk_ids, hf_chunk_ids)
@@ -252,11 +293,12 @@ def test_iq4_nl_row_layout_roundtrip_refinement_and_negative_controls() -> None:
             dequantize_row_iq4_nl_ref(tampered)
 
 
+@_SKIP_NO_HF
 def test_ple_layer_signed_sqrt_dilated_conv_and_rollback_match_hf() -> None:
-    torch.manual_seed(91)
+    _TORCH.manual_seed(91)
     cfg = _make_hf_ple_config(hidden_size=64, ple_embed_dim=64, heads_per_ngram=2)
-    hf_ple = Qwen4ExpTextPLELayer(cfg, layer_idx=1, ple_layer_index=0).eval()
-    with torch.no_grad():
+    hf_ple = _QWEN4_PLE_LAYER(cfg, layer_idx=1, ple_layer_index=0).eval()
+    with _TORCH.no_grad():
         hf_ple.norm_key.weight.uniform_(-0.3, 0.4)
         hf_ple.norm_query.weight.uniform_(-0.3, 0.4)
         hf_ple.norm_conv.weight.uniform_(-0.3, 0.4)
@@ -288,14 +330,14 @@ def test_ple_layer_signed_sqrt_dilated_conv_and_rollback_match_hf() -> None:
 
     seq_len = 22  # Exercises all 4 dilated taps (0, 3, 6, 9) and 9-token state.
     hc_hidden = cfg.hc_count * cfg.hidden_size
-    h_t = torch.randn(1, seq_len, hc_hidden, dtype=torch.float32)
+    h_t = _TORCH.randn(1, seq_len, hc_hidden, dtype=_TORCH.float32)
     ids_np = np.array(
         [5, 6, 7, 2, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25],
         dtype=np.int64,
     )
-    ids_t = torch.from_numpy(ids_np).unsqueeze(0)
+    ids_t = _TORCH.from_numpy(ids_np).unsqueeze(0)
 
-    with torch.no_grad():
+    with _TORCH.no_grad():
         hf_emb = hf_ple.ple_embedding(ids_t, cache=None).squeeze(0).numpy()
         hf_out_full = hf_ple(h_t, ids_t, cache=None).squeeze(0).numpy()
 
@@ -311,10 +353,10 @@ def test_ple_layer_signed_sqrt_dilated_conv_and_rollback_match_hf() -> None:
     assert np.allclose(sig_zero, 0.5, rtol=0.0, atol=1e-12)
 
     # Multi-step streaming with HF DynamicCache (prefill 11 -> NT=8 -> 3) matches full pass.
-    cache = DynamicCache(config=cfg)
+    cache = _DYNAMIC_CACHE(config=cfg)
     state = None
     for start, end in ((0, 11), (11, 19), (19, 22)):
-        with torch.no_grad():
+        with _TORCH.no_grad():
             hf_step = hf_ple(h_t[:, start:end], ids_t[:, start:end], cache=cache).squeeze(0).numpy()
         step_res = ple_layer_step_ref(
             h_np[start:end],
@@ -388,21 +430,22 @@ class _DummyTokenizer:
         padding: bool = True,
         truncation: bool = True,
         max_length: int = 32,
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, Any]:
         _ = (return_tensors, padding, truncation)
         rows = [
             [3 + (ord(ch) % 60) for ch in prompt[: min(max_length, 8 + (idx % 5))]]
             for idx, prompt in enumerate(prompts)
         ]
         width = max(len(r) for r in rows)
-        ids = torch.zeros((len(rows), width), dtype=torch.long)
-        mask = torch.zeros((len(rows), width), dtype=torch.long)
+        ids = _TORCH.zeros((len(rows), width), dtype=_TORCH.long)
+        mask = _TORCH.zeros((len(rows), width), dtype=_TORCH.long)
         for row_idx, row in enumerate(rows):
-            ids[row_idx, : len(row)] = torch.tensor(row, dtype=torch.long)
+            ids[row_idx, : len(row)] = _TORCH.tensor(row, dtype=_TORCH.long)
             mask[row_idx, : len(row)] = 1
         return {"input_ids": ids, "attention_mask": mask}
 
 
+@_SKIP_NO_HF
 @pytest.mark.parametrize(
     "case",
     [
@@ -416,8 +459,8 @@ def test_moe_prof_capture_qwen4_streaming_matches_full_hf_model(
     case: tuple[str, str, bool, bool],
 ) -> None:
     model_type, text_model_type, sharded_ple, use_compat_tokenizer = case
-    torch.manual_seed(2026)
-    cfg = Qwen4ExpTextConfig(
+    _TORCH.manual_seed(2026)
+    cfg = _QWEN4_TEXT_CONFIG(
         vocab_size=128,
         hidden_size=64,
         num_hidden_layers=4,
@@ -461,8 +504,7 @@ def test_moe_prof_capture_qwen4_streaming_matches_full_hf_model(
         output_gate_type="sigmoid",
     )
     cfg._attn_implementation = "eager"
-    model_cls: Any = Qwen4ExpTextModel
-    model = model_cls(cfg).to(dtype=torch.bfloat16).eval()
+    model = _QWEN4_TEXT_MODEL(cfg).to(dtype=_TORCH.bfloat16).eval()
 
     # Write synthetic HF checkpoint with either sharded PLE (qwen4_moe) or unsharded PLE (qwen4_exp).
     ckpt_dir = tmp_path / f"ckpt_{model_type}"
@@ -474,18 +516,18 @@ def test_moe_prof_capture_qwen4_streaming_matches_full_hf_model(
     (ckpt_dir / "config.json").write_text(json.dumps(config_doc, indent=2), encoding="utf-8")
 
     raw_sd = model.state_dict()
-    saved_sd: dict[str, torch.Tensor] = {}
+    saved_sd: dict[str, Any] = {}
     ple_key = "layers.1.ple.ple_embedding.ngram_embedding.weight"
     for name, tensor in raw_sd.items():
         if sharded_ple and name == ple_key:
-            chunks = torch.chunk(tensor, 4, dim=0)
+            chunks = _TORCH.chunk(tensor, 4, dim=0)
             for idx, chunk in enumerate(chunks):
                 saved_sd[f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{idx}.weight"] = (
                     chunk.contiguous()
                 )
         else:
             saved_sd[f"model.language_model.{name}"] = tensor.contiguous()
-    save_torch_file(saved_sd, str(ckpt_dir / "model.safetensors"))
+    _SAVE_TORCH_FILE(saved_sd, str(ckpt_dir / "model.safetensors"))
 
     dummy_tok = _DummyTokenizer()
     if use_compat_tokenizer:
@@ -510,7 +552,7 @@ def test_moe_prof_capture_qwen4_streaming_matches_full_hf_model(
     # Compare bit-for-bit against direct full-model forward with output_router_logits=True.
     prompts = _build_calibration_prompts(6)
     counts_ref = np.zeros((4, 8), dtype=np.int64)
-    with torch.inference_mode():
+    with _TORCH.inference_mode():
         for start in range(0, 6, 2):
             enc = dummy_tok(prompts[start : start + 2], max_length=24)
             out = model(
