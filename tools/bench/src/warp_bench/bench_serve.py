@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import array
 import asyncio
 import base64
 import contextlib
@@ -64,7 +65,13 @@ L3_GEMMA4_12B_SPEC_CASES = (
     "tg128_b1_llg_json_mtp",
     "tg128_b1_llg_tools_mtp",
 )
-L3_GEMMA4_12B_ALL_CASES = (*L3_VALID_CASES, *L3_GEMMA4_12B_SPEC_CASES)
+L3_GEMMA4_12B_MULTIMODAL_CASES = (
+    "vision_single_img",
+    "audio_30s_wav",
+    "trimodal_img_audio",
+)
+L3_GEMMA4_12B_TEXT_ALL_CASES = (*L3_VALID_CASES, *L3_GEMMA4_12B_SPEC_CASES)
+L3_GEMMA4_12B_ALL_CASES = (*L3_GEMMA4_12B_TEXT_ALL_CASES, *L3_GEMMA4_12B_MULTIMODAL_CASES)
 
 L3_GEMMA4_26B_NON_MTP_CASES = (
     "pp512",
@@ -133,6 +140,22 @@ _PNG_COLOR_RGB = 2
 _PNG_RGB_CHANNELS = 3
 _PNG_BAND_COUNT = 16
 _PNG_BAND_HEIGHT = 48
+_WAV_SAMPLE_RATE = 48_000
+_WAV_CHANNELS = 1
+_WAV_BITS_PER_SAMPLE = 16
+_WAV_BYTES_PER_SAMPLE = _WAV_BITS_PER_SAMPLE // 8
+_WAV_PCM_FORMAT = 1
+_WAV_FMT_CHUNK_SIZE = 16
+_WAV_RIFF_HEADER_OVERHEAD = 36
+_WAV_DEFAULT_DURATION_S = 30.0
+_WAV_PERIOD_SAMPLES = 4_800
+_WAV_INT16_MAX = 32_767
+_WAV_BASE_FREQ_HZ = 220.0
+_WAV_FREQ_STEP_HZ = 17.0
+_WAV_FREQ_MOD = 11
+_WAV_PRIMARY_AMP = 0.35
+_WAV_HARMONIC_AMP = 0.15
+_WAV_SEED_SAMPLES = 4
 _COLD_PROMPT_OVERHEAD_RESERVE = 34
 _STDERR_TAIL_BYTES = 2048
 _BYTE_SIZE_RE = re.compile(r"^\d+(?:[kmg]ib)?$", re.IGNORECASE)
@@ -600,11 +623,16 @@ def default_l3_cases(
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES if has_extra_models else L3_PPLX_VALID_CASES
     if model_id == GEMMA4_26B_MODEL_ID:
-        text_cases = L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_TEXT_CASES
+        text_cases: tuple[str, ...] = (
+            L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_TEXT_CASES
+        )
         return (*text_cases, *L3_GEMMA4_26B_VISION_CASES) if include_vision else text_cases
-    if speculative in ("enabled", "suffix_only"):
-        return L3_GEMMA4_12B_ALL_CASES
-    return L3_VALID_CASES
+    gemma12b_text: tuple[str, ...] = (
+        L3_GEMMA4_12B_TEXT_ALL_CASES if speculative in ("enabled", "suffix_only") else L3_VALID_CASES
+    )
+    if model_id == DEFAULT_L2_MODEL_ID and include_vision:
+        return (*gemma12b_text, *L3_GEMMA4_12B_MULTIMODAL_CASES)
+    return gemma12b_text
 
 
 def _valid_cases_for_model(model_id: str | None) -> tuple[str, ...]:
@@ -797,6 +825,86 @@ def make_deterministic_png_data_uri(width: int, height: int, *, seed: int = 0) -
     """Return a deterministic inline data:image/png;base64,... URI."""
     encoded = base64.b64encode(make_deterministic_png_bytes(width, height, seed=seed)).decode("ascii")
     return f"data:image/png;base64,{encoded}"
+
+
+def make_deterministic_wav_bytes(
+    duration_s: float = _WAV_DEFAULT_DURATION_S,
+    *,
+    sample_rate: int = _WAV_SAMPLE_RATE,
+    seed: int = 0,
+) -> bytes:
+    """Generate a deterministic 16-bit mono PCM WAV in memory using only Python stdlib."""
+    if not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise ValueError(f"WAV duration_s must be finite and positive, got {duration_s}")
+    if sample_rate <= 0:
+        raise ValueError(f"WAV sample_rate must be positive, got {sample_rate}")
+    total_samples = max(1, round(duration_s * float(sample_rate)))
+    period = min(total_samples, _WAV_PERIOD_SAMPLES)
+    freq = _WAV_BASE_FREQ_HZ + float(seed % _WAV_FREQ_MOD) * _WAV_FREQ_STEP_HZ
+    two_pi = 2.0 * math.pi
+    inv_sr = 1.0 / float(sample_rate)
+
+    base_block = array.array(
+        "h",
+        (
+            round(
+                _WAV_INT16_MAX
+                * (
+                    _WAV_PRIMARY_AMP * math.sin(two_pi * freq * float(i) * inv_sr)
+                    + _WAV_HARMONIC_AMP * math.sin(two_pi * (2.0 * freq) * float(i) * inv_sr)
+                )
+            )
+            for i in range(period)
+        ),
+    )
+    if sys.byteorder != "little":
+        base_block.byteswap()
+    block_bytes = base_block.tobytes()
+    full_repeats, rem_samples = divmod(total_samples, period)
+    pcm = bytearray(block_bytes * full_repeats)
+    if rem_samples:
+        pcm.extend(block_bytes[: rem_samples * _WAV_BYTES_PER_SAMPLE])
+
+    seed_mix = (seed * 0x9E3779B1) & 0xFFFFFFFF
+    for idx in range(min(_WAV_SEED_SAMPLES, total_samples)):
+        off = idx * _WAV_BYTES_PER_SAMPLE
+        sample = struct.unpack_from("<h", pcm, off)[0]
+        delta = ((seed_mix >> (idx * 8)) & 0x7F) - 64
+        clamped = max(-_WAV_INT16_MAX, min(_WAV_INT16_MAX, sample + delta))
+        struct.pack_into("<h", pcm, off, clamped)
+
+    data_size = len(pcm)
+    byte_rate = sample_rate * _WAV_CHANNELS * _WAV_BYTES_PER_SAMPLE
+    block_align = _WAV_CHANNELS * _WAV_BYTES_PER_SAMPLE
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        _WAV_RIFF_HEADER_OVERHEAD + data_size,
+        b"WAVE",
+        b"fmt ",
+        _WAV_FMT_CHUNK_SIZE,
+        _WAV_PCM_FORMAT,
+        _WAV_CHANNELS,
+        sample_rate,
+        byte_rate,
+        block_align,
+        _WAV_BITS_PER_SAMPLE,
+        b"data",
+        data_size,
+    )
+    return header + bytes(pcm)
+
+
+def make_deterministic_wav_base64(
+    duration_s: float = _WAV_DEFAULT_DURATION_S,
+    *,
+    sample_rate: int = _WAV_SAMPLE_RATE,
+    seed: int = 0,
+) -> str:
+    """Return a deterministic raw Base64-encoded 16-bit mono PCM WAV payload."""
+    return base64.b64encode(make_deterministic_wav_bytes(duration_s, sample_rate=sample_rate, seed=seed)).decode(
+        "ascii"
+    )
 
 
 def _count_post_start_decode_tokens(item: StreamMetrics, t_dec_start: int) -> float:
@@ -1638,27 +1746,50 @@ _CHAT_LLG_CASES = frozenset(
 
 
 @dataclass(frozen=True)
-class _VisionCaseSpec:
+class _MultimodalCaseSpec:
     key: str
     case_id: str
-    image_count: int
+    metric: str
     prompt: str
+    image_count: int = 0
     image_size: int = _VISION_IMAGE_SIZE
+    audio_duration_s: float = 0.0
+    audio_sample_rate: int = _WAV_SAMPLE_RATE
     default_gen_tokens: int = _VISION_GEN_TOKENS
 
 
-_CHAT_VISION_CASES: dict[str, _VisionCaseSpec] = {
-    "vision_single_img": _VisionCaseSpec(
+_CHAT_MULTIMODAL_CASES: dict[str, _MultimodalCaseSpec] = {
+    "vision_single_img": _MultimodalCaseSpec(
         key="vision_single_img",
         case_id="l3_vision_single_img_ttft",
+        metric="vision_ttft",
         image_count=1,
         prompt="Describe the main colors and geometric pattern visible in this image in one concise sentence.",
     ),
-    "vision_multi_img": _VisionCaseSpec(
+    "vision_multi_img": _MultimodalCaseSpec(
         key="vision_multi_img",
         case_id="l3_vision_multi_img_ttft",
+        metric="vision_ttft",
         image_count=2,
         prompt="Compare the colors and geometric patterns between the first and second images in one concise sentence.",
+    ),
+    "audio_30s_wav": _MultimodalCaseSpec(
+        key="audio_30s_wav",
+        case_id="l3_audio_30s_wav_ttft",
+        metric="audio_ttft",
+        audio_duration_s=_WAV_DEFAULT_DURATION_S,
+        prompt="Describe the acoustic tones and cadence heard in this audio clip in one concise sentence.",
+    ),
+    "trimodal_img_audio": _MultimodalCaseSpec(
+        key="trimodal_img_audio",
+        case_id="l3_trimodal_img_audio_ttft",
+        metric="trimodal_ttft",
+        image_count=1,
+        audio_duration_s=_WAV_DEFAULT_DURATION_S,
+        prompt=(
+            "Briefly summarize both what is shown in the image and what is heard in the audio clip in one "
+            "concise sentence."
+        ),
     ),
 }
 
@@ -2097,7 +2228,12 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
     ]
 
 
-def _build_vision_payload(ctx: _RunContext, spec: _VisionCaseSpec, nonce: int, gen_tokens: int) -> dict[str, Any]:
+def _build_multimodal_payload(
+    ctx: _RunContext,
+    spec: _MultimodalCaseSpec,
+    nonce: int,
+    gen_tokens: int,
+) -> dict[str, Any]:
     content: list[dict[str, Any]] = [
         {
             "type": "image_url",
@@ -2111,7 +2247,22 @@ def _build_vision_payload(ctx: _RunContext, spec: _VisionCaseSpec, nonce: int, g
         }
         for idx in range(spec.image_count)
     ]
-    content.append({"type": "text", "text": f"Visual query #{nonce:06d}. {spec.prompt}"})
+    if spec.audio_duration_s > 0.0:
+        content.append(
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": make_deterministic_wav_base64(
+                        spec.audio_duration_s,
+                        sample_rate=spec.audio_sample_rate,
+                        seed=nonce * 16 + 7,
+                    ),
+                    "format": "wav",
+                },
+            }
+        )
+    prefix = "Visual query" if spec.audio_duration_s <= 0.0 else "Multimodal query"
+    content.append({"type": "text", "text": f"{prefix} #{nonce:06d}. {spec.prompt}"})
     return _base_chat_payload(
         ctx,
         [{"role": "user", "content": content}],
@@ -2119,7 +2270,7 @@ def _build_vision_payload(ctx: _RunContext, spec: _VisionCaseSpec, nonce: int, g
     )
 
 
-def _merge_vision_telemetry_extras(
+def _merge_multimodal_telemetry_extras(
     extras: dict[str, int | float] | None,
     prom_before_text: str,
     prom_after_text: str,
@@ -2140,6 +2291,14 @@ def _merge_vision_telemetry_extras(
     )
     if encode_us_d > 0.0:
         merged["vision_encode_ms_per_req"] = (encode_us_d / 1000.0) / float(passes)
+
+    audio_us_d = max(
+        0.0,
+        after.get("warp_engine_audio_encode_time_us_total", 0.0)
+        - before.get("warp_engine_audio_encode_time_us_total", 0.0),
+    )
+    if audio_us_d > 0.0:
+        merged["audio_encode_ms_per_req"] = (audio_us_d / 1000.0) / float(passes)
 
     borrow_count_d = max(
         0,
@@ -2167,15 +2326,15 @@ def _merge_vision_telemetry_extras(
     return merged or None
 
 
-async def _run_vision_case(ctx: _RunContext, spec: _VisionCaseSpec) -> list[dict[str, Any]]:
+async def _run_multimodal_case(ctx: _RunContext, spec: _MultimodalCaseSpec) -> list[dict[str, Any]]:
     await ctx.client.prewarm(1)
     gen_tokens = spec.default_gen_tokens if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
 
     for _ in range(ctx.warmup):
-        await ctx.client.stream_chat_completion(_build_vision_payload(ctx, spec, ctx.next_nonce(), gen_tokens))
+        await ctx.client.stream_chat_completion(_build_multimodal_payload(ctx, spec, ctx.next_nonce(), gen_tokens))
 
-    # Pre-encode PNG payloads before polling so client PNG generation never perturbs TTFT or RSS/VRAM sampling.
-    pass_payloads = [_build_vision_payload(ctx, spec, ctx.next_nonce(), gen_tokens) for _ in range(ctx.passes)]
+    # Pre-encode PNG/WAV payloads before polling so client generation never perturbs TTFT or RSS/VRAM sampling.
+    pass_payloads = [_build_multimodal_payload(ctx, spec, ctx.next_nonce(), gen_tokens) for _ in range(ctx.passes)]
     prom_before_text = await scrape_prometheus_text(ctx.client)
     p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
 
@@ -2201,7 +2360,7 @@ async def _run_vision_case(ctx: _RunContext, spec: _VisionCaseSpec) -> list[dict
         vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
         force_include=True,
     )
-    extras = _merge_vision_telemetry_extras(
+    extras = _merge_multimodal_telemetry_extras(
         extras,
         prom_before_text,
         prom_after_text,
@@ -2211,7 +2370,7 @@ async def _run_vision_case(ctx: _RunContext, spec: _VisionCaseSpec) -> list[dict
     return [
         _make_l3_case(
             case_id=spec.case_id,
-            metric="vision_ttft",
+            metric=spec.metric,
             unit="ms",
             direction="lower_is_better",
             stats=compute_stats(ttft_samples),
@@ -2790,8 +2949,8 @@ async def _execute_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> lis
             cases_out.extend(await _run_decode_case(ctx, _CHAT_DECODE_CASES[case_key]))
         elif case_key in _CHAT_LLG_CASES:
             cases_out.extend(await _run_llg_case(ctx, case_key))
-        elif case_key in _CHAT_VISION_CASES:
-            cases_out.extend(await _run_vision_case(ctx, _CHAT_VISION_CASES[case_key]))
+        elif case_key in _CHAT_MULTIMODAL_CASES:
+            cases_out.extend(await _run_multimodal_case(ctx, _CHAT_MULTIMODAL_CASES[case_key]))
     return cases_out
 
 
@@ -2804,6 +2963,18 @@ async def _server_supports_vision(client: KeepAliveHttpClient, model_id: str) ->
         return True
     has_vision = parse_prometheus_model_metric(prom_text, "warp_model_has_vision", model_id)
     if has_vision is not None and has_vision <= 0.0:
+        return False
+    vis_mode = parse_prometheus_model_metric(prom_text, "warp_model_vision_mode", model_id)
+    return vis_mode is None or round(vis_mode) != _WARP_VISION_MODE_DISABLED
+
+
+async def _server_supports_multimodal(client: KeepAliveHttpClient, model_id: str) -> bool:
+    prom_text = await scrape_prometheus_text(client)
+    if not prom_text:
+        return False
+    has_vision = parse_prometheus_model_metric(prom_text, "warp_model_has_vision", model_id)
+    has_audio = parse_prometheus_model_metric(prom_text, "warp_model_has_audio", model_id)
+    if has_vision is None or has_vision <= 0.0 or has_audio is None or has_audio <= 0.0:
         return False
     vis_mode = parse_prometheus_model_metric(prom_text, "warp_model_vision_mode", model_id)
     return vis_mode is None or round(vis_mode) != _WARP_VISION_MODE_DISABLED
@@ -2868,6 +3039,8 @@ async def _resolve_effective_l3_cases(
         include_vision = config.include_vision
     elif resolved_model == GEMMA4_26B_MODEL_ID:
         include_vision = await _server_supports_vision(client, resolved_model)
+    elif resolved_model == DEFAULT_L2_MODEL_ID:
+        include_vision = await _server_supports_multimodal(client, resolved_model)
     else:
         include_vision = False
 
@@ -3008,7 +3181,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-vision",
         action="store_true",
         default=None,
-        help="Explicitly include multimodal vision cases (enabled automatically on multimodal gemma4:26b-a4b-it-qat).",
+        help=(
+            "Explicitly include multimodal cases (enabled automatically on multimodal "
+            "gemma4:26b-a4b-it-qat and gemma4:12b-it-qat)."
+        ),
     )
     parser.add_argument("--warmup", type=int, default=1, help="Warmup passes per case (default: 1).")
     parser.add_argument("--passes", type=int, default=5, help="Measured passes per case (default: 5).")

@@ -55,6 +55,11 @@ from warp_golden.quant_oracle import (
     DEFAULT_QUANT_SEED,
     generate_quant_ref_package,
 )
+from warp_golden.unified_embedder_oracle import (
+    DEFAULT_UNIFIED_EMBEDDER_REPO_ID,
+    DEFAULT_UNIFIED_SEED,
+    capture_unified_embedder_package,
+)
 from warp_golden.vision_oracle import (
     DEFAULT_VISION_DSP_REPO_ID,
     DEFAULT_VISION_DSP_REVISION,
@@ -287,6 +292,39 @@ def _add_vision_parsers(
         type=int,
         default=DEFAULT_MAX_LOGIT_ROWS,
         help="Number of trailing rows saved in e2e.lm_head_logits.",
+    )
+
+    cap_unified = subparsers.add_parser(
+        "capture-unified-embedder",
+        help="Capture bisectable HF Gemma 4 12B UnifiedEmbedder (vision + audio) and trimodal E2E traces.",
+    )
+    cap_unified.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Optional local HF checkpoint directory (defaults to cached Gemma 4 12B QAT snapshot).",
+    )
+    cap_unified.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    cap_unified.add_argument(
+        "--repo-id",
+        default=DEFAULT_UNIFIED_EMBEDDER_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    cap_unified.add_argument(
+        "--revision",
+        default="",
+        help=_HELP_REVISION_LOCAL,
+    )
+    cap_unified.add_argument("--seed", type=int, default=DEFAULT_UNIFIED_SEED, help=_HELP_RNG_SEED)
+    cap_unified.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Execution device ('auto', 'cpu', or 'cuda').",
     )
 
 
@@ -715,6 +753,19 @@ def _run_capture_vision_vit(args: argparse.Namespace) -> None:
     print(f"captured Gemma4ViT golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_capture_unified_embedder(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = capture_unified_embedder_package(
+        output_dir=output_dir,
+        input_dir=args.input,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        seed=args.seed,
+        device=args.device,
+    )
+    print(f"captured UnifiedEmbedder golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_verify(args: argparse.Namespace) -> None:
     manifest = verify_package(args.package_dir)
     print(f"verified golden package at {args.package_dir} ({len(manifest['tensors'])} tensors)")
@@ -732,6 +783,7 @@ def run_cli(argv: list[str]) -> int:
         "generate-vision-dsp": _run_generate_vision_dsp,
         "generate-audio-dsp": _run_generate_audio_dsp,
         "capture-vision-vit": _run_capture_vision_vit,
+        "capture-unified-embedder": _run_capture_unified_embedder,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
         "capture-runner-eval": _run_capture_runner_eval,

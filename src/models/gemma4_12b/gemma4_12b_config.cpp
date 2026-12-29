@@ -299,6 +299,73 @@ build_gemma4_dialect(const nlohmann::json& text_cfg, const nlohmann::json& gen_c
     return Result<sampling::ReasoningDialect>::success(std::move(dialect));
 }
 
+[[nodiscard]] Result<bool> parse_optional_unified_config(const nlohmann::json& meta,
+                                                         int32_t text_hidden_size,
+                                                         Gemma4_12bUnifiedConfig& out) {
+    const auto vis_it = meta.find("vision_config");
+    const auto aud_it = meta.find("audio_config");
+    const bool has_vis = (vis_it != meta.end() && !vis_it->is_null());
+    const bool has_aud = (aud_it != meta.end() && !aud_it->is_null());
+    if (!has_vis && !has_aud) {
+        out.present = false;
+        return Result<bool>::success(true);
+    }
+    if (!has_vis || !has_aud || !vis_it->is_object() || !aud_it->is_object()) {
+        return Result<bool>::failure(
+            "Gemma 4 12B .warp meta requires both vision_config and audio_config objects");
+    }
+
+    const nlohmann::json& vc = *vis_it;
+    const nlohmann::json& ac = *aud_it;
+
+    if (!read_i32_field(vc, "patch_size", out.patch_size) || out.patch_size <= 0 ||
+        !read_i32_field(vc, "pooling_kernel_size", out.pooling_kernel_size) ||
+        out.pooling_kernel_size <= 0 ||
+        !read_i32_field(vc, "max_soft_tokens", out.max_soft_tokens) || out.max_soft_tokens <= 0 ||
+        !read_i32_field(vc, "mm_embed_dim", out.mm_embed_dim) || out.mm_embed_dim <= 0 ||
+        !read_i32_field(vc, "mm_posemb_size", out.mm_posemb_size) || out.mm_posemb_size <= 0 ||
+        !read_i32_field(vc, "output_proj_dims", out.output_proj_dims) ||
+        out.output_proj_dims != text_hidden_size ||
+        !read_i32_field(vc, "boi_token_id", out.boi_token_id) || out.boi_token_id < 0 ||
+        !read_i32_field(vc, "image_token_id", out.image_token_id) || out.image_token_id < 0 ||
+        !read_i32_field(vc, "eoi_token_id", out.eoi_token_id) || out.eoi_token_id < 0) {
+        return Result<bool>::failure(
+            "Gemma 4 12B .warp meta vision_config missing or invalid integer fields");
+    }
+
+    double ln_eps = 0.0;
+    double vis_rms_eps = 0.0;
+    if (!read_f64_field(vc, "layer_norm_eps", ln_eps) || ln_eps <= 0.0 ||
+        !read_f64_field(vc, "rms_norm_eps", vis_rms_eps) || vis_rms_eps <= 0.0) {
+        return Result<bool>::failure(
+            "Gemma 4 12B .warp meta vision_config missing valid layer_norm_eps or rms_norm_eps");
+    }
+    out.layer_norm_eps = static_cast<float>(ln_eps);
+    out.vision_rms_norm_eps = static_cast<float>(vis_rms_eps);
+
+    if (!read_i32_field(ac, "audio_embed_dim", out.audio_embed_dim) || out.audio_embed_dim <= 0 ||
+        !read_i32_field(ac, "audio_samples_per_token", out.audio_samples_per_token) ||
+        out.audio_samples_per_token != out.audio_embed_dim ||
+        !read_i32_field(ac, "audio_seq_length", out.audio_seq_length) ||
+        out.audio_seq_length <= 0 || !read_i32_field(ac, "sampling_rate", out.sampling_rate) ||
+        out.sampling_rate <= 0 || !read_i32_field(ac, "boa_token_id", out.boa_token_id) ||
+        out.boa_token_id < 0 || !read_i32_field(ac, "audio_token_id", out.audio_token_id) ||
+        out.audio_token_id < 0 || !read_i32_field(ac, "eoa_token_id", out.eoa_token_id) ||
+        out.eoa_token_id < 0) {
+        return Result<bool>::failure(
+            "Gemma 4 12B .warp meta audio_config missing or invalid integer fields");
+    }
+
+    double aud_rms_eps = 0.0;
+    if (!read_f64_field(ac, "rms_norm_eps", aud_rms_eps) || aud_rms_eps <= 0.0) {
+        return Result<bool>::failure(
+            "Gemma 4 12B .warp meta audio_config missing valid rms_norm_eps");
+    }
+    out.audio_rms_norm_eps = static_cast<float>(aud_rms_eps);
+    out.present = true;
+    return Result<bool>::success(true);
+}
+
 } // namespace
 
 Result<Gemma4_12bConfig> parse_gemma4_12b_config(std::string_view meta_json_text,
@@ -343,6 +410,10 @@ Result<Gemma4_12bConfig> parse_gemma4_12b_config(std::string_view meta_json_text
     }
     if (auto rope_res = parse_rope_section(text_cfg, out.rope); !rope_res.ok()) {
         return Result<Gemma4_12bConfig>::failure(std::move(rope_res.error));
+    }
+    if (auto uni_res = parse_optional_unified_config(meta, out.dims.hidden_size, out.unified);
+        !uni_res.ok()) {
+        return Result<Gemma4_12bConfig>::failure(std::move(uni_res.error));
     }
 
     const nlohmann::json empty_obj = nlohmann::json::object();

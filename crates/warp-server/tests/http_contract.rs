@@ -26,8 +26,9 @@ use warp_server::{
 };
 use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{
-    ChatMessage, CompiledGrammar, ContentPart, Gemma4Template, ImageUrlPart, MessageContent,
-    RenderOptions, ResponseFormat, ToolChoice, ToolDefinition, ToolFunctionDefinition,
+    ChatMessage, CompiledGrammar, ContentPart, Gemma4Template, ImageUrlPart, InputAudioPart,
+    MessageContent, RenderOptions, ResponseFormat, ToolChoice, ToolDefinition,
+    ToolFunctionDefinition,
 };
 
 struct StubModel {
@@ -120,6 +121,7 @@ impl ModelHandle for StubModel {
             prompt_tokens: vec![2, 10, 11, 12],
             prompt_opens_thought: false,
             image_spans: Vec::new(),
+            audio_spans: Vec::new(),
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,
@@ -181,6 +183,7 @@ impl MockBackend {
             moe_total_experts: 3840,
             vision_mode: sys::WARP_VISION_MODE_ENCODER_REGION as u32,
             has_vision: true,
+            has_audio: true,
             vram_vision_bytes: 0,
             pinned_vision_bytes: 1_145_588_832,
         };
@@ -212,6 +215,8 @@ impl MockBackend {
             vision_encode_time_us: 12_345,
             encoder_borrow_count: 4,
             encoder_borrow_time_us: 8_900,
+            audio_clips_total: 3,
+            audio_encode_time_us: 4_567,
             ..Default::default()
         };
         Arc::new(Self {
@@ -606,14 +611,14 @@ async fn dto_validation_rejects_invalid_requests_before_backend() {
             "tools": [{"type": "function", "function": {"name": "f"}}],
             "response_format": {"type": "json_object"}
         }),
-        // unsupported multimodal parts (image_url, input_audio)
+        // unsupported content part kind & capability-rejected image_url on text-only stub
         json!({
             "model": "test-model",
-            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]
+            "messages": [{"role": "user", "content": [{"type": "video_url", "text": "x"}]}]
         }),
         json!({
             "model": "test-model",
-            "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}]
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]
         }),
         // invalid sampling ranges
         json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}], "temperature": -0.1}),
@@ -637,6 +642,23 @@ async fn dto_validation_rejects_invalid_requests_before_backend() {
         );
         assert_eq!(val["error"]["type"], "invalid_request_error");
     }
+
+    // Audio sent to an audio-incapable model must return HTTP 400 audio_not_supported.
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}]
+            }),
+        ))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(val["error"]["type"], "invalid_request_error");
+    assert_eq!(val["error"]["code"], "audio_not_supported");
 
     // Unknown model -> 404
     let resp = app
@@ -796,6 +818,8 @@ async fn ops_answer_now_404_models_and_metrics_render_all_23_engine_fields() {
         "warp_engine_vision_encode_time_us_total 12345",
         "warp_engine_encoder_borrow_count 4",
         "warp_engine_encoder_borrow_time_us_total 8900",
+        "warp_engine_audio_clips_total 3",
+        "warp_engine_audio_encode_time_us_total 4567",
         "warp_model_residency{model=\"gemma4:12b-it-qat\"} 1",
         "warp_model_vram_kv_budget_bytes{model=\"gemma4:12b-it-qat\"} 2684354560",
         "warp_model_vram_gdn_bytes{model=\"gemma4:12b-it-qat\"} 0",
@@ -806,6 +830,7 @@ async fn ops_answer_now_404_models_and_metrics_render_all_23_engine_fields() {
         "warp_model_moe_total_experts{model=\"gemma4:12b-it-qat\"} 3840",
         "warp_model_vision_mode{model=\"gemma4:12b-it-qat\"} 2",
         "warp_model_has_vision{model=\"gemma4:12b-it-qat\"} 1",
+        "warp_model_has_audio{model=\"gemma4:12b-it-qat\"} 1",
         "warp_model_vram_vision_bytes{model=\"gemma4:12b-it-qat\"} 0",
         "warp_model_pinned_vision_bytes{model=\"gemma4:12b-it-qat\"} 1145588832",
         "warp_http_active_requests",
@@ -1789,6 +1814,75 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
     }]));
     assert!(r.validate().is_ok());
     assert!(r.has_image_parts());
+    assert!(!r.has_audio_parts());
+    assert_eq!(r.count_image_parts(), 1);
+    assert_eq!(r.count_audio_parts(), 0);
+
+    // input_audio DTO validation: missing body, blank data, disallowed role, valid user & tool.
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "input_audio".to_owned(),
+        text: None,
+        image_url: None,
+        input_audio: None,
+    }]));
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "input_audio".to_owned(),
+        text: None,
+        image_url: None,
+        input_audio: Some(InputAudioPart {
+            data: "   ".to_owned(),
+            format: Some("wav".to_owned()),
+        }),
+    }]));
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].role = "assistant".to_owned();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "input_audio".to_owned(),
+        text: None,
+        image_url: None,
+        input_audio: Some(InputAudioPart {
+            data: "AAAA".to_owned(),
+            format: Some("wav".to_owned()),
+        }),
+    }]));
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "input_audio".to_owned(),
+        text: None,
+        image_url: None,
+        input_audio: Some(InputAudioPart {
+            data: "AAAA".to_owned(),
+            format: Some("wav".to_owned()),
+        }),
+    }]));
+    r.messages.push(ChatMessage {
+        role: "tool".to_owned(),
+        content: Some(MessageContent::Parts(vec![ContentPart {
+            kind: "input_audio".to_owned(),
+            text: None,
+            image_url: None,
+            input_audio: Some(InputAudioPart {
+                data: "BBBBBBBB".to_owned(),
+                format: None,
+            }),
+        }])),
+        name: None,
+        tool_call_id: Some("call_0".to_owned()),
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    });
+    assert!(r.validate().is_ok());
+    assert!(r.has_audio_parts());
+    assert_eq!(r.count_audio_parts(), 2);
 
     let mut r = minimal_chat_req();
     r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
@@ -2035,7 +2129,27 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
         reasoning: None,
         reasoning_content: None,
     });
-    assert!(rich.approx_input_bytes() >= base_bytes + 62);
+    let img_bytes = rich.approx_input_bytes();
+    assert!(img_bytes >= base_bytes + 62);
+
+    rich.messages.push(ChatMessage {
+        role: "user".to_owned(),
+        content: Some(MessageContent::Parts(vec![ContentPart {
+            kind: "input_audio".to_owned(),
+            text: None,
+            image_url: None,
+            input_audio: Some(InputAudioPart {
+                data: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                format: Some("wav".to_owned()),
+            }),
+        }])),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    });
+    assert!(rich.approx_input_bytes() >= img_bytes + 48);
 
     assert!(ChunkDelta::default().is_empty());
     let usage = Usage::new(10, 20, 4, 8);

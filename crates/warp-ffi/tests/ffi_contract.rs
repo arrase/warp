@@ -44,9 +44,9 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(align_of::<sys::warp_model_config_t>(), 8);
     assert_eq!(size_of::<sys::warp_model_load_result_t>(), 264);
     assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_info_t>(), 344);
+    assert_eq!(size_of::<sys::warp_model_info_t>(), 352);
     assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
-    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 400);
+    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 416);
     assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
     assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 184);
     assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
@@ -132,6 +132,8 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(offset_of!(sys::warp_model_info_t, has_vision), 324);
     assert_eq!(offset_of!(sys::warp_model_info_t, vram_vision_bytes), 328);
     assert_eq!(offset_of!(sys::warp_model_info_t, pinned_vision_bytes), 336);
+    assert_eq!(offset_of!(sys::warp_model_info_t, has_audio), 344);
+    assert_eq!(offset_of!(sys::warp_model_info_t, reserved_v19), 348);
     assert_eq!(
         offset_of!(sys::warp_engine_metrics_t, vram_scratch_bytes),
         208
@@ -184,6 +186,14 @@ fn c_abi_status_messages_and_event_layout() {
         392
     );
     assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, audio_clips_total),
+        400
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, audio_encode_time_us),
+        408
+    );
+    assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, vram_weights_bytes),
         104
     );
@@ -223,7 +233,7 @@ fn c_abi_status_messages_and_event_layout() {
         176
     );
     assert_eq!(
-        offset_of!(sys::warp_feasibility_model_spec_t, reserved_v17),
+        offset_of!(sys::warp_feasibility_model_spec_t, media_flags),
         180
     );
     assert_eq!(
@@ -919,6 +929,9 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(sys::WARP_MEDIA_AUDIO_MEL128 as u32, 3);
     assert_eq!(sys::WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE as u32, 8);
     assert_eq!(sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, 1 << 5);
+    assert_eq!(sys::WARP_MEDIA_SPEC_NONE, 0);
+    assert_eq!(sys::WARP_MEDIA_SPEC_ALWAYS_RESIDENT, 1 << 0);
+    assert_eq!(sys::WARP_MEDIA_SPEC_HAS_AUDIO, 1 << 1);
 
     for (mode, raw) in [
         (VisionMode::Auto, sys::WARP_VISION_MODE_AUTO),
@@ -1234,6 +1247,11 @@ fn feasibility_cpu_only_c_abi_and_infeasible_breakdown() {
         let inspected = inspect_model_spec(golden).expect("golden .warp inspection must succeed");
         assert!(inspected.vram_weights_bytes > 0);
         assert!(inspected.native_context_tokens > 0);
+        assert_ne!(
+            inspected.media_flags & sys::WARP_MEDIA_SPEC_ALWAYS_RESIDENT,
+            0
+        );
+        assert_ne!(inspected.media_flags & sys::WARP_MEDIA_SPEC_HAS_AUDIO, 0);
         let golden_feas = evaluate_feasibility(&inspected, &budget, None)
             .expect("golden .warp feasibility evaluation must succeed");
         assert_eq!(golden_feas.feasible, 1);

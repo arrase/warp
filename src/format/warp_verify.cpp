@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <functional>
 #include <limits>
 #include <new>
 #include <nlohmann/json.hpp>
@@ -35,6 +36,7 @@ namespace warp {
 namespace {
 
 using detail::all_bytes_zero_u64;
+using detail::checked_mul_u64;
 using detail::default_worker_threads;
 using detail::kMaxWarpTextSectionBytes;
 using detail::open_proc_fd;
@@ -559,18 +561,220 @@ struct VerifiedVisionMeta {
     std::vector<uint64_t> layer_sizes;
 };
 
+struct VerifiedGemma4UnifiedMeta {
+    uint64_t patch_dim = 0ULL;
+    uint64_t mm_embed_dim = 0ULL;
+    uint64_t mm_posemb_size = 0ULL;
+    uint64_t output_proj_dims = 0ULL;
+    uint64_t audio_embed_dim = 0ULL;
+};
+
+constexpr std::array<std::string_view, 11> kGemma4UnifiedTensorNames = {
+    "model.vision_embedder.patch_ln1.weight",
+    "model.vision_embedder.patch_ln1.bias",
+    "model.vision_embedder.patch_dense.weight",
+    "model.vision_embedder.patch_dense.bias",
+    "model.vision_embedder.patch_ln2.weight",
+    "model.vision_embedder.patch_ln2.bias",
+    "model.vision_embedder.pos_embedding",
+    "model.vision_embedder.pos_norm.weight",
+    "model.vision_embedder.pos_norm.bias",
+    "model.embed_vision.embedding_projection.weight",
+    "model.embed_audio.embedding_projection.weight",
+};
+
+bool has_valid_positive_f64(const nlohmann::json& obj, std::string_view key) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_boolean() || !it->is_number()) {
+        return false;
+    }
+    const double val = it->get<double>();
+    return std::isfinite(val) && val > 0.0;
+}
+
+bool has_capability_true(const nlohmann::json& doc, std::string_view key) {
+    const auto caps_it = doc.find("capabilities");
+    if (caps_it == doc.end() || !caps_it->is_object()) {
+        return false;
+    }
+    const auto it = caps_it->find(key);
+    return it != caps_it->end() && it->is_boolean() && it->get<bool>();
+}
+
+bool has_modality(const nlohmann::json& doc, std::string_view modality) {
+    const auto mod_it = doc.find("modalities");
+    if (mod_it == doc.end() || !mod_it->is_array()) {
+        return false;
+    }
+    return std::ranges::any_of(*mod_it, [modality](const nlohmann::json& item) {
+        return item.is_string() && item.get_ref<const std::string&>() == modality;
+    });
+}
+
 void verify_meta_vision_absent(const nlohmann::json& doc, std::vector<std::string>& errors) {
     if (const auto vis_it = doc.find("vision_config"); vis_it != doc.end() && !vis_it->is_null()) {
-        errors.emplace_back(
-            "meta section contains 'vision_config' metadata without a 'vision' section");
+        errors.emplace_back("meta section contains 'vision_config' metadata without a 'vision' or "
+                            "'gemma4_unified' section");
     }
-    if (const auto caps_it = doc.find("capabilities");
-        caps_it != doc.end() && caps_it->is_object()) {
-        if (const auto v_it = caps_it->find("vision");
-            v_it != caps_it->end() && v_it->is_boolean() && v_it->get<bool>()) {
-            errors.emplace_back(
-                "meta section capabilities.vision is true without a 'vision' section");
+    if (has_capability_true(doc, "vision")) {
+        errors.emplace_back(
+            "meta section capabilities.vision is true without a 'vision' or 'gemma4_unified' "
+            "section");
+    }
+}
+
+void verify_meta_audio_absent(const nlohmann::json& doc, std::vector<std::string>& errors) {
+    if (const auto aud_it = doc.find("audio_config"); aud_it != doc.end() && !aud_it->is_null()) {
+        errors.emplace_back(
+            "meta section contains 'audio_config' metadata without a 'gemma4_unified' section");
+    }
+    if (has_capability_true(doc, "audio")) {
+        errors.emplace_back(
+            "meta section capabilities.audio is true without a 'gemma4_unified' section");
+    }
+}
+
+bool verify_meta_gemma4_unified_vision_config(const nlohmann::json& doc,
+                                              VerifiedGemma4UnifiedMeta& parsed,
+                                              std::vector<std::string>& errors) {
+    const auto vc_it = doc.find("vision_config");
+    if (vc_it == doc.end() || !vc_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'vision_config' must be a JSON object when 'gemma4_unified' section is "
+            "present");
+        return false;
+    }
+    const nlohmann::json& vc = *vc_it;
+
+    constexpr std::array<std::string_view, 6> kPosKeys = {
+        "patch_size",   "pooling_kernel_size", "max_soft_tokens",
+        "mm_embed_dim", "mm_posemb_size",      "output_proj_dims",
+    };
+    bool ok = true;
+    for (const std::string_view key : kPosKeys) {
+        if (!has_valid_u64(vc, key, true)) {
+            errors.push_back(
+                std::format("meta section vision_config.{} must be a positive integer", key));
+            ok = false;
         }
+    }
+    for (const std::string_view key : {"boi_token_id", "image_token_id", "eoi_token_id"}) {
+        if (!has_valid_u64(vc, key, false)) {
+            errors.push_back(
+                std::format("meta section vision_config.{} must be a non-negative integer", key));
+        }
+    }
+    for (const std::string_view key : {"layer_norm_eps", "rms_norm_eps"}) {
+        if (!has_valid_positive_f64(vc, key)) {
+            errors.push_back(
+                std::format("meta section vision_config.{} must be a finite positive number", key));
+        }
+    }
+    if (!ok) {
+        return false;
+    }
+
+    uint64_t patch_size = 0ULL;
+    uint64_t pooling_kernel_size = 0ULL;
+    (void)parse_u64(vc.at("patch_size"), patch_size);
+    (void)parse_u64(vc.at("pooling_kernel_size"), pooling_kernel_size);
+    (void)parse_u64(vc.at("mm_embed_dim"), parsed.mm_embed_dim);
+    (void)parse_u64(vc.at("mm_posemb_size"), parsed.mm_posemb_size);
+    (void)parse_u64(vc.at("output_proj_dims"), parsed.output_proj_dims);
+
+    uint64_t merged_patch = 0ULL;
+    if (!checked_mul_u64(patch_size, pooling_kernel_size, merged_patch)) {
+        errors.emplace_back("meta section vision_config patch dimension overflow");
+        return false;
+    }
+    if (uint64_t patch_area = 0ULL; !checked_mul_u64(merged_patch, merged_patch, patch_area) ||
+                                    !checked_mul_u64(patch_area, 3ULL, parsed.patch_dim)) {
+        errors.emplace_back("meta section vision_config patch dimension overflow");
+        return false;
+    }
+    return true;
+}
+
+bool verify_meta_gemma4_unified_audio_config(const nlohmann::json& doc,
+                                             VerifiedGemma4UnifiedMeta& parsed,
+                                             std::vector<std::string>& errors) {
+    const auto ac_it = doc.find("audio_config");
+    if (ac_it == doc.end() || !ac_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'audio_config' must be a JSON object when 'gemma4_unified' section is "
+            "present");
+        return false;
+    }
+    const nlohmann::json& ac = *ac_it;
+
+    constexpr std::array<std::string_view, 4> kPosKeys = {
+        "audio_embed_dim",
+        "audio_samples_per_token",
+        "audio_seq_length",
+        "sampling_rate",
+    };
+    bool ok = true;
+    for (const std::string_view key : kPosKeys) {
+        if (!has_valid_u64(ac, key, true)) {
+            errors.push_back(
+                std::format("meta section audio_config.{} must be a positive integer", key));
+            ok = false;
+        }
+    }
+    for (const std::string_view key : {"boa_token_id", "audio_token_id", "eoa_token_id"}) {
+        if (!has_valid_u64(ac, key, false)) {
+            errors.push_back(
+                std::format("meta section audio_config.{} must be a non-negative integer", key));
+        }
+    }
+    if (!has_valid_positive_f64(ac, "rms_norm_eps")) {
+        errors.emplace_back(
+            "meta section audio_config.rms_norm_eps must be a finite positive number");
+    }
+    if (!ok) {
+        return false;
+    }
+
+    uint64_t samples_per_token = 0ULL;
+    (void)parse_u64(ac.at("audio_embed_dim"), parsed.audio_embed_dim);
+    (void)parse_u64(ac.at("audio_samples_per_token"), samples_per_token);
+    if (samples_per_token != parsed.audio_embed_dim) {
+        errors.push_back(
+            std::format("meta section audio_config.audio_samples_per_token ({}) does not match "
+                        "audio_embed_dim ({})",
+                        samples_per_token, parsed.audio_embed_dim));
+        return false;
+    }
+    return true;
+}
+
+void verify_meta_gemma4_unified(const nlohmann::json& doc,
+                                std::optional<VerifiedGemma4UnifiedMeta>& out_unified_meta,
+                                std::vector<std::string>& errors) {
+    if (!has_capability_true(doc, "vision")) {
+        errors.emplace_back(
+            "meta section capabilities.vision must be true when 'gemma4_unified' section is "
+            "present");
+    }
+    if (!has_capability_true(doc, "audio")) {
+        errors.emplace_back(
+            "meta section capabilities.audio must be true when 'gemma4_unified' section is "
+            "present");
+    }
+    for (const std::string_view mod : {"text", "image", "audio"}) {
+        if (!has_modality(doc, mod)) {
+            errors.push_back(std::format(
+                "meta section modalities must include '{}' when 'gemma4_unified' section is "
+                "present",
+                mod));
+        }
+    }
+
+    VerifiedGemma4UnifiedMeta parsed;
+    const bool vis_ok = verify_meta_gemma4_unified_vision_config(doc, parsed, errors);
+    const bool aud_ok = verify_meta_gemma4_unified_audio_config(doc, parsed, errors);
+    if (vis_ok && aud_ok) {
+        out_unified_meta = parsed;
     }
 }
 
@@ -627,26 +831,11 @@ void verify_meta_vision_slabs(const nlohmann::json& vc, uint64_t section_size, u
 
 void verify_meta_vision_capability_and_modality(const nlohmann::json& doc,
                                                 std::vector<std::string>& errors) {
-    bool has_vision_capability = false;
-    if (const auto caps_it = doc.find("capabilities");
-        caps_it != doc.end() && caps_it->is_object()) {
-        if (const auto v_it = caps_it->find("vision");
-            v_it != caps_it->end() && v_it->is_boolean() && v_it->get<bool>()) {
-            has_vision_capability = true;
-        }
-    }
-    if (!has_vision_capability) {
+    if (!has_capability_true(doc, "vision")) {
         errors.emplace_back(
             "meta section capabilities.vision must be true when 'vision' section is present");
     }
-
-    bool has_image_modality = false;
-    if (const auto mod_it = doc.find("modalities"); mod_it != doc.end() && mod_it->is_array()) {
-        has_image_modality = std::ranges::any_of(*mod_it, [](const nlohmann::json& item) {
-            return item.is_string() && item.get_ref<const std::string&>() == "image";
-        });
-    }
-    if (!has_image_modality) {
+    if (!has_modality(doc, "image")) {
         errors.emplace_back(
             "meta section modalities must include 'image' when 'vision' section is present");
     }
@@ -698,12 +887,23 @@ bool verify_meta_vision_config_scalars(const nlohmann::json& vc, std::vector<std
     return dims_ok && std_ok && fused_ok;
 }
 
-// Validates optional vision metadata, capabilities, scalars, and slab layout against the active
-// 'vision' section.
+// Validates optional vision/audio metadata against either 'vision' (Gemma4ViT) or
+// 'gemma4_unified' (UnifiedEmbedder), rejecting files that contain both.
 void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
                         std::optional<VerifiedVisionMeta>& out_vision_meta,
+                        std::optional<VerifiedGemma4UnifiedMeta>& out_unified_meta,
                         std::vector<std::string>& errors) {
     const SectionEntry* vision_sec = find_active_section(active_sections, kSectionVision);
+    const SectionEntry* unified_sec = find_active_section(active_sections, kSectionGemma4Unified);
+    if (vision_sec != nullptr && unified_sec != nullptr) {
+        errors.emplace_back("file cannot contain both 'vision' and 'gemma4_unified' sections");
+        return;
+    }
+    if (unified_sec != nullptr) {
+        verify_meta_gemma4_unified(doc, out_unified_meta, errors);
+        return;
+    }
+    verify_meta_audio_absent(doc, errors);
     if (vision_sec == nullptr) {
         verify_meta_vision_absent(doc, errors);
         return;
@@ -750,11 +950,15 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
     }
 }
 
+struct VerifiedMetaOutputs {
+    std::optional<size_t> readout_code_count;
+    std::optional<VerifiedVisionMeta> vision_meta;
+    std::optional<VerifiedGemma4UnifiedMeta> unified_meta;
+};
+
 void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
                          std::span<const SectionEntry> active_sections,
-                         std::optional<size_t>& out_readout_code_count,
-                         std::optional<VerifiedVisionMeta>& out_vision_meta,
-                         std::vector<std::string>& errors) {
+                         VerifiedMetaOutputs& out_meta, std::vector<std::string>& errors) {
     auto meta_text = read_section_text_fd(fd, meta_sec);
     if (!meta_text.ok()) {
         errors.push_back(std::move(meta_text.error));
@@ -780,9 +984,9 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
         errors.push_back(
             std::format("meta section arch does not match header arch '{}'", expected_arch));
     }
-    verify_meta_embed_and_readout(doc, active_sections, out_readout_code_count, errors);
+    verify_meta_embed_and_readout(doc, active_sections, out_meta.readout_code_count, errors);
     verify_meta_drafter(doc, active_sections, errors);
-    verify_meta_vision(doc, active_sections, out_vision_meta, errors);
+    verify_meta_vision(doc, active_sections, out_meta.vision_meta, out_meta.unified_meta, errors);
     const auto fp_it = doc.find("footprint");
     if (fp_it == doc.end() || !fp_it->is_object()) {
         errors.emplace_back("meta section footprint must be a JSON object");
@@ -1344,6 +1548,35 @@ void verify_vision_required_tensors(const WarpTensorIndex& index, const Verified
     }
 }
 
+void scan_section_bf16_tensors_finite(int fd, const SectionEntry& sec,
+                                      std::string_view section_name, const WarpTensorIndex& index,
+                                      std::vector<std::byte>& buf,
+                                      std::vector<std::string>& errors) {
+    const uint64_t sec_end = sec.offset + sec.stored_size;
+    uint64_t evicted_up_to = sec.offset;
+    for (const WarpTensorDesc& desc : index.tensors) {
+        if (desc.section != section_name || desc.codec != WarpCodec::BF16 ||
+            desc.data_offset > sec.size || desc.data_size > sec.size - desc.data_offset) {
+            continue;
+        }
+        if (auto res = scan_bf16_tensor_chunks(fd, sec, desc, section_name, buf); !res.ok()) {
+            errors.push_back(std::move(res.error));
+            break;
+        }
+        if (const uint64_t tensor_end = sec.offset + desc.data_offset + desc.data_size;
+            tensor_end > evicted_up_to && (tensor_end - evicted_up_to) >= kVerifyEvictWindowBytes) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                                  static_cast<off_t>(tensor_end - evicted_up_to),
+                                  POSIX_FADV_DONTNEED);
+            evicted_up_to = tensor_end;
+        }
+    }
+    if (sec_end > evicted_up_to) {
+        (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                              static_cast<off_t>(sec_end - evicted_up_to), POSIX_FADV_DONTNEED);
+    }
+}
+
 void verify_vision_section(int fd, std::span<const SectionEntry> active_sections,
                            const std::optional<WarpTensorIndex>& index,
                            const std::optional<VerifiedVisionMeta>& vision_meta, bool full_mode,
@@ -1383,45 +1616,154 @@ void verify_vision_section(int fd, std::span<const SectionEntry> active_sections
         verify_vision_required_tensors(*index, *vision_meta, errors);
     }
 
-    if (!full_mode) {
+    if (full_mode) {
+        scan_section_bf16_tensors_finite(fd, *vision_sec, kSectionVision, *index, buf, errors);
+    }
+}
+
+void verify_gemma4_unified_tensor_shapes(
+    const WarpTensorIndex& index, const std::optional<VerifiedGemma4UnifiedMeta>& unified_meta,
+    std::vector<std::string>& errors) {
+    std::vector<std::reference_wrapper<const WarpTensorDesc>> found;
+    found.reserve(kGemma4UnifiedTensorNames.size());
+    for (const std::string_view name : kGemma4UnifiedTensorNames) {
+        const WarpTensorDesc* desc = index.find(name);
+        if (desc == nullptr || desc->section != kSectionGemma4Unified) {
+            errors.push_back(
+                std::format("gemma4_unified section is missing required tensor '{}'", name));
+        } else {
+            found.emplace_back(*desc);
+        }
+    }
+    if (found.size() != kGemma4UnifiedTensorNames.size()) {
         return;
     }
 
-    const uint64_t sec_end = vision_sec->offset + vision_sec->stored_size;
-    uint64_t evicted_up_to = vision_sec->offset;
-    for (const WarpTensorDesc& desc : index->tensors) {
-        if (desc.section != kSectionVision || desc.codec != WarpCodec::BF16 ||
-            desc.data_offset > vision_sec->size ||
-            desc.data_size > vision_sec->size - desc.data_offset) {
-            continue;
+    VerifiedGemma4UnifiedMeta dims;
+    if (unified_meta.has_value()) {
+        dims = *unified_meta;
+    } else {
+        const WarpTensorDesc& dense_w = found[2].get();
+        const WarpTensorDesc& pos_emb = found[6].get();
+        const WarpTensorDesc& vis_proj = found[9].get();
+        const WarpTensorDesc& aud_proj = found[10].get();
+        if (dense_w.shape.size() != 2U || pos_emb.shape.size() != 3U ||
+            vis_proj.shape.size() != 2U || aud_proj.shape.size() != 2U) {
+            errors.emplace_back(
+                "gemma4_unified tensors have invalid ranks for shape consistency check");
+            return;
         }
-        if (auto res = scan_bf16_tensor_chunks(fd, *vision_sec, desc, "vision", buf); !res.ok()) {
-            errors.push_back(std::move(res.error));
-            break;
-        }
-        if (const uint64_t tensor_end = vision_sec->offset + desc.data_offset + desc.data_size;
-            tensor_end > evicted_up_to && (tensor_end - evicted_up_to) >= kVerifyEvictWindowBytes) {
-            (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
-                                  static_cast<off_t>(tensor_end - evicted_up_to),
-                                  POSIX_FADV_DONTNEED);
-            evicted_up_to = tensor_end;
+        dims.mm_embed_dim = dense_w.shape[0];
+        dims.patch_dim = dense_w.shape[1];
+        dims.mm_posemb_size = pos_emb.shape[0];
+        dims.output_proj_dims = vis_proj.shape[0];
+        dims.audio_embed_dim = aud_proj.shape[1];
+    }
+
+    const std::array<uint64_t, 1> patch_1d{dims.patch_dim};
+    const std::array<uint64_t, 2> patch_dense_2d{dims.mm_embed_dim, dims.patch_dim};
+    const std::array<uint64_t, 1> mm_1d{dims.mm_embed_dim};
+    const std::array<uint64_t, 3> pos_3d{dims.mm_posemb_size, 2ULL, dims.mm_embed_dim};
+    const std::array<uint64_t, 2> vis_proj_2d{dims.output_proj_dims, dims.mm_embed_dim};
+    const std::array<uint64_t, 2> aud_proj_2d{dims.output_proj_dims, dims.audio_embed_dim};
+    const std::array<std::span<const uint64_t>, kGemma4UnifiedTensorNames.size()> expected_shapes{
+        patch_1d, patch_1d, patch_dense_2d, mm_1d,       mm_1d,       mm_1d,
+        pos_3d,   mm_1d,    mm_1d,          vis_proj_2d, aud_proj_2d,
+    };
+
+    for (size_t i = 0; i < found.size(); ++i) {
+        const WarpTensorDesc& desc = found[i].get();
+        const std::span<const uint64_t> exp = expected_shapes[i];
+        if (desc.shape.size() != exp.size() ||
+            !std::equal(desc.shape.begin(), desc.shape.end(), exp.begin())) {
+            errors.push_back(
+                std::format("gemma4_unified tensor '{}' has inconsistent shape", desc.name));
         }
     }
-    if (sec_end > evicted_up_to) {
-        (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
-                              static_cast<off_t>(sec_end - evicted_up_to), POSIX_FADV_DONTNEED);
+
+    if (const WarpTensorDesc* emb = index.find("model.language_model.embed_tokens.weight");
+        emb != nullptr && emb->shape.size() == 2U && dims.output_proj_dims != emb->shape[1]) {
+        errors.push_back(std::format(
+            "gemma4_unified output_proj_dims ({}) does not match embed_tokens hidden_size ({})",
+            dims.output_proj_dims, emb->shape[1]));
+    }
+}
+
+void verify_gemma4_unified_section(int fd, std::span<const SectionEntry> active_sections,
+                                   const std::optional<WarpTensorIndex>& index,
+                                   const std::optional<VerifiedGemma4UnifiedMeta>& unified_meta,
+                                   bool full_mode, std::vector<std::byte>& buf,
+                                   std::vector<std::string>& errors) {
+    const SectionEntry* unified_sec = find_active_section(active_sections, kSectionGemma4Unified);
+    if (unified_sec == nullptr) {
+        return;
+    }
+    if (find_active_section(active_sections, kSectionVision) != nullptr &&
+        find_active_section(active_sections, "meta") == nullptr) {
+        errors.emplace_back("file cannot contain both 'vision' and 'gemma4_unified' sections");
+    }
+    if (unified_sec->alignment != kWarpAlign4K) {
+        errors.push_back(std::format("gemma4_unified section must use ALIGN_4K alignment (got {})",
+                                     unified_sec->alignment));
+    }
+    if (!index.has_value()) {
+        if (find_active_section(active_sections, "tensors.index") == nullptr) {
+            errors.emplace_back("gemma4_unified section requires tensors.index");
+        }
+        return;
+    }
+
+    size_t unified_tensor_count = 0U;
+    uint64_t prev_end = 0ULL;
+    for (const WarpTensorDesc& desc : index->tensors) {
+        if (desc.section != kSectionGemma4Unified) {
+            continue;
+        }
+        ++unified_tensor_count;
+        if (desc.codec != WarpCodec::BF16) {
+            errors.push_back(
+                std::format("gemma4_unified tensor '{}' must have codec BF16 (got '{}')", desc.name,
+                            warp_codec_name(desc.codec)));
+        }
+        if (!desc.fused_slices.empty()) {
+            errors.push_back(
+                std::format("gemma4_unified tensor '{}' must not have fused_slices", desc.name));
+        }
+        if ((desc.data_offset % kWarpPlaneAlign) != 0ULL) {
+            errors.push_back(
+                std::format("gemma4_unified tensor '{}' offset {} is not 256-byte aligned",
+                            desc.name, desc.data_offset));
+        }
+        if (desc.data_offset < prev_end || desc.data_offset > unified_sec->size ||
+            desc.data_size > unified_sec->size - desc.data_offset) {
+            errors.push_back(
+                std::format("gemma4_unified tensor '{}' [{}, {}) is out of bounds or overlapping",
+                            desc.name, desc.data_offset, desc.data_offset + desc.data_size));
+        } else {
+            prev_end = desc.data_offset + desc.data_size;
+        }
+    }
+    if (unified_tensor_count != kGemma4UnifiedTensorNames.size()) {
+        errors.push_back(std::format(
+            "gemma4_unified section must contain exactly {} tensors in tensors.index (found {})",
+            kGemma4UnifiedTensorNames.size(), unified_tensor_count));
+    }
+
+    verify_gemma4_unified_tensor_shapes(*index, unified_meta, errors);
+
+    if (full_mode) {
+        scan_section_bf16_tensors_finite(fd, *unified_sec, kSectionGemma4Unified, *index, buf,
+                                         errors);
     }
 }
 
 void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
                            VerifyReport& report, std::optional<WarpTensorIndex>& out_index,
-                           std::optional<size_t>& out_readout_code_count,
-                           std::optional<VerifiedVisionMeta>& out_vision_meta) {
+                           VerifiedMetaOutputs& out_meta) {
     for (const SectionEntry& sec : active_sections) {
         const std::string_view name = section_entry_name(sec);
         if (name == "meta") {
-            verify_meta_section(fd, sec, arch_id, active_sections, out_readout_code_count,
-                                out_vision_meta, report.errors);
+            verify_meta_section(fd, sec, arch_id, active_sections, out_meta, report.errors);
         } else if (name == "tensors.index") {
             verify_tensor_index_section(fd, sec, active_sections, report, out_index);
         }
@@ -1815,18 +2157,19 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     }
 
     std::optional<WarpTensorIndex> parsed_index;
-    std::optional<size_t> meta_readout_code_count;
-    std::optional<VerifiedVisionMeta> vision_meta;
+    VerifiedMetaOutputs meta_outputs;
     verify_meta_and_index(fd.get(), block.file_header.arch_id, active_sections, report,
-                          parsed_index, meta_readout_code_count, vision_meta);
+                          parsed_index, meta_outputs);
 
     std::vector<std::byte> io_buf;
-    verify_readout_section(fd.get(), active_sections, parsed_index, meta_readout_code_count,
+    verify_readout_section(fd.get(), active_sections, parsed_index, meta_outputs.readout_code_count,
                            !options.quick, io_buf, report.errors);
     verify_moe_sections(fd.get(), active_sections, !options.quick, io_buf, report.errors);
     verify_drafter_mtp_section(active_sections, parsed_index, report.errors);
-    verify_vision_section(fd.get(), active_sections, parsed_index, vision_meta, !options.quick,
-                          io_buf, report.errors);
+    verify_vision_section(fd.get(), active_sections, parsed_index, meta_outputs.vision_meta,
+                          !options.quick, io_buf, report.errors);
+    verify_gemma4_unified_section(fd.get(), active_sections, parsed_index,
+                                  meta_outputs.unified_meta, !options.quick, io_buf, report.errors);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

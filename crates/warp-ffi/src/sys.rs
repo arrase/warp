@@ -47,6 +47,10 @@ pub const WARP_SPEC_MASK_NONE: u32 = 0;
 pub const WARP_SPEC_MASK_ENABLED: u32 = 1 << 0;
 pub const WARP_SPEC_MASK_SUFFIX_ONLY: u32 = 1 << 1;
 
+pub const WARP_MEDIA_SPEC_NONE: u32 = 0;
+pub const WARP_MEDIA_SPEC_ALWAYS_RESIDENT: u32 = 1 << 0;
+pub const WARP_MEDIA_SPEC_HAS_AUDIO: u32 = 1 << 1;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum warp_status_t {
@@ -621,6 +625,8 @@ pub struct warp_model_info_t {
     pub has_vision: u32,
     pub vram_vision_bytes: u64,
     pub pinned_vision_bytes: u64,
+    pub has_audio: u32,
+    pub reserved_v19: u32,
 }
 
 impl Default for warp_model_info_t {
@@ -633,7 +639,7 @@ impl Default for warp_model_info_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_model_info_t>() == 344 && align_of::<warp_model_info_t>() == 8);
+    assert!(size_of::<warp_model_info_t>() == 352 && align_of::<warp_model_info_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -931,6 +937,8 @@ pub struct warp_engine_metrics_t {
     pub vision_encode_time_us: u64,
     pub encoder_borrow_count: u64,
     pub encoder_borrow_time_us: u64,
+    pub audio_clips_total: u64,
+    pub audio_encode_time_us: u64,
 }
 
 impl Default for warp_engine_metrics_t {
@@ -943,7 +951,7 @@ impl Default for warp_engine_metrics_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_engine_metrics_t>() == 400 && align_of::<warp_engine_metrics_t>() == 8);
+    assert!(size_of::<warp_engine_metrics_t>() == 416 && align_of::<warp_engine_metrics_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -985,7 +993,7 @@ pub struct warp_feasibility_model_spec_t {
     pub vram_drafter_bytes: u64,
     pub vision_bytes: u64,
     pub vision_encoder_borrow_pages: u32,
-    pub reserved_v17: u32,
+    pub media_flags: u32,
 }
 
 impl Default for warp_feasibility_model_spec_t {

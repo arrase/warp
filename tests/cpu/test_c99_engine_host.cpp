@@ -3696,11 +3696,13 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
     };
 
     FakeVisionPipeAFacade(std::string model_id, bool vision_enabled,
-                          std::shared_ptr<Counters> counters)
-        : vision_enabled_(vision_enabled), counters_(std::move(counters)) {
+                          std::shared_ptr<Counters> counters, bool audio_enabled = false,
+                          int32_t hidden_size = 2816)
+        : vision_enabled_(vision_enabled), audio_enabled_(audio_enabled),
+          counters_(std::move(counters)) {
         info_.model_id = std::move(model_id);
         info_.vocab_size = kFakeVocabSize;
-        info_.hidden_size = 2816;
+        info_.hidden_size = hidden_size;
         info_.num_layers = 30;
         info_.max_context_tokens = 8192;
         info_.vram_weights_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -3708,15 +3710,29 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
     }
 
     warp_status_t submit(const scheduler::GenerationRequest& req) override {
-        if (!req.media_spans.empty() && !vision_enabled_) {
-            return WARP_ERR_UNSUPPORTED;
+        for (const scheduler::MediaSpanDesc& sp : req.media_spans) {
+            if (sp.kind == WARP_MEDIA_IMAGE_RGB8 && !vision_enabled_) {
+                return WARP_ERR_UNSUPPORTED;
+            }
+            if (sp.kind == WARP_MEDIA_AUDIO_PCM16K && !audio_enabled_) {
+                return WARP_ERR_UNSUPPORTED;
+            }
+            if (sp.kind != WARP_MEDIA_IMAGE_RGB8 && sp.kind != WARP_MEDIA_AUDIO_PCM16K) {
+                return WARP_ERR_UNSUPPORTED;
+            }
         }
         counters_->submits.fetch_add(1ULL);
         counters_->last_media_span_count.store(req.media_spans.size());
         Slot s{};
         s.request_id = req.request_id;
         s.max_new_tokens = req.max_new_tokens;
-        s.media_count = req.media_spans.size();
+        for (const scheduler::MediaSpanDesc& sp : req.media_spans) {
+            if (sp.kind == WARP_MEDIA_IMAGE_RGB8) {
+                ++s.vision_count;
+            } else if (sp.kind == WARP_MEDIA_AUDIO_PCM16K) {
+                ++s.audio_count;
+            }
+        }
         s.on_media_consumed = req.on_media_consumed;
         slots_.push_back(std::move(s));
         return WARP_OK;
@@ -3735,8 +3751,10 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
                 counters_->media_consumed_calls.fetch_add(1ULL);
             }
             if (s.prefill_chunks_done == 0) {
-                vision_images_total_ += s.media_count;
-                vision_encode_time_us_ += (s.media_count > 0U) ? 1234ULL : 0ULL;
+                vision_images_total_ += s.vision_count;
+                vision_encode_time_us_ += (s.vision_count > 0U) ? 1234ULL : 0ULL;
+                audio_clips_total_ += s.audio_count;
+                audio_encode_time_us_ += (s.audio_count > 0U) ? 777ULL : 0ULL;
             }
             if (counters_->two_chunk_prefill.load()) {
                 if (s.prefill_chunks_done == 0) {
@@ -3797,8 +3815,22 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
     }
     warp_status_t score_forced_chunks(const scheduler::ForcedScoreRequest& req,
                                       const scheduler::ScoreChunkCallback& on_chunk) override {
-        if (!req.media_spans.empty() && !vision_enabled_) {
-            return WARP_ERR_UNSUPPORTED;
+        size_t img_cnt = 0U;
+        size_t aud_cnt = 0U;
+        for (const scheduler::MediaSpanDesc& sp : req.media_spans) {
+            if (sp.kind == WARP_MEDIA_IMAGE_RGB8) {
+                if (!vision_enabled_) {
+                    return WARP_ERR_UNSUPPORTED;
+                }
+                ++img_cnt;
+            } else if (sp.kind == WARP_MEDIA_AUDIO_PCM16K) {
+                if (!audio_enabled_) {
+                    return WARP_ERR_UNSUPPORTED;
+                }
+                ++aud_cnt;
+            } else {
+                return WARP_ERR_UNSUPPORTED;
+            }
         }
         if (has_active_prefill()) {
             counters_->score_ran_during_active_prefill.store(true);
@@ -3809,11 +3841,23 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
             req.on_media_consumed();
             counters_->media_consumed_calls.fetch_add(1ULL);
         }
-        vision_images_total_ += req.media_spans.size();
-        vision_encode_time_us_ += (!req.media_spans.empty()) ? 500ULL : 0ULL;
+        vision_images_total_ += img_cnt;
+        vision_encode_time_us_ += (img_cnt > 0U) ? 500ULL : 0ULL;
+        audio_clips_total_ += aud_cnt;
+        audio_encode_time_us_ += (aud_cnt > 0U) ? 333ULL : 0ULL;
         const size_t n = req.token_ids.size() - 1U;
-        std::vector<warp_score_entry_t> entries(n, warp_score_entry_t{-0.5F, 10});
-        return on_chunk(0U, entries, 0U, true);
+        constexpr size_t kMaxSlabEntries = 512U;
+        for (size_t off = 0U; off < n; off += kMaxSlabEntries) {
+            const size_t cnt = std::min(kMaxSlabEntries, n - off);
+            std::vector<warp_score_entry_t> entries(cnt, warp_score_entry_t{-0.5F, 10});
+            const bool is_final = (off + cnt == n);
+            if (const warp_status_t st =
+                    on_chunk(static_cast<uint32_t>(off), entries, 0U, is_final);
+                st != WARP_OK) {
+                return st;
+            }
+        }
+        return WARP_OK;
     }
 
     scheduler::EngineMetrics metrics() const override {
@@ -3821,16 +3865,26 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
         m.vram_weights_bytes = info_.vram_weights_bytes;
         m.vision.vision_images_total = vision_images_total_;
         m.vision.vision_encode_time_us = vision_encode_time_us_;
+        m.vision.audio_clips_total = audio_clips_total_;
+        m.vision.audio_encode_time_us = audio_encode_time_us_;
         return m;
     }
     const scheduler::EngineModelInfo& model_info() const override { return info_; }
     const sampling::ReasoningDialect& dialect() const override { return dialect_; }
-    scheduler::VisionCapabilities vision_capabilities() const noexcept override {
-        return scheduler::VisionCapabilities{
-            .supported = vision_enabled_,
-            .has_weights = vision_enabled_,
-            .active_mode =
-                vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION : WARP_VISION_MODE_DISABLED,
+    scheduler::MediaCapabilities media_capabilities() const noexcept override {
+        return scheduler::MediaCapabilities{
+            .vision =
+                scheduler::VisionCapabilities{
+                    .supported = vision_enabled_,
+                    .has_weights = vision_enabled_,
+                    .active_mode = vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION
+                                                   : WARP_VISION_MODE_DISABLED,
+                },
+            .audio =
+                scheduler::AudioCapabilities{
+                    .supported = audio_enabled_,
+                    .has_weights = audio_enabled_,
+                },
         };
     }
     bool has_active_prefill() const noexcept override {
@@ -3844,19 +3898,23 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
         uint64_t request_id = 0ULL;
         int32_t max_new_tokens = 0;
         int32_t generated = 0;
-        size_t media_count = 0U;
+        size_t vision_count = 0U;
+        size_t audio_count = 0U;
         int prefill_chunks_done = 0;
         bool prefill_done = false;
         std::function<void()> on_media_consumed;
     };
 
     bool vision_enabled_ = false;
+    bool audio_enabled_ = false;
     std::shared_ptr<Counters> counters_;
     scheduler::EngineModelInfo info_{};
     sampling::ReasoningDialect dialect_{};
     std::deque<Slot> slots_;
     uint64_t vision_images_total_ = 0ULL;
     uint64_t vision_encode_time_us_ = 0ULL;
+    uint64_t audio_clips_total_ = 0ULL;
+    uint64_t audio_encode_time_us_ = 0ULL;
 };
 
 struct StagedMultimodalPayload {
@@ -4365,11 +4423,11 @@ void assert_audio_payload_rejected_without_leak(warp_engine_t* eng, std::span<co
     auto staged = pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, items);
     auto r_gen = make_multimodal_rejection_request(req_id_base, "vision-model", staged,
                                                    lease.handle, WARP_TASK_GENERATE);
-    EXPECT_EQ(warp_submit(eng, &r_gen), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_submit(eng, &r_gen), WARP_ERR_UNSUPPORTED);
 
     auto r_score = make_multimodal_rejection_request(req_id_base + 1ULL, "vision-model", staged,
                                                      lease.handle, WARP_TASK_SCORE_FORCED);
-    EXPECT_EQ(warp_submit(eng, &r_score), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_submit(eng, &r_score), WARP_ERR_UNSUPPORTED);
 
     auto r_txt = make_multimodal_rejection_request(req_id_base + 2ULL, "text-only-model", staged,
                                                    lease.handle, WARP_TASK_GENERATE);
@@ -4461,6 +4519,448 @@ TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
 
     EXPECT_EQ(vis_counters->media_consumed_calls.load(), 0ULL);
     EXPECT_EQ(txt_counters->media_consumed_calls.load(), 0ULL);
+}
+
+TEST(C99EngineHostTest, TrimodalAudioPcm16kAdmissionTailsAnd32MiBCeiling) {
+    auto tri_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+    auto vis_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+    auto txt_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 16ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.model_loader = [tri_counters, vis_counters, txt_counters](
+                             const warp_model_config_t& cfg, const scheduler::SchedulerConfig&,
+                             const warp_prober_result_t&) {
+        const std::string_view id(cfg.model_id);
+        if (id == "trimodal-12b") {
+            return ModelLoadOutcome{
+                .facade = std::make_unique<FakeVisionPipeAFacade>(cfg.model_id, true, tri_counters,
+                                                                  /*audio_enabled=*/true,
+                                                                  /*hidden_size=*/3840),
+                .classify_facade = nullptr,
+                .vram_kv_budget_bytes = 0ULL,
+                .pinned_ram_bytes = 0ULL,
+                .status = WARP_OK,
+                .error = {},
+            };
+        }
+        const bool is_vis = (id == "vision-only-26b");
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakeVisionPipeAFacade>(
+                cfg.model_id, is_vis, is_vis ? vis_counters : txt_counters,
+                /*audio_enabled=*/false, /*hidden_size=*/2816),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.model_id = "trimodal-12b";
+    cfg.model_path = "/synthetic/trimodal12b.warp";
+    cfg.max_batch = 2U;
+    cfg.max_context_tokens = 8192U;
+    cfg.max_chunk_tokens = 512U;
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    cfg.model_id = "vision-only-26b";
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    cfg.model_id = "text-only";
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    // 1. Verify warp_models_query propagates has_vision and has_audio accurately.
+    {
+        std::array<warp_model_info_t, 4> infos{};
+        for (warp_model_info_t& info : infos) {
+            info.struct_size = sizeof(info);
+        }
+        uint32_t count = 0U;
+        ASSERT_EQ(warp_models_query(eng.get(), infos.data(), 4U, &count), WARP_OK);
+        ASSERT_EQ(count, 3U);
+        bool saw_tri = false;
+        bool saw_vis = false;
+        bool saw_txt = false;
+        for (uint32_t i = 0U; i < count; ++i) {
+            EXPECT_EQ(infos[i].reserved_v19, 0U);
+            const std::string_view mid(infos[i].model_id);
+            if (mid == "trimodal-12b") {
+                saw_tri = true;
+                EXPECT_EQ(infos[i].has_vision, 1U);
+                EXPECT_EQ(infos[i].has_audio, 1U);
+                EXPECT_EQ(infos[i].hidden_size, 3840U);
+            } else if (mid == "vision-only-26b") {
+                saw_vis = true;
+                EXPECT_EQ(infos[i].has_vision, 1U);
+                EXPECT_EQ(infos[i].has_audio, 0U);
+            } else if (mid == "text-only") {
+                saw_txt = true;
+                EXPECT_EQ(infos[i].has_vision, 0U);
+                EXPECT_EQ(infos[i].has_audio, 0U);
+            }
+        }
+        EXPECT_TRUE(saw_tri && saw_vis && saw_txt);
+    }
+
+    auto drain_request = [&](uint64_t req_id) {
+        bool finished = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!finished && std::chrono::steady_clock::now() < deadline) {
+            std::array<warp_event_t, 16> evs{};
+            uint32_t got = 0U;
+            ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, evs.data(), 16U, &got),
+                      WARP_OK);
+            for (uint32_t i = 0U; i < got; ++i) {
+                if (evs[i].output_slab_handle != 0ULL) {
+                    EXPECT_EQ(warp_output_release(eng.get(), evs[i].output_slab_handle), WARP_OK);
+                }
+                if (evs[i].request_id == req_id &&
+                    (evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    EXPECT_EQ(evs[i].status, static_cast<uint32_t>(WARP_OK));
+                    finished = true;
+                }
+            }
+            if (!finished) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        ASSERT_TRUE(finished);
+    };
+
+    // 2. Accept 750-token (30 s, > max_chunk_tokens = 512!) AUDIO_PCM16K on trimodal-12b
+    //    for both GENERATE and SCORE_FORCED, while rejecting the same payload on vision-only-26b.
+    {
+        const std::vector<int32_t> prompt_760(760U, 10);
+        const auto clip_30s = make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 5U, 750U, 480000U, 1U,
+                                                   4U, 0xA001ULL, 0xB002ULL);
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 4ULL * kMiB, &lease), WARP_OK);
+        auto staged =
+            pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt_760,
+                                       std::span<const warp_media_item_desc_t>(&clip_30s, 1U));
+
+        // Vision-only 26b rejects AUDIO_PCM16K with WARP_ERR_UNSUPPORTED (lease preserved).
+        auto r_26b = make_multimodal_rejection_request(600ULL, "vision-only-26b", staged,
+                                                       lease.handle, WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r_26b), WARP_ERR_UNSUPPORTED);
+
+        // Trimodal 12b accepts 750-token audio (> 512 chunk) cleanly!
+        auto r_gen = make_multimodal_rejection_request(601ULL, "trimodal-12b", staged, lease.handle,
+                                                       WARP_TASK_GENERATE);
+        ASSERT_EQ(warp_submit(eng.get(), &r_gen), WARP_OK);
+        drain_request(601ULL);
+
+        // Also accept 750-token audio on WARP_TASK_SCORE_FORCED.
+        warp_staging_lease_t score_lease{};
+        score_lease.struct_size = sizeof(score_lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 4ULL * kMiB, &score_lease), WARP_OK);
+        auto score_staged =
+            pack_test_multimodal_lease(score_lease.data, score_lease.capacity_bytes, prompt_760,
+                                       std::span<const warp_media_item_desc_t>(&clip_30s, 1U));
+        auto r_score = make_multimodal_rejection_request(
+            602ULL, "trimodal-12b", score_staged, score_lease.handle, WARP_TASK_SCORE_FORCED);
+        ASSERT_EQ(warp_submit(eng.get(), &r_score), WARP_OK);
+        drain_request(602ULL);
+
+        warp_engine_metrics_t m{};
+        m.struct_size = sizeof(m);
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+        EXPECT_EQ(m.staging_leases_live, 0ULL);
+        EXPECT_EQ(m.audio_clips_total, 2ULL);
+        EXPECT_EQ(m.audio_encode_time_us, 777ULL + 333ULL);
+        EXPECT_EQ(m.vision_images_total, 0ULL);
+    }
+
+    // 3. Accept short < 640 and non-multiple audio tails: 1 -> 1 tok, 639 -> 1 tok, 641 -> 2 tok.
+    {
+        struct TailCase {
+            uint64_t req_id;
+            uint32_t samples;
+            uint32_t tokens;
+        };
+        const std::array<TailCase, 3U> tails{{
+            {610ULL, 1U, 1U},
+            {611ULL, 639U, 1U},
+            {612ULL, 641U, 2U},
+        }};
+        const std::array<int32_t, 8> short_prompt = {2, 10, 11, 12, 13, 14, 15, 16};
+        for (const TailCase& tc : tails) {
+            const auto item = make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, tc.tokens,
+                                                   tc.samples, 1U, 4U, tc.req_id, 0ULL);
+            warp_staging_lease_t lease{};
+            lease.struct_size = sizeof(lease);
+            ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+            auto staged =
+                pack_test_multimodal_lease(lease.data, lease.capacity_bytes, short_prompt,
+                                           std::span<const warp_media_item_desc_t>(&item, 1U));
+            auto req = make_multimodal_rejection_request(tc.req_id, "trimodal-12b", staged,
+                                                         lease.handle, WARP_TASK_GENERATE);
+            ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK) << "samples=" << tc.samples;
+            drain_request(tc.req_id);
+        }
+    }
+
+    // 4. Negative red controls on trimodal-12b (bad dims, > 120 s, wrong token_count, MEL128,
+    //    unknown kind) must reject synchronously while keeping caller lease intact.
+    {
+        const std::array<int32_t, 16> prompt16 = {2,  10, 11, 12, 13, 14, 15, 16,
+                                                  17, 18, 19, 20, 21, 22, 23, 24};
+        auto check_reject = [&](uint64_t id, const warp_media_item_desc_t& bad_item,
+                                warp_status_t expected_status) {
+            warp_staging_lease_t lease{};
+            lease.struct_size = sizeof(lease);
+            ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+            auto staged =
+                pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt16,
+                                           std::span<const warp_media_item_desc_t>(&bad_item, 1U));
+            auto req = make_multimodal_rejection_request(id, "trimodal-12b", staged, lease.handle,
+                                                         WARP_TASK_GENERATE);
+            EXPECT_EQ(warp_submit(eng.get(), &req), expected_status) << "id=" << id;
+            EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+        };
+
+        // MEL128 unsupported on Pipeline A.
+        check_reject(
+            620ULL, make_test_media_desc(WARP_MEDIA_AUDIO_MEL128, 1U, 1U, 4U, 128U, 4U, 1ULL, 0ULL),
+            WARP_ERR_UNSUPPORTED);
+        // Unknown kind -> INVALID_ARG.
+        check_reject(621ULL, make_test_media_desc(99U, 1U, 1U, 640U, 1U, 4U, 1ULL, 0ULL),
+                     WARP_ERR_INVALID_ARG);
+        // dim0 == 0 -> INVALID_ARG.
+        check_reject(622ULL,
+                     make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 0U, 1U, 4U, 1ULL, 0ULL),
+                     WARP_ERR_INVALID_ARG);
+        // dim0 > 1,920,000 (120 s cap) -> INVALID_ARG.
+        {
+            warp_media_item_desc_t over_cap{};
+            over_cap.kind = WARP_MEDIA_AUDIO_PCM16K;
+            over_cap.token_offset = 1U;
+            over_cap.token_count = 3001U;
+            over_cap.dim0 = scheduler::kMaxAudioPcm16kSamples + 1U;
+            over_cap.dim1 = 1U;
+            over_cap.dim2 = 4U;
+            over_cap.byte_length = static_cast<uint64_t>(over_cap.dim0) * 4ULL;
+            const std::vector<int32_t> p3010(3010U, 10);
+            warp_staging_lease_t lease{};
+            lease.struct_size = sizeof(lease);
+            ASSERT_EQ(warp_staging_acquire(eng.get(), 8ULL * kMiB, &lease), WARP_OK);
+            auto staged =
+                pack_test_multimodal_lease(lease.data, lease.capacity_bytes, p3010,
+                                           std::span<const warp_media_item_desc_t>(&over_cap, 1U));
+            auto req = make_multimodal_rejection_request(623ULL, "trimodal-12b", staged,
+                                                         lease.handle, WARP_TASK_GENERATE);
+            EXPECT_EQ(warp_submit(eng.get(), &req), WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+        }
+        // Wrong dim1 != 1, dim2 != 4, wrong token_count (641 samples needs 2 tokens, not 1),
+        // wrong byte_length.
+        check_reject(
+            624ULL, make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 640U, 2U, 4U, 1ULL, 0ULL),
+            WARP_ERR_INVALID_ARG);
+        check_reject(
+            625ULL, make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 640U, 1U, 2U, 1ULL, 0ULL),
+            WARP_ERR_INVALID_ARG);
+        check_reject(
+            626ULL, make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 641U, 1U, 4U, 1ULL, 0ULL),
+            WARP_ERR_INVALID_ARG);
+        {
+            auto bad_len =
+                make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 640U, 1U, 4U, 1ULL, 0ULL);
+            bad_len.byte_length -= 4ULL;
+            check_reject(627ULL, bad_len, WARP_ERR_INVALID_ARG);
+        }
+    }
+
+    // 5. Exact 32 MiB media embedding VA ceiling at hidden_size == 3840:
+    //    4,369 combined image+audio tokens (15 * 280 + 169) * 3840 * 2 = 33,553,920 B <= 32 MiB -> OK!
+    //    4,370 combined image+audio tokens (15 * 280 + 170) * 3840 * 2 = 33,561,600 B >  32 MiB -> INVALID_ARG!
+    {
+        auto build_ceiling_items = [](uint32_t audio_tokens, uint64_t& out_tok_count) {
+            const uint32_t total_soft = (15U * 280U) + audio_tokens;
+            out_tok_count = static_cast<uint64_t>(total_soft) + 16ULL;
+            const uint64_t tok_off = sizeof(warp_media_payload_header_t);
+            const uint64_t items_off = (tok_off + (out_tok_count * sizeof(int32_t)) + 7ULL) & ~7ULL;
+            const uint64_t img_pix_off =
+                (items_off + (16ULL * sizeof(warp_media_item_desc_t)) + 63ULL) & ~63ULL;
+            constexpr uint64_t kImgBytes = 672ULL * 960ULL * 3ULL;
+            const uint64_t aud_off = (img_pix_off + kImgBytes + 63ULL) & ~63ULL;
+
+            std::vector<warp_media_item_desc_t> items;
+            items.reserve(16U);
+            for (uint32_t i = 0U; i < 15U; ++i) {
+                items.push_back(warp_media_item_desc_t{
+                    .kind = WARP_MEDIA_IMAGE_RGB8,
+                    .token_offset = 1U + (i * 280U),
+                    .token_count = 280U,
+                    .dim0 = 672U,
+                    .dim1 = 960U,
+                    .dim2 = 3U,
+                    .byte_offset = img_pix_off,
+                    .byte_length = kImgBytes,
+                    .content_hash_lo = 1000ULL + i,
+                    .content_hash_hi = 0ULL,
+                });
+            }
+            const uint32_t aud_samples = audio_tokens * scheduler::kAudioPcm16kSamplesPerToken;
+            items.push_back(warp_media_item_desc_t{
+                .kind = WARP_MEDIA_AUDIO_PCM16K,
+                .token_offset = 1U + (15U * 280U),
+                .token_count = audio_tokens,
+                .dim0 = aud_samples,
+                .dim1 = 1U,
+                .dim2 = 4U,
+                .byte_offset = aud_off,
+                .byte_length = static_cast<uint64_t>(aud_samples) * 4ULL,
+                .content_hash_lo = 2000ULL + audio_tokens,
+                .content_hash_hi = 0ULL,
+            });
+            return items;
+        };
+
+        // 4,370 tokens -> REJECTED synchronously (lease retained & released cleanly).
+        {
+            uint64_t prompt_len = 0ULL;
+            const auto items_4370 = build_ceiling_items(170U, prompt_len);
+            const std::vector<int32_t> prompt_4370(static_cast<size_t>(prompt_len), 10);
+            warp_staging_lease_t lease{};
+            lease.struct_size = sizeof(lease);
+            ASSERT_EQ(warp_staging_acquire(eng.get(), 4ULL * kMiB, &lease), WARP_OK);
+            auto staged = pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt_4370,
+                                                     items_4370);
+            auto req = make_multimodal_rejection_request(630ULL, "trimodal-12b", staged,
+                                                         lease.handle, WARP_TASK_GENERATE);
+            EXPECT_EQ(warp_submit(eng.get(), &req), WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+        }
+
+        // 4,369 tokens -> ACCEPTED and completes cleanly with 0 leaked leases!
+        {
+            uint64_t prompt_len = 0ULL;
+            const auto items_4369 = build_ceiling_items(169U, prompt_len);
+            const std::vector<int32_t> prompt_4369(static_cast<size_t>(prompt_len), 10);
+            warp_staging_lease_t lease{};
+            lease.struct_size = sizeof(lease);
+            ASSERT_EQ(warp_staging_acquire(eng.get(), 4ULL * kMiB, &lease), WARP_OK);
+            auto staged = pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt_4369,
+                                                     items_4369);
+            auto req = make_multimodal_rejection_request(631ULL, "trimodal-12b", staged,
+                                                         lease.handle, WARP_TASK_GENERATE);
+            ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+            drain_request(631ULL);
+
+            warp_engine_metrics_t m{};
+            m.struct_size = sizeof(m);
+            ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+            EXPECT_EQ(m.staging_leases_live, 0ULL);
+            EXPECT_EQ(m.vision_images_total, 15ULL);
+            EXPECT_EQ(m.audio_clips_total, 6ULL);
+        }
+    }
+}
+
+TEST(C99EngineHostTest, AlwaysResidentUnifiedDisabledClearsCapabilitiesAndRejectsEncoderRegion) {
+    auto counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.footprint_inspector = [](const warp_model_config_t&) {
+        ModelFootprintSpec spec{};
+        spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+        spec.pipeline_kind = WARP_PIPELINE_A;
+        spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+        spec.native_context_tokens = 262144U;
+        spec.vocab_size = kFakeVocabSize;
+        spec.hidden_size = 3840U;
+        spec.default_max_batch = 4U;
+        spec.vram_weights_bytes = 2ULL * kGiB;
+        spec.vision.bytes = 100ULL * kMiB;
+        spec.vision.always_resident = true;
+        spec.vision.has_audio = true;
+        return Result<ModelFootprintSpec>::success(spec);
+    };
+    hooks.model_loader = [counters](const warp_model_config_t& cfg,
+                                    const scheduler::SchedulerConfig& scfg,
+                                    const warp_prober_result_t&) {
+        const bool media_on = (scfg.vision_mode != WARP_VISION_MODE_DISABLED);
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakeVisionPipeAFacade>(cfg.model_id, media_on, counters,
+                                                              /*audio_enabled=*/media_on,
+                                                              /*hidden_size=*/3840),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    // 1. ENCODER_REGION rejected with WARP_ERR_UNSUPPORTED on always-resident model.
+    warp_model_config_t bad_cfg{};
+    bad_cfg.struct_size = sizeof(bad_cfg);
+    bad_cfg.model_id = "gemma12b-bad";
+    bad_cfg.model_path = "/synthetic/gemma12b.warp";
+    bad_cfg.max_batch = 2U;
+    bad_cfg.max_context_tokens = 8192U;
+    bad_cfg.vision_mode = WARP_VISION_MODE_ENCODER_REGION;
+    warp_model_load_result_t bad_res{};
+    bad_res.struct_size = sizeof(bad_res);
+    EXPECT_EQ(warp_model_load(eng.get(), &bad_cfg, &bad_res), WARP_ERR_UNSUPPORTED);
+    EXPECT_EQ(bad_res.feasibility.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE));
+
+    // 2. DISABLED clears has_vision and has_audio, reports 0 B media VRAM, and rejects audio.
+    warp_model_config_t dis_cfg = bad_cfg;
+    dis_cfg.model_id = "gemma12b-dis";
+    dis_cfg.vision_mode = WARP_VISION_MODE_DISABLED;
+    warp_model_load_result_t dis_res{};
+    dis_res.struct_size = sizeof(dis_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &dis_cfg, &dis_res), WARP_OK);
+    EXPECT_EQ(dis_res.vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_DISABLED));
+    EXPECT_EQ(dis_res.vram_vision_bytes, 0ULL);
+    EXPECT_EQ(dis_res.pinned_vision_bytes, 0ULL);
+
+    warp_model_info_t info{};
+    info.struct_size = sizeof(info);
+    uint32_t count = 0U;
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    ASSERT_EQ(count, 1U);
+    EXPECT_EQ(info.has_vision, 0U);
+    EXPECT_EQ(info.has_audio, 0U);
+    EXPECT_EQ(info.vram_vision_bytes, 0ULL);
+
+    const std::array<int32_t, 8> prompt = {2, 10, 11, 12, 13, 14, 15, 16};
+    const auto pcm_item =
+        make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 640U, 1U, 4U, 0x11ULL, 0x22ULL);
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+    auto staged =
+        pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt,
+                                   std::span<const warp_media_item_desc_t>(&pcm_item, 1U));
+    auto r_dis = make_multimodal_rejection_request(700ULL, "gemma12b-dis", staged, lease.handle,
+                                                   WARP_TASK_GENERATE);
+    EXPECT_EQ(warp_submit(eng.get(), &r_dis), WARP_ERR_UNSUPPORTED);
+    EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
 }
 
 } // namespace

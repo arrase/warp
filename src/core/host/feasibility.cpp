@@ -7,6 +7,7 @@
 #include "warp/safetensors.hpp"
 #include "warp/sampling/sampling_gpu.hpp"
 #include "warp/sampling/sampling_types.hpp"
+#include "warp/scheduler/scheduler_types.hpp"
 #include "warp/warp_convert.hpp"
 #include "warp/warp_format.hpp"
 
@@ -403,6 +404,9 @@ void parse_capabilities_and_codecs(const nlohmann::json& meta, ModelFootprintSpe
         (read_json_bool_eq(caps, "classify", true) && read_json_bool_eq(caps, "chat", false))) {
         spec.stateless_readout = true;
     }
+    if (read_json_bool_eq(caps, "audio", true)) {
+        spec.vision.has_audio = true;
+    }
     (void)read_json_bool(caps, "tie_word_embeddings", tie_word_embeddings);
 
     spec.kv_codec_mask = parse_kv_codec_mask_from_caps(caps, spec.kv_codec_mask);
@@ -418,6 +422,7 @@ struct MetaFootprintBytes {
     uint64_t experts = 0ULL;
     uint64_t drafter_mtp = 0ULL;
     uint64_t vision = 0ULL;
+    uint64_t unified_media = 0ULL;
     uint64_t host_ram = 0ULL;
 };
 
@@ -478,6 +483,9 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     }
     if (out.vision == 0ULL) {
         (void)read_json_u64(fp, kSectionVision, out.vision);
+    }
+    if (out.unified_media == 0ULL) {
+        (void)read_json_u64(fp, kSectionGemma4Unified, out.unified_media);
     }
     if (uint64_t hr = 0ULL; read_json_u64(fp, "host_ram", hr)) {
         out.host_ram += hr;
@@ -586,7 +594,13 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
         (fp.experts > 0ULL) ? round_up_u64(fp.experts, kVmmPageBytes) : 0ULL;
     spec.vram_drafter_bytes =
         (fp.drafter_mtp > 0ULL) ? round_up_u64(fp.drafter_mtp, kVmmPageBytes) : 0ULL;
-    spec.vision.bytes = (fp.vision > 0ULL) ? round_up_u64(fp.vision, kVmmPageBytes) : 0ULL;
+    if (fp.unified_media > 0ULL) {
+        spec.vision.bytes = round_up_u64(fp.unified_media, kVmmPageBytes);
+        spec.vision.always_resident = true;
+        spec.vision.has_audio = true;
+    } else {
+        spec.vision.bytes = (fp.vision > 0ULL) ? round_up_u64(fp.vision, kVmmPageBytes) : 0ULL;
+    }
 
     if (embed_placement == "vram") {
         spec.vram_weights_bytes = dense_arena_vram + embed_vram;
@@ -625,6 +639,10 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprint
     parse_capabilities_and_codecs(meta, spec, tie_word_embeddings);
 
     read_footprint_bytes(meta, fp);
+    if (fp.vision > 0ULL && fp.unified_media > 0ULL) {
+        return Result<ModelFootprintSpec>::failure(
+            "file cannot contain both 'vision' and 'gemma4_unified' sections");
+    }
 
     if (fp.readout > 0ULL || meta.contains("readout_codes")) {
         spec.stateless_readout = true;
@@ -643,7 +661,9 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprint
         return Result<ModelFootprintSpec>::failure("overflow computing dense + readout bytes");
     }
 
-    spec.vision.encoder_borrow_pages = parse_vision_encoder_borrow_pages(meta, spec.vision.bytes);
+    spec.vision.encoder_borrow_pages =
+        spec.vision.always_resident ? 0U
+                                    : parse_vision_encoder_borrow_pages(meta, spec.vision.bytes);
     spec.host_ram_bytes = fp.host_ram;
     return Result<ModelFootprintSpec>::success(spec);
 }
@@ -998,9 +1018,16 @@ compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeom
             align_up_u64(total_experts * kMoeSlotTmaDescBytes, kStageFieldAlign);
     }
 
-    const uint64_t fixed_non_stage_persistent = rope_lo + moe_persistent_bytes + total_mask_bytes +
-                                                res_scratch_aligned + samp_scratch_bytes +
-                                                forced_targets_bytes + forced_outputs_bytes;
+    uint64_t vision_persistent_bytes = 0ULL;
+    if (spec.has_vision()) {
+        vision_persistent_bytes = align_up_u64(
+            static_cast<uint64_t>(scheduler::kMaxMultimodalSpans) * sizeof(attn::AttnBidirSpan),
+            kStageFieldAlign);
+    }
+
+    const uint64_t fixed_non_stage_persistent =
+        rope_lo + moe_persistent_bytes + vision_persistent_bytes + total_mask_bytes +
+        res_scratch_aligned + samp_scratch_bytes + forced_targets_bytes + forced_outputs_bytes;
     out.stage_fixed_bytes = stage_before_global;
     out.persistent_fixed_bytes = fixed_non_stage_persistent + stage_before_global;
     out.persistent_scratch_bytes = fixed_non_stage_persistent + rope_hi + stage_total;
@@ -1528,6 +1555,17 @@ resolve_vision_mode(const ModelFootprintSpec& spec, const BudgetSnapshot& budget
         return Result<warp_vision_mode_t>::failure(
             "vision_mode VRAM/ENCODER_REGION is unsupported by text-only model");
     }
+    if (spec.vision.always_resident) {
+        if (mode == WARP_VISION_MODE_ENCODER_REGION) {
+            return Result<warp_vision_mode_t>::failure(
+                "vision_mode ENCODER_REGION is unsupported by always-resident multimodal "
+                "projector");
+        }
+        if (mode == WARP_VISION_MODE_DISABLED) {
+            return Result<warp_vision_mode_t>::success(WARP_VISION_MODE_DISABLED);
+        }
+        return Result<warp_vision_mode_t>::success(WARP_VISION_MODE_VRAM);
+    }
     if (mode == WARP_VISION_MODE_DISABLED || mode == WARP_VISION_MODE_VRAM ||
         mode == WARP_VISION_MODE_ENCODER_REGION) {
         return Result<warp_vision_mode_t>::success(mode);
@@ -1953,17 +1991,19 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     const SectionEntry* exp_sec = wf.find_section(kSectionExperts);
     const SectionEntry* drafter_sec = wf.find_section(kSectionDrafterMtp);
     const SectionEntry* vision_sec = wf.find_section(kSectionVision);
-    auto spec_res =
-        parse_warp_meta_impl(wf.header().arch_id, *meta_res.value,
-                             MetaFootprintBytes{
-                                 .dense = (dense_sec != nullptr) ? dense_sec->size : 0ULL,
-                                 .embed = (emb_sec != nullptr) ? emb_sec->size : 0ULL,
-                                 .lm_head = (lm_sec != nullptr) ? lm_sec->size : 0ULL,
-                                 .readout = (ro_sec != nullptr) ? ro_sec->size : 0ULL,
-                                 .experts = (exp_sec != nullptr) ? exp_sec->size : 0ULL,
-                                 .drafter_mtp = (drafter_sec != nullptr) ? drafter_sec->size : 0ULL,
-                                 .vision = (vision_sec != nullptr) ? vision_sec->size : 0ULL,
-                             });
+    const SectionEntry* unified_sec = wf.find_section(kSectionGemma4Unified);
+    auto spec_res = parse_warp_meta_impl(
+        wf.header().arch_id, *meta_res.value,
+        MetaFootprintBytes{
+            .dense = (dense_sec != nullptr) ? dense_sec->size : 0ULL,
+            .embed = (emb_sec != nullptr) ? emb_sec->size : 0ULL,
+            .lm_head = (lm_sec != nullptr) ? lm_sec->size : 0ULL,
+            .readout = (ro_sec != nullptr) ? ro_sec->size : 0ULL,
+            .experts = (exp_sec != nullptr) ? exp_sec->size : 0ULL,
+            .drafter_mtp = (drafter_sec != nullptr) ? drafter_sec->size : 0ULL,
+            .vision = (vision_sec != nullptr) ? vision_sec->size : 0ULL,
+            .unified_media = (unified_sec != nullptr) ? unified_sec->size : 0ULL,
+        });
     if (!spec_res.ok()) {
         return spec_res;
     }
@@ -2194,6 +2234,8 @@ ModelFootprintSpec ModelFootprintSpec::from_c(const warp_feasibility_model_spec_
     out.vram_drafter_bytes = spec.vram_drafter_bytes;
     out.vision.bytes = spec.vision_bytes;
     out.vision.encoder_borrow_pages = spec.vision_encoder_borrow_pages;
+    out.vision.always_resident = (spec.media_flags & WARP_MEDIA_SPEC_ALWAYS_RESIDENT) != 0U;
+    out.vision.has_audio = (spec.media_flags & WARP_MEDIA_SPEC_HAS_AUDIO) != 0U;
     return out;
 }
 
@@ -2238,6 +2280,13 @@ warp_feasibility_model_spec_t ModelFootprintSpec::to_c() const noexcept {
     out.vram_drafter_bytes = vram_drafter_bytes;
     out.vision_bytes = vision.bytes;
     out.vision_encoder_borrow_pages = vision.encoder_borrow_pages;
+    out.media_flags = WARP_MEDIA_SPEC_NONE;
+    if (vision.always_resident) {
+        out.media_flags |= WARP_MEDIA_SPEC_ALWAYS_RESIDENT;
+    }
+    if (vision.has_audio) {
+        out.media_flags |= WARP_MEDIA_SPEC_HAS_AUDIO;
+    }
     return out;
 }
 
@@ -2538,6 +2587,9 @@ warp_profile_t MemoryGovernorCore::resolve_profile(const ModelFootprintSpec& spe
     if (!checked_add_u64(fixed_weights, spec.moe.vram_experts_bytes, weights)) {
         return WARP_PROFILE_HYBRID_ELASTIC;
     }
+    if (spec.vision.always_resident && !checked_add_u64(weights, spec.vision.bytes, weights)) {
+        return WARP_PROFILE_HYBRID_ELASTIC;
+    }
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(model_flags);
     const uint64_t mmu = pinned_mmu_vram_overhead_bytes(pinned_embed);
     uint64_t gdn_bytes = 0ULL;
@@ -2625,8 +2677,11 @@ warp_feasibility_t MemoryGovernorCore::evaluate_feasibility(const ModelFootprint
 
     const Result<warp_vision_mode_t> vis_res = resolve_vision_mode(spec, budget, req);
     if (!vis_res.ok()) {
+        const warp_vision_mode_t rec_mode =
+            (spec.vision.bytes > 0ULL && spec.vision.always_resident) ? WARP_VISION_MODE_VRAM
+                                                                      : WARP_VISION_MODE_DISABLED;
         return make_policy_infeasible(spec, budget, req, WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE,
-                                      req.resolved_codec, WARP_VISION_MODE_DISABLED);
+                                      req.resolved_codec, rec_mode);
     }
     req.resolved_vision_mode = *vis_res.value;
 

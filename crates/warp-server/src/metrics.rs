@@ -381,6 +381,18 @@ fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
         "counter",
         m.encoder_borrow_time_us,
     );
+    write_metric_u64(
+        out,
+        "warp_engine_audio_clips_total",
+        "counter",
+        m.audio_clips_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_audio_encode_time_us_total",
+        "counter",
+        m.audio_encode_time_us,
+    );
 }
 
 fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
@@ -565,6 +577,16 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
             out,
             "warp_model_has_vision{{model=\"{label}\"}} {}",
             u8::from(model.has_vision)
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_has_audio gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_has_audio{{model=\"{label}\"}} {}",
+            u8::from(model.has_audio)
         );
     }
 

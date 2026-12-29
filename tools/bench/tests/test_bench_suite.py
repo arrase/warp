@@ -2331,3 +2331,132 @@ def test_text_only_gemma4_26b_skips_vision_by_default_and_rejects_explicit_visio
         assert rc_bad == 1
         assert "matched no provided --warp-file with a 'vision' section" in capsys.readouterr().err
         assert not [cmd for cmd in recorded_bad if Path(cmd[0]).name == "warp-bench"]
+
+
+def test_unified_embedder_suite_gemma4_12b_and_no_collision_with_26b_vision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gemma4_12b_mm = write_fake_warp(
+        tmp_path / "gemma4_12b_mm.warp",
+        b'{"model_id":"gemma4:12b-it-qat"}',
+        extra_sections=[("gemma4_unified", b"unified")],
+    )
+    gemma4_12b_text = write_fake_warp(
+        tmp_path / "gemma4_12b_text.warp",
+        b'{"model_id":"gemma4:12b-it-qat"}',
+    )
+    gemma4_26b_mm = write_fake_warp(
+        tmp_path / "gemma4_26b_mm.warp",
+        b'{"model_id":"gemma4:26b-a4b-it-qat"}',
+        extra_sections=[("vision", b"vit")],
+    )
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+
+    assert bench_suite._read_warp_header_info(gemma4_12b_mm) == (
+        "gemma4:12b-it-qat",
+        frozenset({"gemma4_unified"}),
+    )
+    assert bench_suite._read_warp_header_info(gemma4_26b_mm) == (
+        "gemma4:26b-a4b-it-qat",
+        frozenset({"vision"}),
+    )
+    assert bench_suite._read_warp_header_info(gemma4_12b_text) == (
+        "gemma4:12b-it-qat",
+        frozenset(),
+    )
+    assert parse_suites_filter("unified_embedder,vision") == {"unified_embedder", "vision"}
+
+    # Multi-model update with both 12b (gemma4_unified) and 26b (vision) writes disjoint baselines.
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(gemma4_12b_mm),
+            "--warp-file",
+            str(gemma4_26b_mm),
+            "--suites",
+            "unified_embedder,vision",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    assert (baselines_dir / "l1_unified_embedder.json").is_file()
+    assert (baselines_dir / "l1_vision.json").is_file()
+
+    bench_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    suite_to_file = {cmd[cmd.index("--suite") + 1]: cmd[cmd.index("--file") + 1] for cmd in bench_cmds}
+    assert suite_to_file == {
+        "unified_embedder": str(gemma4_12b_mm),
+        "vision": str(gemma4_26b_mm),
+    }
+
+    # Check runs both suites against their distinct baseline JSON files.
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(gemma4_12b_mm),
+            "--warp-file",
+            str(gemma4_26b_mm),
+            "--suites",
+            "unified_embedder,vision",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    chk_out = capsys.readouterr().out
+    assert "RUN l1_unified_embedder" in chk_out
+    assert "RUN l1_vision" in chk_out
+
+    # Explicit --suites unified_embedder rejects text-only 12b and 26b-only inputs.
+    for bad_warp in (gemma4_12b_text, gemma4_26b_mm):
+        recorded_bad: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_bad))
+        rc_bad = main(
+            [
+                "check",
+                "--warp-file",
+                str(bad_warp),
+                "--suites",
+                "unified_embedder",
+                "--build",
+                str(tmp_path / "build"),
+                "--benchmarks-dir",
+                str(benchmarks_dir),
+            ]
+        )
+        assert rc_bad == 1
+        assert "matched no provided --warp-file with a 'gemma4_unified' section" in capsys.readouterr().err
+        assert not [cmd for cmd in recorded_bad if Path(cmd[0]).name == "warp-bench"]
+
+    # Default check (suites=None) skips l1_unified_embedder cleanly on text-only 12b.
+    recorded_skip: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_skip))
+    rc_skip = main(
+        [
+            "update",
+            "--warp-file",
+            str(gemma4_12b_text),
+            "--skip-l2",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(tmp_path / "benchmarks_text_only"),
+        ]
+    )
+    assert rc_skip == 0
+    assert "[bench_suite] SKIP l1_unified_embedder" in capsys.readouterr().out
+    assert not (tmp_path / "benchmarks_text_only" / "baselines" / "rtx5060ti_16g" / "l1_unified_embedder.json").exists()

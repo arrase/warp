@@ -751,8 +751,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
     failures += check_cond("feasibility_size_176", sizeof(warp_feasibility_t) == 176U);
     failures += check_cond("model_config_size_72", sizeof(warp_model_config_t) == 72U);
     failures += check_cond("model_load_result_size_264", sizeof(warp_model_load_result_t) == 264U);
-    failures += check_cond("model_info_size_344", sizeof(warp_model_info_t) == 344U);
-    failures += check_cond("engine_metrics_size_400", sizeof(warp_engine_metrics_t) == 400U);
+    failures += check_cond("model_info_size_352", sizeof(warp_model_info_t) == 352U);
+    failures += check_cond("engine_metrics_size_416", sizeof(warp_engine_metrics_t) == 416U);
 
     failures += check_cond("feasibility_off_vram_moe_budget",
                            offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
@@ -810,6 +810,10 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_model_info_t, vram_vision_bytes) == 328U);
     failures += check_cond("model_info_off_pinned_vision",
                            offsetof(warp_model_info_t, pinned_vision_bytes) == 336U);
+    failures +=
+        check_cond("model_info_off_has_audio", offsetof(warp_model_info_t, has_audio) == 344U);
+    failures += check_cond("model_info_off_reserved_v19",
+                           offsetof(warp_model_info_t, reserved_v19) == 348U);
     failures += check_cond("engine_metrics_off_vram_scratch",
                            offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
     failures += check_cond("engine_metrics_off_refused_capacity",
@@ -840,6 +844,10 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_engine_metrics_t, encoder_borrow_count) == 384U);
     failures += check_cond("engine_metrics_off_encoder_borrow_us",
                            offsetof(warp_engine_metrics_t, encoder_borrow_time_us) == 392U);
+    failures += check_cond("engine_metrics_off_audio_clips_total",
+                           offsetof(warp_engine_metrics_t, audio_clips_total) == 400U);
+    failures += check_cond("engine_metrics_off_audio_encode_us",
+                           offsetof(warp_engine_metrics_t, audio_encode_time_us) == 408U);
 
     /* Verify every evolved field is accessible under strict ISO C99. */
     {
@@ -886,13 +894,16 @@ static int test_phase13_struct_layouts_and_enums(void) {
         info.vram_moe_bytes = 65536ULL;
         info.moe_hot_experts = 96U;
         info.moe_total_experts = 128U;
+        info.has_audio = 1U;
+        info.reserved_v19 = 0U;
         failures += check_cond(
             "model_info_fields_c99",
             info.vram_kv_budget_bytes == 1024ULL && info.vram_gdn_bytes == 2048ULL &&
                 info.vram_graphs_bytes == 4096ULL && info.vram_mmu_overhead_bytes == 8192ULL &&
                 info.pinned_driver_ram_overhead_bytes == 16384ULL &&
                 info.host_parked_bytes == 32768ULL && info.vram_moe_bytes == 65536ULL &&
-                info.moe_hot_experts == 96U && info.moe_total_experts == 128U);
+                info.moe_hot_experts == 96U && info.moe_total_experts == 128U &&
+                info.has_audio == 1U && info.reserved_v19 == 0U);
 
         (void)memset(&m, 0, sizeof(m));
         m.struct_size = (uint32_t)sizeof(m);
@@ -916,6 +927,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
         m.moe_gpu_time_us = 18ULL;
         m.moe_cpu_time_us = 19ULL;
         m.moe_cold_experts_total = 20ULL;
+        m.audio_clips_total = 21ULL;
+        m.audio_encode_time_us = 22ULL;
         failures += check_cond(
             "engine_metrics_fields_c99",
             m.vram_scratch_bytes == 1ULL && m.vram_cuda_graphs_reserved_bytes == 2ULL &&
@@ -927,7 +940,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
                 m.spec_draft_tokens_total == 13ULL && m.spec_accepted_tokens_total == 14ULL &&
                 m.spec_verify_steps_total == 15ULL && m.spec_suffix_hits_total == 16ULL &&
                 m.spec_drafter_time_us == 17ULL && m.moe_gpu_time_us == 18ULL &&
-                m.moe_cpu_time_us == 19ULL && m.moe_cold_experts_total == 20ULL);
+                m.moe_cpu_time_us == 19ULL && m.moe_cold_experts_total == 20ULL &&
+                m.audio_clips_total == 21ULL && m.audio_encode_time_us == 22ULL);
 
         {
             warp_media_payload_header_t mhdr;

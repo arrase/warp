@@ -524,8 +524,9 @@ TEST(MemoryGovernorGpuTest, LiveV02CoexistenceAndByteExactReconciliation) {
 
     warp_feasibility_budget_t coexist_budget = base_feas_budget;
     coexist_budget.vram_occupied_by_other_models_bytes =
-        gemma_feas.vram_weights_bytes + gemma_feas.vram_kv_budget_bytes +
-        gemma_feas.vram_gdn_bytes + gemma_feas.vram_mmu_overhead_bytes;
+        gemma_feas.vram_weights_bytes + gemma_feas.vram_vision_bytes +
+        gemma_feas.vram_kv_budget_bytes + gemma_feas.vram_gdn_bytes +
+        gemma_feas.vram_mmu_overhead_bytes;
     coexist_budget.host_pinned_used_bytes =
         gemma_feas.pinned_ram_bytes + gemma_feas.pinned_driver_ram_overhead_bytes;
     coexist_budget.host_ram_used_by_models_bytes =
@@ -648,7 +649,8 @@ TEST(MemoryGovernorGpuTest, LiveV02CoexistenceAndByteExactReconciliation) {
     EXPECT_EQ(m_live.vram_weights_bytes, g_info->vram_weights_bytes + p_info->vram_weights_bytes);
     EXPECT_EQ(m_live.vram_kv_bytes, g_info->vram_kv_bytes + p_info->vram_kv_bytes);
     EXPECT_EQ(m_live.vram_reservoir_used_bytes,
-              m_live.vram_scratch_bytes + m_live.vram_weights_bytes + m_live.vram_kv_bytes);
+              m_live.vram_scratch_bytes + m_live.vram_weights_bytes + g_info->vram_vision_bytes +
+                  m_live.vram_kv_bytes);
     EXPECT_EQ(m_live.pinned_ram_current_bytes, m_empty.pinned_ram_current_bytes +
                                                    g_info->pinned_ram_bytes +
                                                    p_info->pinned_ram_bytes);
@@ -689,7 +691,8 @@ TEST(MemoryGovernorGpuTest, LiveV02CoexistenceAndByteExactReconciliation) {
     EXPECT_EQ(m_parked.vram_mmu_overhead_bytes, m_live.vram_mmu_overhead_bytes);
     EXPECT_EQ(m_parked.pinned_driver_ram_overhead_bytes, m_live.pinned_driver_ram_overhead_bytes);
     EXPECT_EQ(m_parked.vram_reservoir_used_bytes,
-              m_parked.vram_scratch_bytes + g_info->vram_weights_bytes + m_parked.vram_kv_bytes);
+              m_parked.vram_scratch_bytes + g_info->vram_weights_bytes + g_info->vram_vision_bytes +
+                  m_parked.vram_kv_bytes);
     EXPECT_EQ(m_parked.vram_reservoir_free_bytes,
               m_live.vram_reservoir_free_bytes + pplx_feas.vram_weights_bytes);
     EXPECT_EQ(m_parked.vram_reservoir_used_bytes + m_parked.vram_reservoir_free_bytes,
@@ -786,7 +789,8 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         ASSERT_NE(pinfo, nullptr);
         const warp_engine_metrics_t m_parked = query_metrics(eng);
 
-        const uint64_t expected_parked_bytes = tc.expected_base_weights_bytes;
+        const uint64_t expected_parked_bytes =
+            tc.expected_base_weights_bytes + lres.vram_vision_bytes;
         const uint64_t expected_mlock = (pinfo->is_mlocked != 0U) ? expected_parked_bytes : 0ULL;
         EXPECT_EQ(pinfo->residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
         EXPECT_EQ(pinfo->vram_weights_bytes, 0ULL);
@@ -802,9 +806,9 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         EXPECT_EQ(m_parked.kv_global_live_blocks, 0ULL);
         EXPECT_EQ(m_parked.vram_cuda_graphs_reserved_bytes, 0ULL);
         EXPECT_EQ(m_parked.vram_reservoir_used_bytes, m_before.vram_reservoir_used_bytes);
-        EXPECT_EQ(m_parked.vram_reservoir_free_bytes, m_active.vram_reservoir_free_bytes +
-                                                          expected_weights_bytes +
-                                                          m_active.vram_kv_bytes);
+        EXPECT_EQ(m_parked.vram_reservoir_free_bytes,
+                  m_active.vram_reservoir_free_bytes + expected_weights_bytes +
+                      lres.vram_vision_bytes + m_active.vram_kv_bytes);
         EXPECT_EQ(m_parked.vram_reservoir_used_bytes + m_parked.vram_reservoir_free_bytes,
                   res_total_active);
         EXPECT_EQ(m_parked.pinned_ram_current_bytes, m_active.pinned_ram_current_bytes);
@@ -828,10 +832,12 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         EXPECT_EQ(m_unparked.vram_weights_bytes, expected_weights_bytes);
         EXPECT_EQ(m_unparked.vram_kv_bytes, 0ULL);
         EXPECT_EQ(m_unparked.vram_cuda_graphs_reserved_bytes, 0ULL);
-        EXPECT_EQ(m_unparked.vram_reservoir_used_bytes,
-                  m_before.vram_reservoir_used_bytes + expected_weights_bytes);
-        EXPECT_EQ(m_unparked.vram_reservoir_free_bytes,
-                  m_parked.vram_reservoir_free_bytes - expected_weights_bytes);
+        EXPECT_EQ(m_unparked.vram_reservoir_used_bytes, m_before.vram_reservoir_used_bytes +
+                                                            expected_weights_bytes +
+                                                            lres.vram_vision_bytes);
+        EXPECT_EQ(m_unparked.vram_reservoir_free_bytes, m_parked.vram_reservoir_free_bytes -
+                                                            expected_weights_bytes -
+                                                            lres.vram_vision_bytes);
         EXPECT_EQ(m_unparked.vram_reservoir_used_bytes + m_unparked.vram_reservoir_free_bytes,
                   res_total_active);
 
@@ -1582,9 +1588,9 @@ TEST(MemoryGovernorGpuTest, HotReconfigurationUnderConcurrentLoadAndOomRollback)
 
         const warp_engine_metrics_t m_rb_after = query_metrics(rb_eng);
         EXPECT_EQ(m_rb_after.vram_weights_bytes, m_rb_before.vram_weights_bytes);
-        EXPECT_EQ(m_rb_after.vram_reservoir_used_bytes, m_rb_after.vram_scratch_bytes +
-                                                            m_rb_after.vram_weights_bytes +
-                                                            m_rb_after.vram_kv_bytes);
+        EXPECT_EQ(m_rb_after.vram_reservoir_used_bytes,
+                  m_rb_after.vram_scratch_bytes + m_rb_after.vram_weights_bytes +
+                      rb_info_after->vram_vision_bytes + m_rb_after.vram_kv_bytes);
 
         const std::vector<int32_t> rb_post_tokens =
             run_greedy_generate(rb_eng, rb_fx.event_fd, "gemma4-rb", 1104ULL, kShortGenPrompt, 6U);

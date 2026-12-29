@@ -20,6 +20,10 @@ extern "C" {
 #define WARP_SPEC_MASK_ENABLED (1U << 0U)
 #define WARP_SPEC_MASK_SUFFIX_ONLY (1U << 1U)
 
+#define WARP_MEDIA_SPEC_NONE 0U
+#define WARP_MEDIA_SPEC_ALWAYS_RESIDENT (1U << 0U)
+#define WARP_MEDIA_SPEC_HAS_AUDIO (1U << 1U)
+
 typedef struct warp_feasibility_model_spec_t {
     uint32_t struct_size;
     uint32_t arch_id;                    /* WarpArchId discriminator; 0 if synthetic/custom */
@@ -58,7 +62,7 @@ typedef struct warp_feasibility_model_spec_t {
     uint64_t vram_drafter_bytes;
     uint64_t vision_bytes;
     uint32_t vision_encoder_borrow_pages;
-    uint32_t reserved_v17;
+    uint32_t media_flags; /* Bitmask of WARP_MEDIA_SPEC_* */
 } warp_feasibility_model_spec_t;
 
 typedef struct warp_feasibility_budget_t {

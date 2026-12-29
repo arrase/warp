@@ -16,12 +16,13 @@ use http::{HeaderName, HeaderValue, StatusCode, header};
 use pin_project_lite::pin_project;
 use tokio::sync::OwnedSemaphorePermit;
 use warp_ffi::sys;
+use warp_media_audio::AudioProfile;
 use warp_media_image::ImageProfile;
 use warp_parsers::ParsedDelta;
 use warp_parsers::gemma4::{Gemma4ParserConfig, Gemma4StreamParser};
 use warp_security::{ApiError, ErrorEnvelope, map_body_or_json_rejection};
 use warp_tokenizer::TokenizerError;
-use warp_tokenizer::gemma4::{ChatMessage, MessageContent, PromptSegment, RenderedPrompt};
+use warp_tokenizer::gemma4::{PromptSegment, RenderedPrompt};
 
 use crate::dto::{
     ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
@@ -56,6 +57,61 @@ pub async fn chat_completions(
     }
 }
 
+fn resolve_media_profiles(
+    model: &dyn ModelHandle,
+    image_count: usize,
+    audio_count: usize,
+) -> Result<(Option<ImageProfile>, Option<AudioProfile>), ApiError> {
+    let vision_profile = if image_count > 0 {
+        let Some(&profile) = model.vision_profile() else {
+            return Err(ApiError::bad_request_param(
+                "model does not support image inputs",
+                "messages",
+                "vision_not_supported",
+            ));
+        };
+        Some(profile)
+    } else {
+        None
+    };
+
+    let audio_profile = if audio_count > 0 {
+        let Some(profile) = model.audio_profile() else {
+            return Err(ApiError::audio_not_supported(
+                "model does not support audio inputs",
+            ));
+        };
+        Some(profile)
+    } else {
+        None
+    };
+
+    if image_count > 0 || audio_count > 0 {
+        media::validate_media_item_count(image_count, audio_count)?;
+    }
+
+    Ok((vision_profile, audio_profile))
+}
+
+fn validate_logit_bias_ids(
+    biases: &[sys::warp_logit_bias_t],
+    vocab_size: usize,
+) -> Result<(), ApiError> {
+    for entry in biases {
+        if entry.token_id < 0 || (entry.token_id as usize) >= vocab_size {
+            return Err(ApiError::bad_request_param(
+                format!(
+                    "logit_bias token id {} out of range [0, {vocab_size})",
+                    entry.token_id
+                ),
+                "logit_bias",
+                "invalid_value",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn handle_chat_completions(
     state: Arc<AppState>,
     body: Result<Bytes, BytesRejection>,
@@ -69,7 +125,8 @@ async fn handle_chat_completions(
 
     // 1. Validate DTO and look up model before admission or GPU work.
     let validated = req.validate()?;
-    let image_count = count_image_parts(&req.messages);
+    let image_count = req.count_image_parts();
+    let audio_count = req.count_audio_parts();
     let model = state
         .backend
         .get_chat_model(&req.model)
@@ -87,33 +144,9 @@ async fn handle_chat_completions(
             ),
         })?;
 
-    let vision_profile = if image_count > 0 {
-        let Some(&profile) = model.vision_profile() else {
-            return Err(ApiError::bad_request_param(
-                "model does not support image inputs",
-                "messages",
-                "vision_not_supported",
-            ));
-        };
-        media::validate_image_count(image_count)?;
-        Some(profile)
-    } else {
-        None
-    };
-
-    let vocab_size = model.vocab_size();
-    for entry in &validated.user_logit_biases {
-        if entry.token_id < 0 || (entry.token_id as usize) >= vocab_size {
-            return Err(ApiError::bad_request_param(
-                format!(
-                    "logit_bias token id {} out of range [0, {vocab_size})",
-                    entry.token_id
-                ),
-                "logit_bias",
-                "invalid_value",
-            ));
-        }
-    }
+    let (vision_profile, audio_profile) =
+        resolve_media_profiles(model.as_ref(), image_count, audio_count)?;
+    validate_logit_bias_ids(&validated.user_logit_biases, model.vocab_size())?;
 
     // 2. Admission permit (immediate 503 capacity_exceeded when full).
     let permit = state
@@ -143,29 +176,27 @@ async fn handle_chat_completions(
             Some(warp_tokenizer::gemma4::ToolChoice::None)
         );
 
-    let (prepared, media_items) = match vision_profile {
-        None => {
-            let model_for_pool = Arc::clone(&model);
-            let prepared = state
-                .tokenizer_pool
-                .run(approx_bytes, force_pool, move |is_cancelled| {
-                    model_for_pool.prepare_request(&prepare_input, is_cancelled)
-                })
-                .await
-                .map_err(map_tokenizer_error)?;
-            (prepared, Vec::new())
-        }
-        Some(profile) => {
-            prepare_multimodal_request(
-                &state,
-                &model,
-                prepare_input,
-                profile,
-                approx_bytes,
-                force_pool,
-            )
-            .await?
-        }
+    let (prepared, media_items) = if vision_profile.is_none() && audio_profile.is_none() {
+        let model_for_pool = Arc::clone(&model);
+        let prepared = state
+            .tokenizer_pool
+            .run(approx_bytes, force_pool, move |is_cancelled| {
+                model_for_pool.prepare_request(&prepare_input, is_cancelled)
+            })
+            .await
+            .map_err(map_tokenizer_error)?;
+        (prepared, Vec::new())
+    } else {
+        prepare_multimodal_request(
+            &state,
+            &model,
+            prepare_input,
+            vision_profile,
+            audio_profile,
+            approx_bytes,
+            force_pool,
+        )
+        .await?
     };
 
     if prepared.prompt_tokens.is_empty() {
@@ -334,12 +365,13 @@ async fn prepare_multimodal_request(
     state: &AppState,
     model: &Arc<dyn ModelHandle>,
     mut prepare_input: PrepareInput,
-    vision_profile: ImageProfile,
+    vision_profile: Option<ImageProfile>,
+    audio_profile: Option<AudioProfile>,
     approx_bytes: usize,
     force_pool: bool,
 ) -> Result<(PreparedPrompt, Vec<StagedMediaInput>), ApiError> {
     // Move potentially large Base64 messages into render_input so they are freed immediately
-    // after template rendering, before Base64 decoding allocates raw image buffers.
+    // after template rendering, before Base64 decoding allocates raw media buffers.
     let render_input = PrepareInput {
         messages: std::mem::take(&mut prepare_input.messages),
         tools: prepare_input.tools.clone(),
@@ -360,12 +392,26 @@ async fn prepare_multimodal_request(
         .map_err(map_tokenizer_error)?;
 
     let image_urls = std::mem::take(&mut rendered.image_urls);
-    let processed_images =
-        media::preprocess_inline_image_urls(&state.media_pool, image_urls, vision_profile).await?;
+    let audio_inputs = std::mem::take(&mut rendered.audio_inputs);
+    let processed = media::preprocess_inline_multimodal(
+        &state.media_pool,
+        image_urls,
+        audio_inputs,
+        vision_profile,
+        audio_profile,
+        model.hidden_size(),
+    )
+    .await?;
 
-    let soft_counts: Vec<u32> = processed_images
+    let image_soft_counts: Vec<u32> = processed
+        .images
         .iter()
         .map(|img| img.meta.soft_tokens)
+        .collect();
+    let audio_soft_counts: Vec<u32> = processed
+        .audios
+        .iter()
+        .map(|aud| aud.meta.soft_tokens)
         .collect();
     let text_approx_bytes = rendered_text_approx_bytes(&rendered);
 
@@ -376,40 +422,47 @@ async fn prepare_multimodal_request(
             model_for_finalize.finalize_multimodal_prompt(
                 &prepare_input,
                 &rendered,
-                &soft_counts,
+                &image_soft_counts,
+                &audio_soft_counts,
                 is_cancelled,
             )
         })
         .await
         .map_err(map_tokenizer_error)?;
 
-    if prepared.image_spans.len() != processed_images.len() {
+    if prepared.image_spans.len() != processed.images.len() {
         return Err(ApiError::internal(format!(
-            "multimodal span count mismatch: {} spans for {} images",
+            "multimodal image span count mismatch: {} spans for {} images",
             prepared.image_spans.len(),
-            processed_images.len()
+            processed.images.len()
+        )));
+    }
+    if prepared.audio_spans.len() != processed.audios.len() {
+        return Err(ApiError::internal(format!(
+            "multimodal audio span count mismatch: {} spans for {} audio clips",
+            prepared.audio_spans.len(),
+            processed.audios.len()
         )));
     }
 
-    let media_items = processed_images
+    let mut media_items = Vec::with_capacity(processed.images.len() + processed.audios.len());
+    for (image, span) in processed
+        .images
         .into_iter()
         .zip(prepared.image_spans.iter().copied())
-        .map(|(image, span)| StagedMediaInput { image, span })
-        .collect();
+    {
+        media_items.push(StagedMediaInput::image(image, span));
+    }
+    for (audio, span) in processed
+        .audios
+        .into_iter()
+        .zip(prepared.audio_spans.iter().copied())
+    {
+        media_items.push(StagedMediaInput::audio(audio, span));
+    }
+    media_items.sort_unstable_by_key(|item| item.span.token_offset);
 
     Ok((prepared, media_items))
-}
-
-fn count_image_parts(messages: &[ChatMessage]) -> usize {
-    messages
-        .iter()
-        .filter_map(|msg| match &msg.content {
-            Some(MessageContent::Parts(parts)) => Some(parts),
-            _ => None,
-        })
-        .flatten()
-        .filter(|part| part.kind == "image_url")
-        .count()
 }
 
 fn rendered_text_approx_bytes(rendered: &RenderedPrompt) -> usize {
