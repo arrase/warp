@@ -25,7 +25,7 @@ BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
 DEFAULT_IMAGE_DSP_BIN = REPO_ROOT / "target" / "release" / "bench_image_dsp"
 DEFAULT_AUDIO_DSP_BIN = REPO_ROOT / "target" / "release" / "bench_audio_dsp"
-MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu")
+MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "qwen4_prims")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 
 
@@ -76,6 +76,10 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         l2_baseline="l2_embeddinggemma_2.json",
         l3_baseline="l3_embeddinggemma_2.json",
         include_gemm_ref=False,
+    ),
+    "qwen4:35b-a3b": ModelBenchSpec(
+        slug="qwen4_35b_a3b",
+        include_gemm_ref=True,
     ),
 }
 _MODEL_ID_ALIASES: dict[str, str] = {

@@ -328,6 +328,26 @@ static int test_engine_and_model_contracts(void) {
                                  warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
+        bad.ple_placement = (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM + 1U;
+        failures += check_status("model_load_bad_ple_placement",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.reserved_ple = 1U;
+        failures += check_status("model_load_nonzero_reserved_ple",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.ple_placement = (uint32_t)WARP_PLE_PLACEMENT_NVME_IOURING;
+        failures += check_status("model_load_valid_ple_iouring_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.ple_placement = (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM;
+        failures += check_status("model_load_valid_ple_host_ram_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
         bad.flags = (1U << 30U);
         failures += check_status("model_load_bad_flags", warp_model_load(NULL, &bad, &valid_res),
                                  WARP_ERR_INVALID_ARG);
@@ -800,6 +820,11 @@ static int test_phase13_struct_layouts_and_enums(void) {
     failures +=
         check_cond("enum_audio_mode_encoder_2", (uint32_t)WARP_AUDIO_MODE_ENCODER_REGION == 2U);
     failures += check_cond("enum_audio_mode_disabled_3", (uint32_t)WARP_AUDIO_MODE_DISABLED == 3U);
+    failures += check_cond("enum_ple_placement_auto_0", (uint32_t)WARP_PLE_PLACEMENT_AUTO == 0U);
+    failures +=
+        check_cond("enum_ple_placement_nvme_1", (uint32_t)WARP_PLE_PLACEMENT_NVME_IOURING == 1U);
+    failures +=
+        check_cond("enum_ple_placement_host_ram_2", (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM == 2U);
     failures += check_cond("enum_media_image_rgb8_1", (uint32_t)WARP_MEDIA_IMAGE_RGB8 == 1U);
     failures += check_cond("enum_media_audio_pcm16k_2", (uint32_t)WARP_MEDIA_AUDIO_PCM16K == 2U);
     failures += check_cond("enum_media_audio_mel128_3", (uint32_t)WARP_MEDIA_AUDIO_MEL128 == 3U);
@@ -808,6 +833,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE == 8U);
     failures += check_cond("enum_infeasible_audio_9",
                            (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE == 9U);
+    failures += check_cond("enum_infeasible_ple_10",
+                           (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT == 10U);
     failures += check_cond("enum_task_embed_3", (uint32_t)WARP_TASK_EMBED == 3U);
     failures += check_cond("enum_event_embed_5", (uint32_t)WARP_EVENT_EMBED == 5U);
     failures += check_cond("media_magic", WARP_MEDIA_PAYLOAD_MAGIC == 0x574D4544U);
@@ -826,10 +853,10 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_media_item_desc_t, byte_offset) == 24U);
     failures += check_cond("media_item_off_content_hash_hi",
                            offsetof(warp_media_item_desc_t, content_hash_hi) == 48U);
-    failures += check_cond("feasibility_size_192", sizeof(warp_feasibility_t) == 192U);
-    failures += check_cond("model_config_size_72", sizeof(warp_model_config_t) == 72U);
-    failures += check_cond("model_load_result_size_296", sizeof(warp_model_load_result_t) == 296U);
-    failures += check_cond("model_info_size_376", sizeof(warp_model_info_t) == 376U);
+    failures += check_cond("feasibility_size_208", sizeof(warp_feasibility_t) == 208U);
+    failures += check_cond("model_config_size_80", sizeof(warp_model_config_t) == 80U);
+    failures += check_cond("model_load_result_size_328", sizeof(warp_model_load_result_t) == 328U);
+    failures += check_cond("model_info_size_392", sizeof(warp_model_info_t) == 392U);
     failures += check_cond("engine_metrics_size_480", sizeof(warp_engine_metrics_t) == 480U);
 
     failures += check_cond("feasibility_off_vram_moe_budget",
@@ -846,6 +873,12 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_feasibility_t, vram_audio_bytes) == 176U);
     failures += check_cond("feasibility_off_pinned_audio",
                            offsetof(warp_feasibility_t, pinned_audio_bytes) == 184U);
+    failures += check_cond("feasibility_off_rec_ple_placement",
+                           offsetof(warp_feasibility_t, recommended_ple_placement) == 192U);
+    failures += check_cond("feasibility_off_reserved_ple",
+                           offsetof(warp_feasibility_t, reserved_ple) == 196U);
+    failures += check_cond("feasibility_off_host_ple_bytes",
+                           offsetof(warp_feasibility_t, host_ple_bytes) == 200U);
     failures += check_cond("model_config_off_target_residency",
                            offsetof(warp_model_config_t, target_residency) == 40U);
     failures +=
@@ -860,22 +893,32 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_model_config_t, vision_mode) == 64U);
     failures +=
         check_cond("model_config_off_audio_mode", offsetof(warp_model_config_t, audio_mode) == 68U);
+    failures += check_cond("model_config_off_ple_placement",
+                           offsetof(warp_model_config_t, ple_placement) == 72U);
+    failures += check_cond("model_config_off_reserved_ple",
+                           offsetof(warp_model_config_t, reserved_ple) == 76U);
     failures += check_cond("model_load_result_off_vram_weights",
                            offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
     failures += check_cond("model_load_result_off_feasibility",
                            offsetof(warp_model_load_result_t, feasibility) == 64U);
     failures += check_cond("model_load_result_off_vision_mode",
-                           offsetof(warp_model_load_result_t, vision_mode) == 256U);
+                           offsetof(warp_model_load_result_t, vision_mode) == 272U);
     failures += check_cond("model_load_result_off_audio_mode",
-                           offsetof(warp_model_load_result_t, audio_mode) == 260U);
+                           offsetof(warp_model_load_result_t, audio_mode) == 276U);
     failures += check_cond("model_load_result_off_vram_vision",
-                           offsetof(warp_model_load_result_t, vram_vision_bytes) == 264U);
+                           offsetof(warp_model_load_result_t, vram_vision_bytes) == 280U);
     failures += check_cond("model_load_result_off_pinned_vision",
-                           offsetof(warp_model_load_result_t, pinned_vision_bytes) == 272U);
+                           offsetof(warp_model_load_result_t, pinned_vision_bytes) == 288U);
     failures += check_cond("model_load_result_off_vram_audio",
-                           offsetof(warp_model_load_result_t, vram_audio_bytes) == 280U);
+                           offsetof(warp_model_load_result_t, vram_audio_bytes) == 296U);
     failures += check_cond("model_load_result_off_pinned_audio",
-                           offsetof(warp_model_load_result_t, pinned_audio_bytes) == 288U);
+                           offsetof(warp_model_load_result_t, pinned_audio_bytes) == 304U);
+    failures += check_cond("model_load_result_off_ple_placement",
+                           offsetof(warp_model_load_result_t, ple_placement) == 312U);
+    failures += check_cond("model_load_result_off_reserved_ple",
+                           offsetof(warp_model_load_result_t, reserved_ple) == 316U);
+    failures += check_cond("model_load_result_off_host_ple_bytes",
+                           offsetof(warp_model_load_result_t, host_ple_bytes) == 320U);
     failures +=
         check_cond("model_info_off_is_mlocked", offsetof(warp_model_info_t, is_mlocked) == 196U);
     failures += check_cond("model_info_off_vram_weights",
@@ -908,6 +951,11 @@ static int test_phase13_struct_layouts_and_enums(void) {
         check_cond("model_info_off_pipeline", offsetof(warp_model_info_t, pipeline) == 368U);
     failures += check_cond("model_info_off_embedding_dim",
                            offsetof(warp_model_info_t, embedding_dim) == 372U);
+    failures += check_cond("model_info_off_ple_placement",
+                           offsetof(warp_model_info_t, ple_placement) == 376U);
+    failures += check_cond("model_info_off_has_ple", offsetof(warp_model_info_t, has_ple) == 380U);
+    failures += check_cond("model_info_off_host_ple_bytes",
+                           offsetof(warp_model_info_t, host_ple_bytes) == 384U);
     failures += check_cond("engine_metrics_off_vram_scratch",
                            offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
     failures += check_cond("engine_metrics_off_refused_capacity",
@@ -969,8 +1017,13 @@ static int test_phase13_struct_layouts_and_enums(void) {
         (void)memset(&cfg_evolved, 0, sizeof(cfg_evolved));
         cfg_evolved.struct_size = (uint32_t)sizeof(cfg_evolved);
         cfg_evolved.moe_vram_budget_bytes = 8589934592ULL;
-        failures += check_cond("model_config_moe_field_c99",
-                               cfg_evolved.moe_vram_budget_bytes == 8589934592ULL);
+        cfg_evolved.ple_placement = (uint32_t)WARP_PLE_PLACEMENT_NVME_IOURING;
+        cfg_evolved.reserved_ple = 0U;
+        failures +=
+            check_cond("model_config_moe_field_c99",
+                       cfg_evolved.moe_vram_budget_bytes == 8589934592ULL &&
+                           cfg_evolved.ple_placement == (uint32_t)WARP_PLE_PLACEMENT_NVME_IOURING &&
+                           cfg_evolved.reserved_ple == 0U);
 
         (void)memset(&res, 0, sizeof(res));
         res.struct_size = (uint32_t)sizeof(res);
@@ -979,13 +1032,25 @@ static int test_phase13_struct_layouts_and_enums(void) {
         res.feasibility.models_to_park_count = 1U;
         res.feasibility.vram_deficit_bytes = 2097152ULL;
         res.feasibility.vram_moe_budget_bytes = 4294967296ULL;
+        res.feasibility.recommended_ple_placement = (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM;
+        res.feasibility.reserved_ple = 0U;
+        res.feasibility.host_ple_bytes = 11703119872ULL;
+        res.ple_placement = (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM;
+        res.reserved_ple = 0U;
+        res.host_ple_bytes = 11703119872ULL;
         failures += check_cond("feasibility_fields_c99",
                                res.feasibility.infeasible_reason ==
                                        (uint32_t)WARP_INFEASIBLE_PERSISTENT_SCRATCH &&
                                    res.feasibility.max_achievable_context_tokens == 16384U &&
                                    res.feasibility.models_to_park_count == 1U &&
                                    res.feasibility.vram_deficit_bytes == 2097152ULL &&
-                                   res.feasibility.vram_moe_budget_bytes == 4294967296ULL);
+                                   res.feasibility.vram_moe_budget_bytes == 4294967296ULL &&
+                                   res.feasibility.recommended_ple_placement ==
+                                       (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM &&
+                                   res.feasibility.reserved_ple == 0U &&
+                                   res.feasibility.host_ple_bytes == 11703119872ULL &&
+                                   res.ple_placement == (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM &&
+                                   res.reserved_ple == 0U && res.host_ple_bytes == 11703119872ULL);
 
         (void)memset(&info, 0, sizeof(info));
         info.struct_size = (uint32_t)sizeof(info);
@@ -1010,6 +1075,9 @@ static int test_phase13_struct_layouts_and_enums(void) {
         info.pinned_audio_bytes = 262144ULL;
         info.pipeline = (uint32_t)WARP_PIPELINE_B;
         info.embedding_dim = 768U;
+        info.ple_placement = (uint32_t)WARP_PLE_PLACEMENT_NVME_IOURING;
+        info.has_ple = 1U;
+        info.host_ple_bytes = 84942848ULL;
         failures += check_cond(
             "model_info_fields_c99",
             info.vram_kv_budget_bytes == 1024ULL && info.vram_gdn_bytes == 2048ULL &&
@@ -1019,7 +1087,9 @@ static int test_phase13_struct_layouts_and_enums(void) {
                 info.moe_hot_experts == 96U && info.moe_total_experts == 128U &&
                 info.has_audio == 1U && info.audio_mode == (uint32_t)WARP_AUDIO_MODE_VRAM &&
                 info.vram_audio_bytes == 131072ULL && info.pinned_audio_bytes == 262144ULL &&
-                info.pipeline == (uint32_t)WARP_PIPELINE_B && info.embedding_dim == 768U);
+                info.pipeline == (uint32_t)WARP_PIPELINE_B && info.embedding_dim == 768U &&
+                info.ple_placement == (uint32_t)WARP_PLE_PLACEMENT_NVME_IOURING &&
+                info.has_ple == 1U && info.host_ple_bytes == 84942848ULL);
 
         (void)memset(&m, 0, sizeof(m));
         m.struct_size = (uint32_t)sizeof(m);

@@ -130,6 +130,15 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
             .iters = opts.iters,
         });
     }
+    if (opts.suite == "qwen4_prims") {
+        return warp::run_qwen4_prims_bench(warp::Qwen4PrimsBenchOptions{
+            .file_path = opts.file_path,
+            .case_filter = opts.case_filter,
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
     return warp::run_io_bench(warp::IoBenchOptions{
         .file_path = opts.file_path,
         .device_index = opts.device_index,

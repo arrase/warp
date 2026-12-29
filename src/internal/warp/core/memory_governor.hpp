@@ -59,7 +59,9 @@ lifecycle_to_residency(ModelLifecycleState state) noexcept {
 
 [[nodiscard]] bool compute_codec_block_tokens(uint32_t kv_heads, uint32_t head_dim, bool k_eq_v,
                                               warp_kv_codec_t codec, uint32_t& out_block_tokens,
-                                              uint32_t& out_ids_per_logical) noexcept;
+                                              uint32_t& out_ids_per_logical,
+                                              uint32_t qsa_indexer_head_dim = 0U,
+                                              uint32_t qsa_indexer_compress_ratio = 0U) noexcept;
 
 enum class ArenaAccountingClass : uint8_t {
     VramFixed = 0U,
@@ -101,6 +103,8 @@ struct KvAttentionSpec {
     uint32_t global_head_dim = 0U;
     bool global_k_eq_v = false;
     uint32_t global_rotary_pairs = 0U; // 0 = global_head_dim / 2
+    uint32_t qsa_indexer_head_dim = 0U;
+    uint32_t qsa_indexer_compress_ratio = 0U;
 };
 
 struct GdnSpec {
@@ -130,6 +134,11 @@ struct AudioSpec {
     uint32_t encoder_borrow_pages = 0U;
 };
 
+struct PleSpec {
+    uint64_t table_bytes = 0ULL;
+    uint64_t iouring_ram_bytes = 0ULL;
+};
+
 struct ModelWeightBytes {
     uint64_t vram_bytes = 0ULL;
     uint64_t vram_tied_bf16_bytes = 0ULL;
@@ -153,6 +162,7 @@ struct ModelFootprintSpec {
     MoeSpec moe{};
     VisionSpec vision{};
     AudioSpec audio{};
+    PleSpec ple{};
     bool stateless_readout = false;
     bool uses_quantized_scales = false;
     uint32_t default_max_batch = 4U;
@@ -185,6 +195,7 @@ struct ModelFootprintSpec {
     [[nodiscard]] bool has_vision() const noexcept { return vision.bytes > 0ULL; }
     [[nodiscard]] bool has_independent_audio() const noexcept { return audio.bytes > 0ULL; }
     [[nodiscard]] bool has_audio() const noexcept { return audio.bytes > 0ULL || vision.has_audio; }
+    [[nodiscard]] bool has_ple() const noexcept { return ple.table_bytes > 0ULL; }
 };
 
 struct HostBudget {
@@ -193,6 +204,7 @@ struct HostBudget {
     uint64_t ram_available_bytes = 0ULL;
     uint64_t ram_used_by_models_bytes = 0ULL;
     uint64_t rlimit_memlock_remaining_bytes = 0ULL;
+    uint64_t effective_host_total_bytes = 0ULL;
 };
 
 struct BudgetSnapshot {
@@ -249,6 +261,7 @@ struct ResolvedModelConfig {
     warp_profile_t profile = WARP_PROFILE_HYBRID_ELASTIC;
     warp_vision_mode_t vision_mode = WARP_VISION_MODE_AUTO;
     warp_audio_mode_t audio_mode = WARP_AUDIO_MODE_AUTO;
+    warp_ple_placement_t ple_placement = WARP_PLE_PLACEMENT_AUTO;
     uint64_t moe_vram_budget_bytes = 0ULL;
     bool prefix_cache_enabled = true;
     bool cuda_graphs_enabled = true;
@@ -267,6 +280,7 @@ struct LoadPlanOutcome {
     uint64_t planned_pinned_vision_bytes = 0ULL;
     uint64_t planned_vram_audio_bytes = 0ULL;
     uint64_t planned_pinned_audio_bytes = 0ULL;
+    uint64_t planned_host_ple_bytes = 0ULL;
     uint64_t planned_persistent_scratch_bytes = 0ULL;
     uint64_t planned_pinned_staging_bytes = 0ULL;
     std::string error;
@@ -296,6 +310,7 @@ struct RegisteredHostStats {
     uint64_t parked_bytes = 0ULL;
     uint64_t mlocked_bytes = 0ULL;
     uint64_t ram_bytes = 0ULL;
+    uint64_t ple_bytes = 0ULL;
     bool is_mlocked = false;
 };
 

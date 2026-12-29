@@ -88,6 +88,9 @@ pub struct ModelQueryEntry {
     pub pinned_audio_bytes: u64,
     pub pipeline: u32,
     pub embedding_dim: u32,
+    pub ple_placement: u32,
+    pub has_ple: bool,
+    pub host_ple_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1868,6 +1871,9 @@ impl InferenceBackend for WarpRuntime {
                 pinned_audio_bytes: info.pinned_audio_bytes,
                 pipeline: info.pipeline,
                 embedding_dim: info.embedding_dim,
+                ple_placement: info.ple_placement,
+                has_ple: info.has_ple != 0,
+                host_ple_bytes: info.host_ple_bytes,
             })
             .collect())
     }

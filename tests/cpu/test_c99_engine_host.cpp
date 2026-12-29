@@ -6,6 +6,7 @@
 #include "warp/core/generational_handle.hpp"
 #include "warp/core/residency_manager.hpp"
 #include "warp/host_memory.hpp"
+#include "warp/ple/ple_types.hpp"
 #include "warp/sampling/phase_sampler.hpp"
 #include "warp/scheduler/llg_slot_controller.hpp"
 #include "warp/scheduler/scheduler_core.hpp"
@@ -6620,6 +6621,159 @@ TEST(C99EngineHostTest, PipeBCancelQueuedAndRunErrorPropagation) {
     EXPECT_EQ(metrics.staging_leases_live, 0ULL);
     EXPECT_EQ(metrics.output_slabs_live, 0ULL);
     EXPECT_EQ(metrics.embed_requests_total, 2ULL);
+}
+
+TEST(C99EngineHostTest, PlePlacementPropagationQueryAndReconfig) {
+    constexpr uint64_t kPleTableBytes = ple::compute_ple_section_bytes(160003584ULL);
+    const uint64_t kIoUringRamBytes = ple::compute_ple_iouring_host_ram_bytes();
+
+    auto make_ple_engine = [&](uint64_t host_total_gib, uint64_t host_avail_gib,
+                               bool model_has_ple) {
+        auto counters = std::make_shared<FakeFacadeCounters>();
+        warp_engine_options_t opts{};
+        opts.struct_size = sizeof(opts);
+        opts.spsc_ring_capacity = 64U;
+        opts.staging_pool_bytes = 4ULL * kMiB;
+
+        BudgetSnapshot b{};
+        b.gpu_tier = WARP_TIER_32G;
+        b.sm_count = 64U;
+        b.vram_total_bytes = 32ULL * kGiB;
+        b.vram_usable_bytes = 30ULL * kGiB;
+        b.va_scratch_bytes = kVaScratchBytes;
+        b.vram_reserved_runtime_overhead_bytes = 1024ULL * kMiB;
+        b.vram_allocated_runtime_overhead_bytes = 1024ULL * kMiB;
+        b.vram_budget_for_arenas_bytes = 29ULL * kGiB;
+        b.host.pinned_budget_bytes = 24ULL * kGiB;
+        b.host.ram_available_bytes = host_avail_gib * kGiB;
+        b.host.rlimit_memlock_remaining_bytes = host_avail_gib * kGiB;
+        b.host.effective_host_total_bytes = host_total_gib * kGiB;
+        b.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+
+        EngineTestHooks hooks{};
+        hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+        hooks.prober_result.max_pinned_ram_budget_bytes = 24ULL * kGiB;
+        hooks.base_budget_override = b;
+        hooks.footprint_inspector = [model_has_ple, kIoUringRamBytes](const warp_model_config_t&) {
+            ModelFootprintSpec s{};
+            s.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+            s.pipeline_kind = WARP_PIPELINE_A;
+            s.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+            s.default_priority = WARP_MODEL_PRIORITY_P1;
+            s.native_context_tokens = 32768U;
+            s.vocab_size = kFakeVocabSize;
+            s.hidden_size = 2048U;
+            s.default_max_batch = 2U;
+            s.weights.vram_bytes = 4ULL * kGiB;
+            if (model_has_ple) {
+                s.ple.table_bytes = kPleTableBytes;
+                s.ple.iouring_ram_bytes = kIoUringRamBytes;
+            }
+            return Result<ModelFootprintSpec>::success(s);
+        };
+        hooks.model_loader = [counters](const warp_model_config_t& cfg,
+                                        const scheduler::SchedulerConfig&,
+                                        const warp_prober_result_t&) {
+            return ModelLoadOutcome{
+                .facade = std::make_unique<FakePipeAFacade>(cfg.model_id, counters),
+                .classify_facade = nullptr,
+                .embed_facade = nullptr,
+                .vram_kv_budget_bytes = 0ULL,
+                .pinned_ram_bytes = 0ULL,
+                .status = WARP_OK,
+                .error = {},
+            };
+        };
+
+        warp_engine_t* raw = nullptr;
+        EXPECT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+        return UniqueEngine(raw);
+    };
+
+    // 1. Non-PLE model rejects explicit NVME_IOURING / HOST_RAM with WARP_ERR_UNSUPPORTED,
+    //    and C-ABI rejects invalid enum / nonzero reserved_ple with WARP_ERR_INVALID_ARG.
+    {
+        UniqueEngine eng = make_ple_engine(64ULL, 52ULL, /*model_has_ple=*/false);
+        ASSERT_NE(eng, nullptr);
+
+        warp_model_config_t bad_enum = make_model_cfg("no-ple");
+        bad_enum.ple_placement = 3U;
+        warp_model_load_result_t res{};
+        res.struct_size = sizeof(res);
+        EXPECT_EQ(warp_model_load(eng.get(), &bad_enum, &res), WARP_ERR_INVALID_ARG);
+
+        warp_model_config_t bad_res = make_model_cfg("no-ple");
+        bad_res.reserved_ple = 1U;
+        EXPECT_EQ(warp_model_load(eng.get(), &bad_res, &res), WARP_ERR_INVALID_ARG);
+
+        warp_model_config_t unsup = make_model_cfg("no-ple");
+        unsup.ple_placement = WARP_PLE_PLACEMENT_HOST_RAM;
+        EXPECT_EQ(warp_model_load(eng.get(), &unsup, &res), WARP_ERR_UNSUPPORTED);
+        EXPECT_EQ(res.feasibility.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT));
+    }
+
+    // 2. PLE model on 32 GiB host (< 60 GiB) AUTO -> NVME_IOURING reflected in load_result & query.
+    {
+        UniqueEngine eng = make_ple_engine(32ULL, 24ULL, /*model_has_ple=*/true);
+        ASSERT_NE(eng, nullptr);
+
+        warp_model_config_t cfg = make_model_cfg("ple-32g");
+        warp_model_load_result_t res{};
+        res.struct_size = sizeof(res);
+        ASSERT_EQ(warp_model_load(eng.get(), &cfg, &res), WARP_OK);
+        EXPECT_EQ(res.ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_NVME_IOURING));
+        EXPECT_EQ(res.host_ple_bytes, kIoUringRamBytes);
+        EXPECT_EQ(res.feasibility.recommended_ple_placement,
+                  static_cast<uint32_t>(WARP_PLE_PLACEMENT_NVME_IOURING));
+        EXPECT_EQ(res.feasibility.host_ple_bytes, kIoUringRamBytes);
+
+        warp_model_info_t info{};
+        info.struct_size = sizeof(info);
+        uint32_t count = 0U;
+        ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+        ASSERT_EQ(count, 1U);
+        EXPECT_EQ(info.has_ple, 1U);
+        EXPECT_EQ(info.ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_NVME_IOURING));
+        EXPECT_EQ(info.host_ple_bytes, kIoUringRamBytes);
+    }
+
+    // 3. PLE model on 64 GiB host (>= 60 GiB) AUTO -> HOST_RAM, hot reconfig -> NVME_IOURING.
+    {
+        UniqueEngine eng = make_ple_engine(64ULL, 52ULL, /*model_has_ple=*/true);
+        ASSERT_NE(eng, nullptr);
+
+        warp_model_config_t cfg = make_model_cfg("ple-64g");
+        warp_model_load_result_t res{};
+        res.struct_size = sizeof(res);
+        ASSERT_EQ(warp_model_load(eng.get(), &cfg, &res), WARP_OK);
+        EXPECT_EQ(res.ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_HOST_RAM));
+        EXPECT_EQ(res.host_ple_bytes, kPleTableBytes);
+
+        warp_model_info_t info{};
+        info.struct_size = sizeof(info);
+        uint32_t count = 0U;
+        ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+        ASSERT_EQ(count, 1U);
+        EXPECT_EQ(info.has_ple, 1U);
+        EXPECT_EQ(info.ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_HOST_RAM));
+        EXPECT_EQ(info.host_ple_bytes, kPleTableBytes);
+
+        warp_model_config_t reconf = cfg;
+        reconf.model_path = nullptr;
+        reconf.ple_placement = WARP_PLE_PLACEMENT_NVME_IOURING;
+        res = {};
+        res.struct_size = sizeof(res);
+        ASSERT_EQ(warp_model_load(eng.get(), &reconf, &res), WARP_OK);
+        EXPECT_EQ(res.ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_NVME_IOURING));
+        EXPECT_EQ(res.host_ple_bytes, kIoUringRamBytes);
+
+        ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+        ASSERT_EQ(count, 1U);
+        EXPECT_EQ(info.has_ple, 1U);
+        EXPECT_EQ(info.ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_NVME_IOURING));
+        EXPECT_EQ(info.host_ple_bytes, kIoUringRamBytes);
+    }
 }
 
 } // namespace

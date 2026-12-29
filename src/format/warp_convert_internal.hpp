@@ -53,12 +53,34 @@ struct ReadoutPlan {
     nlohmann::json release_manifest;
 };
 
+struct MoePerExpertNames {
+    std::string gate_src_name;
+    std::string up_src_name;
+    std::string down_src_name;
+};
+
 struct MoeLayerPlan {
     int32_t layer_index = -1;
     std::string gate_up_src_name;
     std::string down_src_name;
     DType gate_up_dtype = DType::BF16;
     DType down_dtype = DType::BF16;
+    std::vector<MoePerExpertNames>
+        per_expert_src_names{}; // NOLINT(readability-redundant-member-init) -- required by GCC -Wmissing-field-initializers on designated inits
+};
+
+struct PleShardSource {
+    std::string src_name;
+    DType dtype = DType::BF16;
+    uint64_t row_count = 0ULL;
+};
+
+struct PlePlan {
+    std::vector<PleShardSource> sources;
+    uint64_t row_count = 0ULL;
+    uint32_t row_dim = ple::kPleRowDim;
+    uint64_t section_size = 0ULL;
+    nlohmann::json ple_meta;
 };
 
 struct MoePlan {
@@ -99,6 +121,7 @@ struct LayoutPlan {
     std::optional<ReadoutPlan> readout_plan;
     std::vector<PlannedTensor> dense_plan;
     std::optional<MoePlan> moe_plan;
+    std::optional<PlePlan> ple_plan;
     std::optional<DrafterPlan> drafter_plan;
     std::optional<VisionPlan> vision_plan;
     std::optional<AudioPlan> audio_plan;
@@ -119,6 +142,7 @@ struct CommonMetaInputs {
         uint64_t embeddings = 0;
         uint64_t dense = 0;
         uint64_t experts = 0;
+        uint64_t ple = 0;
         uint64_t drafter_mtp = 0;
         uint64_t vision = 0;
         uint64_t audio = 0;
@@ -131,6 +155,7 @@ struct CommonMetaInputs {
     std::string pipeline = "A";
     std::string embed_placement = "vram";
     std::string variant_codec;
+    std::string tokenizer_format = "hf_tokenizer_json";
     nlohmann::json capabilities;
     nlohmann::json hf_config;
     nlohmann::json generation_config;
@@ -142,6 +167,7 @@ struct CommonMetaInputs {
     nlohmann::json chat_template;
     std::vector<std::byte> tokenizer_bytes;
     SectionSizes sizes{};
+    nlohmann::json ple_meta;
     nlohmann::json drafter_meta;
     nlohmann::json vision_meta;
     nlohmann::json audio_meta;
@@ -198,6 +224,11 @@ plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name
                                                      std::string_view src_prefix,
                                                      std::span<const std::string_view> suffixes,
                                                      LayoutPlan& plan, int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool>
+append_dense_i64_checked_tensor(const SafetensorsCheckpoint& ckpt, std::string_view dst_name,
+                                std::string_view src_name, std::span<const uint64_t> expected_shape,
+                                LayoutPlan& plan, int32_t layer_index = -1);
 
 [[nodiscard]] Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt,
                                                      const std::string& name,
@@ -272,6 +303,9 @@ void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
 [[nodiscard]] Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options,
                                               const SafetensorsCheckpoint& ckpt,
                                               CommonMetaInputs& meta_inputs);
+[[nodiscard]] Result<LayoutPlan> plan_qwen4(const ConvertOptions& options,
+                                            const SafetensorsCheckpoint& ckpt,
+                                            CommonMetaInputs& meta_inputs);
 [[nodiscard]] Result<LayoutPlan> plan_embedding_gemma2(const ConvertOptions& options,
                                                        const SafetensorsCheckpoint& ckpt,
                                                        CommonMetaInputs& meta_inputs);

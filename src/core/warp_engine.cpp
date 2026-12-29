@@ -117,8 +117,9 @@ compute_kv_admission_geometry(const ModelFootprintSpec& spec, uint32_t max_chunk
     if (spec.kv.global_layers > 0U) {
         uint32_t bt = 0U;
         uint32_t ids = 1U;
-        if (compute_codec_block_tokens(spec.kv.global_kv_heads, spec.kv.global_head_dim,
-                                       spec.kv.global_k_eq_v, kv_codec, bt, ids)) {
+        if (compute_codec_block_tokens(
+                spec.kv.global_kv_heads, spec.kv.global_head_dim, spec.kv.global_k_eq_v, kv_codec,
+                bt, ids, spec.kv.qsa_indexer_head_dim, spec.kv.qsa_indexer_compress_ratio)) {
             out.global_layers = spec.kv.global_layers;
             out.global_block_tokens = bt;
             out.global_ids_per_logical = ids;
@@ -184,6 +185,8 @@ struct LoadResultOverrides {
     std::optional<warp_audio_mode_t> audio_mode = std::nullopt;
     std::optional<uint64_t> vram_audio = std::nullopt;
     std::optional<uint64_t> pinned_audio = std::nullopt;
+    std::optional<warp_ple_placement_t> ple_placement = std::nullopt;
+    std::optional<uint64_t> host_ple_bytes = std::nullopt;
 };
 
 [[nodiscard]] warp_model_load_result_t
@@ -207,6 +210,10 @@ make_load_result_from_plan(const LoadPlanOutcome& plan,
     const uint64_t vram_audio = actual.vram_audio.value_or(
         (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_audio_bytes : 0ULL);
     const uint64_t pinned_audio = actual.pinned_audio.value_or(plan.feasibility.pinned_audio_bytes);
+    const warp_ple_placement_t ple_mode =
+        actual.ple_placement.value_or(plan.resolved.ple_placement);
+    const uint64_t host_ple = actual.host_ple_bytes.value_or(
+        (res == WARP_RESIDENCY_UNLOADED) ? 0ULL : plan.feasibility.host_ple_bytes);
 
     return warp_model_load_result_t{
         .struct_size = sizeof(warp_model_load_result_t),
@@ -229,6 +236,9 @@ make_load_result_from_plan(const LoadPlanOutcome& plan,
         .pinned_vision_bytes = pinned_vision,
         .vram_audio_bytes = vram_audio,
         .pinned_audio_bytes = pinned_audio,
+        .ple_placement = static_cast<uint32_t>(ple_mode),
+        .reserved_ple = 0U,
+        .host_ple_bytes = host_ple,
     };
 }
 
@@ -253,6 +263,7 @@ make_c_config_from_payload(const detail::ModelLoadPayload& payload,
         cfg.moe_vram_budget_bytes = resolved->moe_vram_budget_bytes;
         cfg.vision_mode = static_cast<uint32_t>(resolved->vision_mode);
         cfg.audio_mode = static_cast<uint32_t>(resolved->audio_mode);
+        cfg.ple_placement = static_cast<uint32_t>(resolved->ple_placement);
     } else {
         cfg.flags = payload.flags;
         cfg.max_batch = payload.max_batch;
@@ -266,6 +277,7 @@ make_c_config_from_payload(const detail::ModelLoadPayload& payload,
         cfg.moe_vram_budget_bytes = payload.moe_vram_budget_bytes;
         cfg.vision_mode = payload.vision_mode;
         cfg.audio_mode = payload.audio_mode;
+        cfg.ple_placement = payload.ple_placement;
     }
     return cfg;
 }
@@ -289,6 +301,7 @@ make_c_config_from_resolved(const std::string& model_id, const ResolvedModelConf
     cfg.moe_vram_budget_bytes = cfg_in.moe_vram_budget_bytes;
     cfg.vision_mode = static_cast<uint32_t>(cfg_in.vision_mode);
     cfg.audio_mode = static_cast<uint32_t>(cfg_in.audio_mode);
+    cfg.ple_placement = static_cast<uint32_t>(cfg_in.ple_placement);
     return cfg;
 }
 
@@ -626,6 +639,7 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.host.parked_bytes = entry.mem.host_parked_bytes;
     rec.host.mlocked_bytes = entry.mem.host_mlocked_bytes;
     rec.host.ram_bytes = entry.spec.weights.host_ram_bytes;
+    rec.host.ple_bytes = entry.mem.host_ple_bytes;
     rec.host.is_mlocked = entry.mem.is_mlocked;
     return rec;
 }
@@ -1974,6 +1988,8 @@ void sync_snapshot_from_entry_locked(detail::ModelSnapshot& snap,
     snap.mem.pinned_audio_bytes = entry.mem.pinned_audio_bytes;
     snap.mem.has_vision = entry.mem.has_vision;
     snap.mem.has_audio = entry.mem.has_audio;
+    snap.mem.has_ple = entry.mem.has_ple;
+    snap.mem.host_ple_bytes = entry.mem.host_ple_bytes;
     snap.embedding_dim = entry.embedding_dim;
     snap.mem.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
     snap.mem.host_parked_bytes = entry.mem.host_parked_bytes;
@@ -2127,6 +2143,8 @@ void commit_reconfigured_entry(detail::LoadedModelEntry& entry, const LoadPlanOu
     entry.max_context_tokens = plan.resolved.max_context_tokens;
     entry.max_chunk_tokens = plan.resolved.max_chunk_tokens;
     entry.eval_lm_head_micro_batch = plan.resolved.eval_lm_head_micro_batch;
+    entry.mem.has_ple = entry.spec.has_ple();
+    entry.mem.host_ple_bytes = plan.planned_host_ple_bytes;
     const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
     if (active) {
         entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
@@ -2186,6 +2204,8 @@ struct LoadedModelInitRecords {
     out.entry.mem.moe_total_experts = spec.moe.layers * spec.moe.num_experts;
     out.entry.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
     out.entry.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
+    out.entry.mem.has_ple = spec.has_ple();
+    out.entry.mem.host_ple_bytes = plan.planned_host_ple_bytes;
     out.entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
     out.entry.planned_global_kv_pages = plan.planned_global_kv_pages;
     out.entry.planned_moe_pages = plan.planned_moe_pages;
@@ -2202,6 +2222,8 @@ struct LoadedModelInitRecords {
     out.snap.mem.moe_total_experts = out.entry.mem.moe_total_experts;
     out.snap.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
     out.snap.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
+    out.snap.mem.has_ple = out.entry.mem.has_ple;
+    out.snap.mem.host_ple_bytes = out.entry.mem.host_ple_bytes;
 
     if (outcome.embed_facade != nullptr) {
         populate_embed_model_entry(plan.resolved, std::move(outcome.embed_facade), out.entry,
@@ -2346,6 +2368,9 @@ void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
     dst.pipeline =
         static_cast<uint32_t>((snap.kind == ModelKind::Embed) ? WARP_PIPELINE_B : WARP_PIPELINE_A);
     dst.embedding_dim = snap.embedding_dim;
+    dst.ple_placement = static_cast<uint32_t>(snap.active_config.ple_placement);
+    dst.has_ple = snap.mem.has_ple ? 1U : 0U;
+    dst.host_ple_bytes = snap.mem.host_ple_bytes;
 }
 
 struct ModelTelemetry {
@@ -3562,6 +3587,8 @@ struct ModelLifecycleOps {
                       .vision_mode = entry.active_config.vision_mode,
                       .vram_vision = active ? entry.mem.vram_vision_bytes : 0ULL,
                       .pinned_vision = entry.mem.pinned_vision_bytes,
+                      .ple_placement = entry.active_config.ple_placement,
+                      .host_ple_bytes = entry.mem.host_ple_bytes,
                   });
         complete_command(tr.cmd, WARP_OK);
     }
@@ -3911,6 +3938,8 @@ struct ModelLifecycleOps {
                       .vision_mode = stored.active_config.vision_mode,
                       .vram_vision = active ? stored.mem.vram_vision_bytes : 0ULL,
                       .pinned_vision = stored.mem.pinned_vision_bytes,
+                      .ple_placement = stored.active_config.ple_placement,
+                      .host_ple_bytes = stored.mem.host_ple_bytes,
                   });
         return WARP_OK;
     }
@@ -6348,6 +6377,7 @@ warp_status_t WarpEngine::model_load(const warp_model_config_t& cfg,
     payload->moe_vram_budget_bytes = cfg.moe_vram_budget_bytes;
     payload->vision_mode = cfg.vision_mode;
     payload->audio_mode = cfg.audio_mode;
+    payload->ple_placement = cfg.ple_placement;
     payload->result.struct_size = sizeof(warp_model_load_result_t);
 
     auto promise = std::make_shared<std::promise<warp_status_t>>();

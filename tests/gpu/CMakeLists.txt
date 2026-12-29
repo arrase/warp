@@ -228,6 +228,27 @@ warp_add_gpu_test(
 )
 
 warp_add_gpu_test(
+  NAME test_qsa_gpu
+  SOURCES test_qsa_gpu.cu
+  LIBS warp_qsa warp_vmm
+)
+set_tests_properties(test_qsa_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_hc_gpu
+  SOURCES test_hc_gpu.cu
+  LIBS warp_4hc_tap warp_cublaslt_executor warp_prober
+)
+set_tests_properties(test_hc_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_ple_gpu
+  SOURCES test_ple_gpu.cu
+  LIBS warp_ple warp_cublaslt_executor warp_kernels_dense_int4 warp_prober
+)
+set_tests_properties(test_ple_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_sampling_gpu
   SOURCES test_sampling_gpu.cu
   LIBS warp_sampling_gpu warp_kernels_dense_int4

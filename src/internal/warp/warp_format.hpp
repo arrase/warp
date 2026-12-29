@@ -1,6 +1,7 @@
 #pragma once
 
 #include "warp/hash.hpp"
+#include "warp/ple/ple_types.hpp"
 #include "warp/safetensors.hpp"
 
 #include <algorithm>
@@ -59,12 +60,13 @@ inline constexpr std::string_view kWarpNvfp4CodesLayout = "row_k_lo_hi";
 inline constexpr std::string_view kSectionVision = "vision";
 inline constexpr std::string_view kSectionAudio = "audio";
 inline constexpr std::string_view kSectionGemma4Unified = "gemma4_unified";
+inline constexpr std::string_view kSectionPle = "ple";
 
 enum class WarpArchId : uint8_t {
     GEMMA4_UNIFIED = 1U,   // HF model_type "gemma4_unified"
     GEMMA4 = 2U,           // HF model_type "gemma4" (MoE)
     QWEN3_5 = 3U,          // HF model_type "qwen3_5"
-    QWEN4EXP = 4U,         // HF model_type "qwen4exp" (verify on download, Phase 21)
+    QWEN4EXP = 4U,         // HF model_type "qwen4_moe"
     EMBEDDING_GEMMA2 = 5U, // HF model_type "embedding_gemma2"
 };
 
@@ -83,7 +85,7 @@ enum class WarpArchId : uint8_t {
     case QWEN3_5:
         return "qwen3_5";
     case QWEN4EXP:
-        return "qwen4exp";
+        return "qwen4_moe";
     case EMBEDDING_GEMMA2:
         return "embedding_gemma2";
     }
@@ -190,6 +192,8 @@ enum class WarpCodec : uint8_t {
     MXFP8 = 4U,
     FP8 = 5U,
     NVFP4_PLANES = 6U,
+    IQ4_NL_ROW = 7U,
+    I64 = 8U,
 };
 
 [[nodiscard]] constexpr std::string_view warp_codec_name(WarpCodec codec) noexcept {
@@ -209,6 +213,10 @@ enum class WarpCodec : uint8_t {
         return "FP8";
     case NVFP4_PLANES:
         return "NVFP4_PLANES";
+    case IQ4_NL_ROW:
+        return "IQ4_NL_ROW";
+    case I64:
+        return "I64";
     }
     return "";
 }
@@ -343,6 +351,33 @@ dequantize_nvfp4_planes_rows(std::span<const uint8_t> codes, std::span<const uin
                                                                  std::span<const uint8_t> scales,
                                                                  float global_scale, uint64_t n,
                                                                  uint64_t k);
+
+// ---- IQ4_NL_ROW codec helpers (18 B/block: 2 B signed FP16 scale + 16 B split-16 nibbles) ----
+
+inline constexpr std::string_view kWarpPleDiskLayout = "page_packed_56_per_4k";
+inline constexpr std::string_view kWarpPleScaleMethod = "l2_refined";
+
+// Returns exact byte length of one IQ4_NL_ROW row for row_dim (must be a positive multiple of 32),
+// or 0 on invalid row_dim.
+[[nodiscard]] constexpr uint64_t iq4_nl_row_bytes(uint64_t row_dim) noexcept {
+    if (row_dim == 0ULL || (row_dim % ple::kPleBlockElems) != 0ULL) {
+        return 0ULL;
+    }
+    return (row_dim / ple::kPleBlockElems) * ple::kPleBlockBytes;
+}
+
+// Quantizes [row_count, row_dim] (BF16/F16/F32) rows into row-contiguous IQ4_NL_ROW bytes
+// [row_count * iq4_nl_row_bytes(row_dim)] using 2-step L2 scale refinement. Guarantees finite FP16
+// scales (never NaN/Inf) and rejects non-finite source weights.
+[[nodiscard]] Result<bool> quantize_iq4_nl_rows(std::span<const std::byte> src_bytes,
+                                                DType src_dtype, uint64_t row_count,
+                                                uint64_t row_dim, std::span<uint8_t> dst_bytes,
+                                                size_t num_threads = 0U);
+
+// Dequantizes [row_count, iq4_nl_row_bytes(row_dim)] IQ4_NL_ROW bytes to FP32.
+// Rejects any non-finite (NaN/Inf) FP16 block scale.
+[[nodiscard]] Result<std::vector<float>>
+dequantize_iq4_nl_rows(std::span<const uint8_t> packed, uint64_t row_count, uint64_t row_dim);
 
 // ---- High-performance Linux O_DIRECT + buffered fallback reader ----
 

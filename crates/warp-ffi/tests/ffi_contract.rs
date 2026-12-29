@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use warp_ffi::llg::llg_anchor_count;
 use warp_ffi::{
     AudioMode, EmbedMediaItemWriteSpec, LlgTokenizerHandle, MediaItemWriteSpec, MediaKind,
-    ModelLoadError, StagingLease, SubmitError, VisionMode, WarpEngine, WarpEngineOptions,
-    WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, budget_from_prober,
-    evaluate_feasibility, inspect_model_spec, prober_run, status_message, sys,
+    ModelLoadError, PlePlacement, StagingLease, SubmitError, VisionMode, WarpEngine,
+    WarpEngineOptions, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest,
+    budget_from_prober, evaluate_feasibility, inspect_model_spec, prober_run, status_message, sys,
 };
 
 fn make_byte_tokenizer() -> LlgTokenizerHandle {
@@ -42,19 +42,19 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(size_of::<sys::warp_event_t>(), 64);
     assert_eq!(align_of::<sys::warp_event_t>(), 64);
     assert_eq!(size_of::<sys::warp_format_header_info_t>(), 64);
-    assert_eq!(size_of::<sys::warp_feasibility_t>(), 192);
+    assert_eq!(size_of::<sys::warp_feasibility_t>(), 208);
     assert_eq!(align_of::<sys::warp_feasibility_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_config_t>(), 72);
+    assert_eq!(size_of::<sys::warp_model_config_t>(), 80);
     assert_eq!(align_of::<sys::warp_model_config_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 296);
+    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 328);
     assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_info_t>(), 376);
+    assert_eq!(size_of::<sys::warp_model_info_t>(), 392);
     assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
     assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 480);
     assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
-    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 200);
+    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 224);
     assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
-    assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 160);
+    assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 168);
     assert_eq!(align_of::<sys::warp_feasibility_budget_t>(), 8);
 
     assert_eq!(offset_of!(sys::warp_embed_payload_header_t, struct_size), 0);
@@ -140,6 +140,12 @@ fn c_abi_status_messages_and_event_layout() {
     );
     assert_eq!(offset_of!(sys::warp_feasibility_t, vram_audio_bytes), 176);
     assert_eq!(offset_of!(sys::warp_feasibility_t, pinned_audio_bytes), 184);
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_t, recommended_ple_placement),
+        192
+    );
+    assert_eq!(offset_of!(sys::warp_feasibility_t, reserved_ple), 196);
+    assert_eq!(offset_of!(sys::warp_feasibility_t, host_ple_bytes), 200);
     assert_eq!(offset_of!(sys::warp_model_config_t, target_residency), 40);
     assert_eq!(offset_of!(sys::warp_model_config_t, kv_codec), 44);
     assert_eq!(offset_of!(sys::warp_model_config_t, speculative), 48);
@@ -150,28 +156,39 @@ fn c_abi_status_messages_and_event_layout() {
     );
     assert_eq!(offset_of!(sys::warp_model_config_t, vision_mode), 64);
     assert_eq!(offset_of!(sys::warp_model_config_t, audio_mode), 68);
+    assert_eq!(offset_of!(sys::warp_model_config_t, ple_placement), 72);
+    assert_eq!(offset_of!(sys::warp_model_config_t, reserved_ple), 76);
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, vram_weights_bytes),
         40
     );
     assert_eq!(offset_of!(sys::warp_model_load_result_t, feasibility), 64);
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, vision_mode), 256);
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, audio_mode), 260);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, vision_mode), 272);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, audio_mode), 276);
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, vram_vision_bytes),
-        264
-    );
-    assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, pinned_vision_bytes),
-        272
-    );
-    assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, vram_audio_bytes),
         280
     );
     assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, pinned_audio_bytes),
+        offset_of!(sys::warp_model_load_result_t, pinned_vision_bytes),
         288
+    );
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, vram_audio_bytes),
+        296
+    );
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, pinned_audio_bytes),
+        304
+    );
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, ple_placement),
+        312
+    );
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, reserved_ple), 316);
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, host_ple_bytes),
+        320
     );
     assert_eq!(offset_of!(sys::warp_model_info_t, is_mlocked), 196);
     assert_eq!(offset_of!(sys::warp_model_info_t, vram_weights_bytes), 200);
@@ -189,6 +206,9 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(offset_of!(sys::warp_model_info_t, pinned_audio_bytes), 360);
     assert_eq!(offset_of!(sys::warp_model_info_t, pipeline), 368);
     assert_eq!(offset_of!(sys::warp_model_info_t, embedding_dim), 372);
+    assert_eq!(offset_of!(sys::warp_model_info_t, ple_placement), 376);
+    assert_eq!(offset_of!(sys::warp_model_info_t, has_ple), 380);
+    assert_eq!(offset_of!(sys::warp_model_info_t, host_ple_bytes), 384);
     assert_eq!(
         offset_of!(sys::warp_engine_metrics_t, vram_scratch_bytes),
         208
@@ -339,6 +359,25 @@ fn c_abi_status_messages_and_event_layout() {
         196
     );
     assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, ple_bytes),
+        200
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, ple_iouring_ram_bytes),
+        208
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, qsa_indexer_head_dim),
+        216
+    );
+    assert_eq!(
+        offset_of!(
+            sys::warp_feasibility_model_spec_t,
+            qsa_indexer_compress_ratio
+        ),
+        220
+    );
+    assert_eq!(
         offset_of!(sys::warp_feasibility_budget_t, vram_total_bytes),
         16
     );
@@ -348,6 +387,10 @@ fn c_abi_status_messages_and_event_layout() {
             persistent_scratch_used_bytes
         ),
         152
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_budget_t, effective_host_total_bytes),
+        160
     );
 
     assert_eq!(status_message(sys::WARP_OK), "WARP_OK");
@@ -1024,6 +1067,7 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(sys::WARP_EMBED_PAYLOAD_MAGIC, 0x5745_4D42);
     assert_eq!(sys::WARP_ENGINE_FLAG_ENABLE_GREEN_CTX, 1 << 0);
     assert_eq!(sys::WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE as u32, 9);
+    assert_eq!(sys::WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT as u32, 10);
     assert_eq!(sys::WARP_TASK_EMBED as u32, 3);
     assert_eq!(sys::WARP_EVENT_EMBED as u32, 5);
     assert_eq!(sys::WARP_SLAB_EMBED as u32, 4);
@@ -1080,6 +1124,21 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     }
     assert_eq!(AudioMode::from_raw(4), None);
 
+    for (mode, raw) in [
+        (PlePlacement::Auto, sys::WARP_PLE_PLACEMENT_AUTO),
+        (
+            PlePlacement::NvmeIoUring,
+            sys::WARP_PLE_PLACEMENT_NVME_IOURING,
+        ),
+        (PlePlacement::HostRam, sys::WARP_PLE_PLACEMENT_HOST_RAM),
+    ] {
+        assert_eq!(mode.to_raw(), raw);
+        assert_eq!(sys::warp_ple_placement_t::from(mode), raw);
+        assert_eq!(PlePlacement::from(raw), mode);
+        assert_eq!(PlePlacement::from_raw(raw as u32), Some(mode));
+    }
+    assert_eq!(PlePlacement::from_raw(3), None);
+
     // Exercise CPU-only Rust wrapper builders and error conversions.
     assert_eq!(WarpPipeline::A.to_raw(), sys::WARP_PIPELINE_A);
     assert_eq!(WarpPipeline::B.to_raw(), sys::WARP_PIPELINE_B);
@@ -1093,6 +1152,7 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(cfg.priority, sys::WARP_MODEL_PRIORITY_AUTO);
     assert_eq!(cfg.vision_mode, VisionMode::Auto);
     assert_eq!(cfg.audio_mode, AudioMode::Auto);
+    assert_eq!(cfg.ple_placement, PlePlacement::Auto);
 
     let reconfig_cfg = WarpModelConfig::reconfigure("demo-model");
     assert_eq!(reconfig_cfg.model_id, "demo-model");
@@ -1106,6 +1166,7 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(reconfig_cfg.priority, sys::WARP_MODEL_PRIORITY_AUTO);
     assert_eq!(reconfig_cfg.vision_mode, VisionMode::Auto);
     assert_eq!(reconfig_cfg.audio_mode, AudioMode::Auto);
+    assert_eq!(reconfig_cfg.ple_placement, PlePlacement::Auto);
 
     let default_cfg = WarpModelConfig::default();
     assert!(default_cfg.model_id.is_empty());
@@ -1116,6 +1177,7 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     );
     assert_eq!(default_cfg.vision_mode, VisionMode::Auto);
     assert_eq!(default_cfg.audio_mode, AudioMode::Auto);
+    assert_eq!(default_cfg.ple_placement, PlePlacement::Auto);
 
     let load_err = ModelLoadError {
         error: WarpError::from_status(sys::WARP_REFUSED_CAPACITY),
@@ -1328,6 +1390,7 @@ fn feasibility_cpu_only_c_abi_and_infeasible_breakdown() {
     assert_eq!(budget.sm_count, 36);
     assert_eq!(budget.vram_usable_bytes, 15 * GIB);
     assert_eq!(budget.vram_budget_for_arenas_bytes, 15 * GIB - 736 * MIB);
+    assert_eq!(budget.effective_host_total_bytes, 64 * GIB);
 
     // 4. evaluate_feasibility: feasible synthetic model spec.
     let mut synth_spec = sys::warp_feasibility_model_spec_t {
@@ -1558,6 +1621,173 @@ fn embed_batch_payload_layout_and_pipeline_b_contract() {
                 &mut ev_count,
             )
         },
+        sys::WARP_ERR_INVALID_ARG
+    );
+}
+
+#[test]
+fn feasibility_ple_placement_and_qsa_c_abi_contract() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    // Locked PagePacked56Per4K table size (10.90 GiB) and Way8 + 4 KiB bounce host RAM (~81.0 MiB).
+    const PLE_TABLE_BYTES: u64 = 11_703_119_872;
+    const EXPECTED_IOURING_RAM_BYTES: u64 = 84_942_848;
+
+    let make_prober =
+        |host_total_gib: u64, host_avail_gib: u64, pinned_gib: u64| sys::warp_prober_result_t {
+            sm_count: 36,
+            tier: sys::WARP_TIER_16G as u32,
+            tier_default_profile: sys::WARP_PROFILE_HYBRID_ELASTIC as u32,
+            vram_total_bytes: 16 * GIB,
+            vram_free_bytes: 15 * GIB,
+            vram_usable_bytes: 15 * GIB,
+            desktop_reserve_bytes: 1024 * MIB,
+            va_scratch_bytes: 224 * MIB,
+            cuda_graphs_pool_bytes: 476 * MIB,
+            cublaslt_workspaces_bytes: 32 * MIB,
+            base_runtime_overhead_bytes: 732 * MIB,
+            vram_budget_for_arenas_bytes: 15 * GIB - 732 * MIB,
+            effective_host_total_bytes: host_total_gib * GIB,
+            effective_host_avail_bytes: host_avail_gib * GIB,
+            max_pinned_ram_budget_bytes: pinned_gib * GIB,
+            rlimit_memlock_remaining_bytes: host_avail_gib * GIB,
+            ..Default::default()
+        };
+
+    let budget_32g = budget_from_prober(&make_prober(32, 24, 20)).expect("32 GiB budget");
+    let budget_64g = budget_from_prober(&make_prober(64, 52, 24)).expect("64 GiB budget");
+    assert_eq!(budget_32g.effective_host_total_bytes, 32 * GIB);
+    assert_eq!(budget_64g.effective_host_total_bytes, 64 * GIB);
+
+    let ple_spec = sys::warp_feasibility_model_spec_t {
+        arch_id: 4,
+        pipeline_kind: sys::WARP_PIPELINE_A as u32,
+        kv_codec_mask: sys::WARP_KV_CODEC_MASK_INT8 | sys::WARP_KV_CODEC_MASK_NVFP4_FWHT256,
+        supported_speculative_mask: sys::WARP_SPEC_MASK_NONE,
+        default_priority: sys::WARP_MODEL_PRIORITY_P1 as u32,
+        native_context_tokens: 1_048_576,
+        vocab_size: 248_320,
+        hidden_size: 2_048,
+        global_layers: 10,
+        global_kv_heads: 2,
+        global_head_dim: 256,
+        global_rotary_pairs: 32,
+        gdn_layers: 30,
+        gdn_v_heads: 32,
+        gdn_k_heads: 16,
+        gdn_head_dim: 128,
+        gdn_conv_kernel: 4,
+        default_max_batch: 1,
+        vram_weights_bytes: 4_613_734_400,
+        vram_experts_bytes: 18_119_393_280,
+        moe_layers: 40,
+        moe_num_experts: 256,
+        moe_blob_stride_bytes: 1_769_472,
+        ple_bytes: PLE_TABLE_BYTES,
+        ple_iouring_ram_bytes: 0,
+        qsa_indexer_head_dim: 128,
+        qsa_indexer_compress_ratio: 4,
+        ..Default::default()
+    };
+
+    // 1. 32 GiB host (< 60 GiB) AUTO -> NVME_IOURING (~81.0 MiB default from C++ compute_ple_iouring_host_ram_bytes()).
+    let auto_cfg = WarpModelConfig {
+        max_batch: 1,
+        max_context_tokens: 32_768,
+        ..Default::default()
+    };
+    let f32 = evaluate_feasibility(&ple_spec, &budget_32g, Some(&auto_cfg)).expect("32G eval");
+    assert_eq!(f32.feasible, 1);
+    assert_eq!(
+        f32.recommended_ple_placement,
+        sys::WARP_PLE_PLACEMENT_NVME_IOURING as u32
+    );
+    assert_eq!(f32.host_ple_bytes, EXPECTED_IOURING_RAM_BYTES);
+    assert_eq!(f32.host_ram_bytes, EXPECTED_IOURING_RAM_BYTES);
+
+    // 2. 64 GiB host (>= 60 GiB) AUTO -> HOST_RAM (10.90 GiB locked PagePacked56Per4K PLE RAM).
+    let f64 = evaluate_feasibility(&ple_spec, &budget_64g, Some(&auto_cfg)).expect("64G eval");
+    assert_eq!(f64.feasible, 1);
+    assert_eq!(
+        f64.recommended_ple_placement,
+        sys::WARP_PLE_PLACEMENT_HOST_RAM as u32
+    );
+    assert_eq!(f64.host_ple_bytes, PLE_TABLE_BYTES);
+    assert_eq!(f64.host_ram_bytes, PLE_TABLE_BYTES);
+
+    // 3. Forced NVME_IOURING on 64 GiB host overrides AUTO to ~81.0 MiB default.
+    let io_cfg = WarpModelConfig {
+        ple_placement: PlePlacement::NvmeIoUring,
+        ..auto_cfg.clone()
+    };
+    let f64_io = evaluate_feasibility(&ple_spec, &budget_64g, Some(&io_cfg)).expect("64G io");
+    assert_eq!(f64_io.feasible, 1);
+    assert_eq!(
+        f64_io.recommended_ple_placement,
+        sys::WARP_PLE_PLACEMENT_NVME_IOURING as u32
+    );
+    assert_eq!(f64_io.host_ple_bytes, EXPECTED_IOURING_RAM_BYTES);
+
+    // 4. Forced HOST_RAM on 32 GiB host (24 GiB avail < 17.34 GiB MoE + 10.90 GiB PLE) -> OOM.
+    let hr_cfg = WarpModelConfig {
+        ple_placement: PlePlacement::HostRam,
+        ..auto_cfg.clone()
+    };
+    let f32_hr = evaluate_feasibility(&ple_spec, &budget_32g, Some(&hr_cfg)).expect("32G hr");
+    assert_eq!(f32_hr.feasible, 0);
+    assert_eq!(
+        f32_hr.infeasible_reason,
+        sys::WARP_INFEASIBLE_HOST_RAM_BUDGET as u32
+    );
+    assert_eq!(f32_hr.host_ple_bytes, PLE_TABLE_BYTES);
+    assert!(f32_hr.ram_deficit_bytes > 0);
+
+    // 5. Non-PLE model rejects explicit NVME_IOURING / HOST_RAM.
+    let mut non_ple = ple_spec;
+    non_ple.ple_bytes = 0;
+    non_ple.ple_iouring_ram_bytes = 0;
+    for placement in [PlePlacement::NvmeIoUring, PlePlacement::HostRam] {
+        let cfg = WarpModelConfig {
+            ple_placement: placement,
+            ..auto_cfg.clone()
+        };
+        let res = evaluate_feasibility(&non_ple, &budget_64g, Some(&cfg)).expect("non-PLE eval");
+        assert_eq!(res.feasible, 0);
+        assert_eq!(
+            res.infeasible_reason,
+            sys::WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT as u32
+        );
+    }
+
+    // 6. C-ABI rejects invalid ple_placement enum and nonzero reserved_ple.
+    let mut out_feas = sys::warp_feasibility_t::default();
+    let bad_ple_enum = sys::warp_model_config_t {
+        ple_placement: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            sys::warp_feasibility_evaluate(&ple_spec, &budget_64g, &bad_ple_enum, &mut out_feas)
+        },
+        sys::WARP_ERR_INVALID_ARG
+    );
+    let bad_reserved_ple = sys::warp_model_config_t {
+        reserved_ple: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            sys::warp_feasibility_evaluate(&ple_spec, &budget_64g, &bad_reserved_ple, &mut out_feas)
+        },
+        sys::WARP_ERR_INVALID_ARG
+    );
+    let mut load_res = sys::warp_model_load_result_t::default();
+    assert_eq!(
+        unsafe { sys::warp_model_load(ptr::null_mut(), &bad_ple_enum, &mut load_res) },
+        sys::WARP_ERR_INVALID_ARG
+    );
+    assert_eq!(
+        unsafe { sys::warp_model_load(ptr::null_mut(), &bad_reserved_ple, &mut load_res) },
         sys::WARP_ERR_INVALID_ARG
     );
 }

@@ -1536,7 +1536,7 @@ TEST(ConvertGpuTest, MoeNvfp4512x2048ExpertQuantizationScalesAndCalibrationSlotS
             return std::format("{{\n"
                                "  \"schema_version\": 1,\n"
                                "  \"model_id\": \"moe-nvfp4-gpu-test\",\n"
-                               "  \"arch\": \"qwen4exp\",\n"
+                               "  \"arch\": \"qwen4_moe\",\n"
                                "  \"embed_placement\": \"vram\",\n"
                                "  \"footprint\": {{\n"
                                "    \"meta\": {},\n"
@@ -1687,6 +1687,75 @@ TEST(ConvertGpuTest, MoeNvfp4512x2048ExpertQuantizationScalesAndCalibrationSlotS
         }
         ops.end_layer(ops.ctx, 0);
     }
+}
+
+TEST(ConvertGpuTest, Qwen4Qsa4HcPleCalibrationSlotsAndNonLayerAutoFp8) {
+    ScopedTempDir tmp;
+    uint32_t rng = 0x5157454EU;
+
+    constexpr uint64_t kHidden = 128ULL;
+    constexpr uint64_t kHcHidden = 256ULL;
+    constexpr uint64_t kHcLowrank = 64ULL;
+    constexpr uint64_t kPleDim = 128ULL;
+
+    const auto calib_dir = tmp.path / "calib_qwen4_slots";
+    write_calibration_shard(calib_dir, 1,
+                            {
+                                {"attn_in", make_fast_spd_calibration(kHidden, 2.0F)},
+                                {"attn_hc_in", make_fast_spd_calibration(kHcHidden, 2.5F)},
+                                {"attn_hc_up_in", make_fast_spd_calibration(kHcLowrank, 3.0F)},
+                                {"mlp_hc_in", make_fast_spd_calibration(kHcHidden, 2.5F)},
+                                {"mlp_hc_up_in", make_fast_spd_calibration(kHcLowrank, 3.0F)},
+                                {"ple_in", make_fast_spd_calibration(kPleDim, 3.5F)},
+                            });
+
+    GpuQuantizerSession session(0, calib_dir);
+    const ConvertQuantBackend ops = session.backend();
+    ASSERT_TRUE(ops.begin_layer(ops.ctx, 1).ok());
+
+    struct SlotCase {
+        std::string_view name;
+        uint64_t rows;
+        uint64_t cols;
+        int32_t layer_idx;
+    };
+    const std::array<SlotCase, 8> cases{{
+        {"model.language_model.layers.1.self_attn.indexer.index_qk_proj.weight", 64ULL, kHidden, 1},
+        {"model.language_model.layers.1.attn_hyper_connection.input_mix_weight_down.weight",
+         kHcLowrank, kHcHidden, 1},
+        {"model.language_model.layers.1.attn_hyper_connection.input_mix_weight_up.weight",
+         kHcHidden, kHcLowrank, 1},
+        {"model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_down.weight",
+         kHcLowrank, kHcHidden, 1},
+        {"model.language_model.layers.1.mlp_hyper_connection.input_mix_weight_up.weight", kHcHidden,
+         kHcLowrank, 1},
+        {"model.language_model.layers.1.ple.key_proj.weight", kHcHidden, kPleDim, 1},
+        {"model.language_model.layers.1.ple.value_proj.weight", kHidden, kPleDim, 1},
+        // Non-layer lm_head (layer_idx = -1) must cleanly use Absmax under Auto even with calib_dir.
+        {"model.language_model.lm_head.weight", 128ULL, kHidden, -1},
+    }};
+
+    for (const SlotCase& tc : cases) {
+        const std::vector<std::byte> w =
+            make_bf16_raw_tensor(std::string(tc.name), {tc.rows, tc.cols}, rng, 1.0F).bytes;
+        const ConvertQuantRequest cal_req =
+            make_quant_req(tc.name, w, DType::BF16, WarpCodec::FP8, tc.rows, tc.cols, tc.layer_idx,
+                           Nvfp4QuantMethod::Auto, Fp8QuantMethod::Auto);
+        const auto gs = ops.calibrate_global_scale(ops.ctx, cal_req);
+        ASSERT_TRUE(gs.ok()) << tc.name << ": " << gs.error;
+        EXPECT_GT(*gs.value, 0.0F);
+
+        const ConvertQuantRequest q_req =
+            make_quant_req(tc.name, w, DType::BF16, WarpCodec::FP8, tc.rows, tc.cols, tc.layer_idx,
+                           Nvfp4QuantMethod::Auto, Fp8QuantMethod::Auto, *gs.value);
+        std::vector<uint8_t> codes(static_cast<size_t>(tc.rows * tc.cols), 0xA5U);
+        std::vector<std::byte> scales;
+        ConvertQuantOutput out = make_quant_out(codes, scales);
+        const auto q = ops.quantize_tensor(ops.ctx, q_req, out);
+        ASSERT_TRUE(q.ok()) << tc.name << ": " << q.error;
+        EXPECT_FLOAT_EQ(out.global_scale_out, *gs.value);
+    }
+    ops.end_layer(ops.ctx, 1);
 }
 
 } // namespace

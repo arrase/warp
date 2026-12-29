@@ -16,6 +16,8 @@ target_link_libraries(warp_core_host
     warp_vmm_core
     warp_attn_host
     warp_gdn_host
+    warp_qsa_host
+    warp_ple_host
     warp_format
     Threads::Threads
   PRIVATE

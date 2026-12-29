@@ -66,6 +66,10 @@ typedef struct warp_feasibility_model_spec_t {
     uint64_t audio_bytes;
     uint32_t audio_encoder_borrow_pages;
     uint32_t embedding_dim;
+    uint64_t ple_bytes;
+    uint64_t ple_iouring_ram_bytes;
+    uint32_t qsa_indexer_head_dim;
+    uint32_t qsa_indexer_compress_ratio;
 } warp_feasibility_model_spec_t;
 
 typedef struct warp_feasibility_budget_t {
@@ -91,6 +95,7 @@ typedef struct warp_feasibility_budget_t {
     uint64_t rlimit_memlock_remaining_bytes;
     uint64_t persistent_scratch_capacity_bytes;
     uint64_t persistent_scratch_used_bytes;
+    uint64_t effective_host_total_bytes;
 } warp_feasibility_budget_t;
 
 /* Pure-CPU (< 1 ms, zero GPU wake-up) metadata inspection from a .warp file or model directory. */

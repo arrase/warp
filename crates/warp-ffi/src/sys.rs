@@ -187,6 +187,15 @@ pub use warp_audio_mode_t::*;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_ple_placement_t {
+    WARP_PLE_PLACEMENT_AUTO = 0,
+    WARP_PLE_PLACEMENT_NVME_IOURING = 1,
+    WARP_PLE_PLACEMENT_HOST_RAM = 2,
+}
+pub use warp_ple_placement_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum warp_media_kind_t {
     WARP_MEDIA_IMAGE_RGB8 = 1,
     WARP_MEDIA_AUDIO_PCM16K = 2,
@@ -228,6 +237,7 @@ pub enum warp_infeasible_reason_t {
     WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7,
     WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE = 8,
     WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE = 9,
+    WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT = 10,
 }
 pub use warp_infeasible_reason_t::*;
 
@@ -498,10 +508,13 @@ pub struct warp_feasibility_t {
     pub recommended_audio_mode: u32,
     pub vram_audio_bytes: u64,
     pub pinned_audio_bytes: u64,
+    pub recommended_ple_placement: u32,
+    pub reserved_ple: u32,
+    pub host_ple_bytes: u64,
 }
 
 const _: () =
-    assert!(size_of::<warp_feasibility_t>() == 192 && align_of::<warp_feasibility_t>() == 8);
+    assert!(size_of::<warp_feasibility_t>() == 208 && align_of::<warp_feasibility_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -521,6 +534,8 @@ pub struct warp_model_config_t {
     pub moe_vram_budget_bytes: u64,
     pub vision_mode: u32,
     pub audio_mode: u32,
+    pub ple_placement: u32,
+    pub reserved_ple: u32,
 }
 
 impl Default for warp_model_config_t {
@@ -541,12 +556,14 @@ impl Default for warp_model_config_t {
             moe_vram_budget_bytes: 0,
             vision_mode: WARP_VISION_MODE_AUTO as u32,
             audio_mode: WARP_AUDIO_MODE_AUTO as u32,
+            ple_placement: WARP_PLE_PLACEMENT_AUTO as u32,
+            reserved_ple: 0,
         }
     }
 }
 
 const _: () =
-    assert!(size_of::<warp_model_config_t>() == 72 && align_of::<warp_model_config_t>() == 8);
+    assert!(size_of::<warp_model_config_t>() == 80 && align_of::<warp_model_config_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -571,6 +588,9 @@ pub struct warp_model_load_result_t {
     pub pinned_vision_bytes: u64,
     pub vram_audio_bytes: u64,
     pub pinned_audio_bytes: u64,
+    pub ple_placement: u32,
+    pub reserved_ple: u32,
+    pub host_ple_bytes: u64,
 }
 
 impl Default for warp_model_load_result_t {
@@ -596,12 +616,15 @@ impl Default for warp_model_load_result_t {
             pinned_vision_bytes: 0,
             vram_audio_bytes: 0,
             pinned_audio_bytes: 0,
+            ple_placement: WARP_PLE_PLACEMENT_AUTO as u32,
+            reserved_ple: 0,
+            host_ple_bytes: 0,
         }
     }
 }
 
 const _: () = assert!(
-    size_of::<warp_model_load_result_t>() == 296 && align_of::<warp_model_load_result_t>() == 8
+    size_of::<warp_model_load_result_t>() == 328 && align_of::<warp_model_load_result_t>() == 8
 );
 
 #[repr(C)]
@@ -652,6 +675,9 @@ pub struct warp_model_info_t {
     pub pinned_audio_bytes: u64,
     pub pipeline: u32,
     pub embedding_dim: u32,
+    pub ple_placement: u32,
+    pub has_ple: u32,
+    pub host_ple_bytes: u64,
 }
 
 impl Default for warp_model_info_t {
@@ -664,7 +690,7 @@ impl Default for warp_model_info_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_model_info_t>() == 376 && align_of::<warp_model_info_t>() == 8);
+    assert!(size_of::<warp_model_info_t>() == 392 && align_of::<warp_model_info_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1071,6 +1097,10 @@ pub struct warp_feasibility_model_spec_t {
     pub audio_bytes: u64,
     pub audio_encoder_borrow_pages: u32,
     pub embedding_dim: u32,
+    pub ple_bytes: u64,
+    pub ple_iouring_ram_bytes: u64,
+    pub qsa_indexer_head_dim: u32,
+    pub qsa_indexer_compress_ratio: u32,
 }
 
 impl Default for warp_feasibility_model_spec_t {
@@ -1083,7 +1113,7 @@ impl Default for warp_feasibility_model_spec_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_feasibility_model_spec_t>() == 200
+    size_of::<warp_feasibility_model_spec_t>() == 224
         && align_of::<warp_feasibility_model_spec_t>() == 8
 );
 
@@ -1112,6 +1142,7 @@ pub struct warp_feasibility_budget_t {
     pub rlimit_memlock_remaining_bytes: u64,
     pub persistent_scratch_capacity_bytes: u64,
     pub persistent_scratch_used_bytes: u64,
+    pub effective_host_total_bytes: u64,
 }
 
 impl Default for warp_feasibility_budget_t {
@@ -1124,7 +1155,7 @@ impl Default for warp_feasibility_budget_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_feasibility_budget_t>() == 160 && align_of::<warp_feasibility_budget_t>() == 8
+    size_of::<warp_feasibility_budget_t>() == 168 && align_of::<warp_feasibility_budget_t>() == 8
 );
 
 #[repr(C)]

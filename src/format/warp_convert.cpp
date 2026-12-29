@@ -147,17 +147,21 @@ Result<WarpArchId> arch_id_from_hf_config(const nlohmann::json& config,
     if (model_type == "qwen3_5" || model_type == "qwen3_5_text") {
         return Result<WarpArchId>::success(WarpArchId::QWEN3_5);
     }
+    if (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" || model_type == "qwen4_exp" ||
+        model_type == "qwen4_exp_text") {
+        return Result<WarpArchId>::success(WarpArchId::QWEN4EXP);
+    }
     if (model_type == "embedding_gemma2" || model_type == "embedding_gemma2_text") {
         return Result<WarpArchId>::success(WarpArchId::EMBEDDING_GEMMA2);
     }
     if (model_type.empty()) {
         return Result<WarpArchId>::failure(
-            "config.json missing model_type (expected 'gemma4_unified', 'gemma4', 'qwen3_5', or "
-            "'embedding_gemma2')");
+            "config.json missing model_type (expected 'gemma4_unified', 'gemma4', 'qwen3_5', "
+            "'qwen4_moe', or 'embedding_gemma2')");
     }
     return Result<WarpArchId>::failure(
         std::format("unsupported model_type '{}' (expected 'gemma4_unified', 'gemma4', 'qwen3_5', "
-                    "or 'embedding_gemma2')",
+                    "'qwen4_moe', or 'embedding_gemma2')",
                     model_type));
 }
 
@@ -175,12 +179,37 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
         return Result<CommonMetaInputs>::failure(std::move(arch_res.error));
     }
 
-    auto tokenizer_bytes = read_file_bytes(input_dir / "tokenizer.json");
-    if (!tokenizer_bytes.ok()) {
-        return Result<CommonMetaInputs>::failure(std::move(tokenizer_bytes.error));
+    std::string tokenizer_format = "hf_tokenizer_json";
+    std::vector<std::byte> tokenizer_data;
+    if (*arch_res.value == WarpArchId::QWEN4EXP) {
+        std::error_code tok_ec;
+        const std::filesystem::path tiktoken_path = input_dir / "tiktoken.model";
+        const bool has_tiktoken = std::filesystem::exists(tiktoken_path, tok_ec);
+        if (tok_ec) {
+            return Result<CommonMetaInputs>::failure(std::format(
+                "failed to inspect '{}': {}", tiktoken_path.string(), tok_ec.message()));
+        }
+        if (has_tiktoken) {
+            auto tb = read_file_bytes(tiktoken_path);
+            if (!tb.ok()) {
+                return Result<CommonMetaInputs>::failure(std::move(tb.error));
+            }
+            if (tb.value->empty()) {
+                return Result<CommonMetaInputs>::failure("tiktoken.model must not be empty");
+            }
+            tokenizer_format = "tiktoken";
+            tokenizer_data = std::move(*tb.value);
+        }
     }
-    if (tokenizer_bytes.value->empty()) {
-        return Result<CommonMetaInputs>::failure("tokenizer.json must not be empty");
+    if (tokenizer_data.empty()) {
+        auto tokenizer_bytes = read_file_bytes(input_dir / "tokenizer.json");
+        if (!tokenizer_bytes.ok()) {
+            return Result<CommonMetaInputs>::failure(std::move(tokenizer_bytes.error));
+        }
+        if (tokenizer_bytes.value->empty()) {
+            return Result<CommonMetaInputs>::failure("tokenizer.json must not be empty");
+        }
+        tokenizer_data = std::move(*tokenizer_bytes.value);
     }
 
     auto gen_cfg_res = read_optional_json_file(input_dir / "generation_config.json");
@@ -210,6 +239,7 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
 
     CommonMetaInputs out;
     out.arch_id = *arch_res.value;
+    out.tokenizer_format = std::move(tokenizer_format);
     out.hf_config = std::move(*config_res.value);
     out.generation_config = std::move(*gen_cfg_res.value);
     out.tokenizer_config = std::move(*tok_cfg_res.value);
@@ -217,8 +247,74 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
     out.sentence_transformers_config = std::move(*st_cfg_res.value);
     out.pooling_config = std::move(*pool_cfg_res.value);
     out.chat_template = std::move(*chat_tpl_res.value);
-    out.tokenizer_bytes = std::move(*tokenizer_bytes.value);
+    out.tokenizer_bytes = std::move(tokenizer_data);
     return Result<CommonMetaInputs>::success(std::move(out));
+}
+
+Result<bool> calibrate_moe_nvfp4_layer_2d(const ConvertOptions& options,
+                                          const SafetensorsCheckpoint& ckpt,
+                                          const MoeExpertBlobLayout& layout,
+                                          const MoeLayerPlan& layer, uint32_t layer_idx,
+                                          const ConvertQuantBackend& quant_backend,
+                                          std::span<float> global_scales) {
+    const uint64_t gate_slice_bytes = static_cast<uint64_t>(layout.intermediate_size) *
+                                      static_cast<uint64_t>(layout.hidden_size) *
+                                      static_cast<uint64_t>(dtype_size(layer.gate_up_dtype));
+    const uint64_t dn_expert_bytes = static_cast<uint64_t>(layout.hidden_size) *
+                                     static_cast<uint64_t>(layout.intermediate_size) *
+                                     static_cast<uint64_t>(dtype_size(layer.down_dtype));
+
+    for (uint32_t e = 0U; e < layout.num_experts; ++e) {
+        const MoePerExpertNames& names = layer.per_expert_src_names[e];
+        auto g_res = ckpt.tensor_bytes(names.gate_src_name);
+        if (!g_res.ok()) {
+            return Result<bool>::failure(std::move(g_res.error));
+        }
+        auto u_res = ckpt.tensor_bytes(names.up_src_name);
+        if (!u_res.ok()) {
+            ckpt.advise_dontneed(names.gate_src_name);
+            return Result<bool>::failure(std::move(u_res.error));
+        }
+        auto d_res = ckpt.tensor_bytes(names.down_src_name);
+        if (!d_res.ok()) {
+            ckpt.advise_dontneed(names.gate_src_name);
+            ckpt.advise_dontneed(names.up_src_name);
+            return Result<bool>::failure(std::move(d_res.error));
+        }
+        if (g_res.value->size() != gate_slice_bytes || u_res.value->size() != gate_slice_bytes ||
+            d_res.value->size() != dn_expert_bytes) {
+            ckpt.advise_dontneed(names.gate_src_name);
+            ckpt.advise_dontneed(names.up_src_name);
+            ckpt.advise_dontneed(names.down_src_name);
+            return Result<bool>::failure(std::format(
+                "2D expert tensor byte size mismatch during calibration on layer {} expert {}",
+                layer_idx, e));
+        }
+        const MoeExpertSourceView src{
+            .layer_index = layer.layer_index,
+            .expert_index = e,
+            .gate_bytes = *g_res.value,
+            .up_bytes = *u_res.value,
+            .down_bytes = *d_res.value,
+            .gate_up_dtype = layer.gate_up_dtype,
+            .down_dtype = layer.down_dtype,
+        };
+        auto scales_res =
+            calibrate_moe_nvfp4_expert_scales(quant_backend, layout, src, options.nvfp4_method);
+        ckpt.advise_dontneed(names.gate_src_name);
+        ckpt.advise_dontneed(names.up_src_name);
+        ckpt.advise_dontneed(names.down_src_name);
+        if (!scales_res.ok()) {
+            return Result<bool>::failure(std::move(scales_res.error));
+        }
+        const auto base =
+            static_cast<size_t>(((static_cast<uint64_t>(layer_idx) * layout.num_experts) + e) *
+                                kWarpMoeNvfp4GlobalScalesPerExpert);
+        global_scales[base + 0U] = (*scales_res.value)[0];
+        global_scales[base + 1U] = (*scales_res.value)[1];
+        global_scales[base + 2U] = (*scales_res.value)[2];
+    }
+    return Result<bool>::success(true);
 }
 
 Result<bool> calibrate_moe_nvfp4_global_scales(const ConvertOptions& options,
@@ -235,6 +331,15 @@ Result<bool> calibrate_moe_nvfp4_global_scales(const ConvertOptions& options,
 
     for (uint32_t layer_idx = 0U; layer_idx < moe_plan.layers.size(); ++layer_idx) {
         const MoeLayerPlan& layer = moe_plan.layers[layer_idx];
+        if (!layer.per_expert_src_names.empty()) {
+            if (auto r = calibrate_moe_nvfp4_layer_2d(options, ckpt, layout, layer, layer_idx,
+                                                      quant_backend, moe_plan.global_scales);
+                !r.ok()) {
+                return r;
+            }
+            continue;
+        }
+
         auto gu_res = ckpt.tensor_bytes(layer.gate_up_src_name);
         if (!gu_res.ok()) {
             return Result<bool>::failure(std::move(gu_res.error));
@@ -294,13 +399,56 @@ Result<bool> calibrate_moe_nvfp4_global_scales(const ConvertOptions& options,
     return Result<bool>::success(true);
 }
 
+Result<bool> calibrate_single_planned_tensor(const ConvertOptions& options,
+                                             const SafetensorsCheckpoint& ckpt, PlannedTensor& pt,
+                                             const ConvertQuantBackend& quant_backend,
+                                             std::vector<std::byte>& src_scratch) {
+    DType src_dtype = DType::BF16;
+    auto src_res = load_planned_tensor_source(ckpt, pt, src_scratch, src_dtype);
+    if (!src_res.ok()) {
+        advise_dontneed_planned_sources(ckpt, pt);
+        return Result<bool>::failure(std::move(src_res.error));
+    }
+
+    const ConvertQuantRequest req{
+        .tensor_name = pt.desc.name,
+        .src_names = pt.src_names,
+        .src_bytes = *src_res.value,
+        .src_dtype = src_dtype,
+        .codec = pt.desc.codec,
+        .rows = pt.desc.shape[0],
+        .cols = pt.desc.shape[1],
+        .layer_index = pt.layer_index,
+        .global_scale = 0.0F,
+        .nvfp4_method = options.nvfp4_method,
+        .fp8_method = options.fp8_method,
+    };
+    auto gs_res = quant_backend.calibrate_global_scale(quant_backend.ctx, req);
+    advise_dontneed_planned_sources(ckpt, pt);
+    if (!gs_res.ok()) {
+        return Result<bool>::failure(std::format("failed to calibrate global_scale for '{}': {}",
+                                                 pt.desc.name, gs_res.error));
+    }
+    const float gs = *gs_res.value;
+    if (!std::isfinite(gs) || gs <= 0.0F) {
+        return Result<bool>::failure(std::format(
+            "calibrated global_scale for '{}' must be finite positive (got {})", pt.desc.name, gs));
+    }
+    pt.desc.global_scale = gs;
+    return Result<bool>::success(true);
+}
+
 Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
                                              const SafetensorsCheckpoint& ckpt, LayoutPlan& layout,
                                              const ConvertQuantBackend* quant_backend) {
+    auto is_backend_codec = [](WarpCodec codec) noexcept {
+        return codec == WarpCodec::FP8 || codec == WarpCodec::NVFP4_PLANES;
+    };
     bool needs_backend =
-        layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES;
+        (layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES) ||
+        is_backend_codec(layout.embed_plan.desc.codec);
     for (const PlannedTensor& pt : layout.dense_plan) {
-        if (pt.desc.codec == WarpCodec::FP8 || pt.desc.codec == WarpCodec::NVFP4_PLANES) {
+        if (is_backend_codec(pt.desc.codec)) {
             needs_backend = true;
             break;
         }
@@ -317,43 +465,22 @@ Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
     }
 
     std::vector<std::byte> src_scratch;
+    if (is_backend_codec(layout.embed_plan.desc.codec)) {
+        if (auto r = calibrate_single_planned_tensor(options, ckpt, layout.embed_plan,
+                                                     *quant_backend, src_scratch);
+            !r.ok()) {
+            return r;
+        }
+    }
     for (PlannedTensor& pt : layout.dense_plan) {
-        if (pt.desc.codec != WarpCodec::FP8 && pt.desc.codec != WarpCodec::NVFP4_PLANES) {
+        if (!is_backend_codec(pt.desc.codec)) {
             continue;
         }
-        DType src_dtype = DType::BF16;
-        auto src_res = load_planned_tensor_source(ckpt, pt, src_scratch, src_dtype);
-        if (!src_res.ok()) {
-            advise_dontneed_planned_sources(ckpt, pt);
-            return Result<bool>::failure(std::move(src_res.error));
+        if (auto r =
+                calibrate_single_planned_tensor(options, ckpt, pt, *quant_backend, src_scratch);
+            !r.ok()) {
+            return r;
         }
-
-        const ConvertQuantRequest req{
-            .tensor_name = pt.desc.name,
-            .src_names = pt.src_names,
-            .src_bytes = *src_res.value,
-            .src_dtype = src_dtype,
-            .codec = pt.desc.codec,
-            .rows = pt.desc.shape[0],
-            .cols = pt.desc.shape[1],
-            .layer_index = pt.layer_index,
-            .global_scale = 0.0F,
-            .nvfp4_method = options.nvfp4_method,
-            .fp8_method = options.fp8_method,
-        };
-        auto gs_res = quant_backend->calibrate_global_scale(quant_backend->ctx, req);
-        advise_dontneed_planned_sources(ckpt, pt);
-        if (!gs_res.ok()) {
-            return Result<bool>::failure(std::format(
-                "failed to calibrate global_scale for '{}': {}", pt.desc.name, gs_res.error));
-        }
-        const float gs = *gs_res.value;
-        if (!std::isfinite(gs) || gs <= 0.0F) {
-            return Result<bool>::failure(
-                std::format("calibrated global_scale for '{}' must be finite positive (got {})",
-                            pt.desc.name, gs));
-        }
-        pt.desc.global_scale = gs;
     }
 
     if (layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES) {
@@ -378,6 +505,7 @@ nlohmann::json build_meta_footprint(const CommonMetaInputs& inputs, bool has_rea
         {kSectionExpertsScales, inputs.sizes.experts_scales},
         {kSectionExpertsProf, inputs.sizes.experts_prof},
         {kSectionExperts, inputs.sizes.experts},
+        {kSectionPle, inputs.sizes.ple},
         {kSectionDrafterMtp, inputs.sizes.drafter_mtp},
         {kSectionVision, inputs.sizes.vision},
         {kSectionAudio, inputs.sizes.audio},
@@ -401,6 +529,9 @@ void populate_optional_meta_fields(nlohmann::json& meta_json, CommonMetaInputs& 
     }
     if (!inputs.pooling_config.is_null()) {
         meta_json["pooling_config"] = std::move(inputs.pooling_config);
+    }
+    if (inputs.sizes.ple > 0ULL) {
+        meta_json["ple"] = std::move(inputs.ple_meta);
     }
     if (inputs.sizes.drafter_mtp > 0ULL) {
         meta_json["drafter"] = std::move(inputs.drafter_meta);
@@ -454,7 +585,7 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         {"modalities", std::move(modalities)},
         {"embed_placement", inputs.embed_placement},
         {"capabilities", std::move(inputs.capabilities)},
-        {"tokenizer_format", "hf_tokenizer_json"},
+        {"tokenizer_format", inputs.tokenizer_format},
         {"footprint", build_meta_footprint(inputs, readout_plan.has_value())},
         {"hf_config", std::move(inputs.hf_config)},
         {"generation_config", std::move(inputs.generation_config)},
@@ -817,6 +948,44 @@ Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt,
             return r;
         }
     }
+    return Result<bool>::success(true);
+}
+
+Result<bool> append_dense_i64_checked_tensor(const SafetensorsCheckpoint& ckpt,
+                                             std::string_view dst_name, std::string_view src_name,
+                                             std::span<const uint64_t> expected_shape,
+                                             LayoutPlan& plan, int32_t layer_index) {
+    const TensorInfo* info = ckpt.find(src_name);
+    if (info == nullptr) {
+        return Result<bool>::failure(std::format("missing required tensor '{}'", src_name));
+    }
+    if (info->dtype != DType::I64) {
+        return Result<bool>::failure(
+            std::format("tensor '{}' must be I64 (got '{}')", src_name, dtype_name(info->dtype)));
+    }
+    if (info->nbytes == 0ULL || !std::ranges::equal(info->shape, expected_shape)) {
+        return Result<bool>::failure(std::format("unexpected shape for I64 tensor '{}'", src_name));
+    }
+
+    uint64_t offset = 0ULL;
+    uint64_t next_cursor = 0ULL;
+    if (!checked_round_up_u64(plan.dense_size, kWarpPlaneAlign, offset) ||
+        !checked_add_u64(offset, info->nbytes, next_cursor)) {
+        return Result<bool>::failure(
+            std::format("section size overflow planning I64 tensor '{}'", dst_name));
+    }
+    plan.dense_size = next_cursor;
+
+    PlannedTensor planned;
+    planned.desc.name = std::string(dst_name);
+    planned.desc.section = "dense";
+    planned.desc.codec = WarpCodec::I64;
+    planned.desc.shape = info->shape;
+    planned.desc.data_offset = offset;
+    planned.desc.data_size = info->nbytes;
+    planned.src_names.emplace_back(src_name);
+    planned.layer_index = layer_index;
+    plan.dense_plan.push_back(std::move(planned));
     return Result<bool>::success(true);
 }
 
@@ -1822,6 +1991,8 @@ Result<detail::LayoutPlan> plan_arch_layout(const ConvertOptions& options,
         return detail::plan_gemma4_moe(options, ckpt, meta_inputs);
     case QWEN3_5:
         return detail::plan_qwen3_5(options, ckpt, meta_inputs);
+    case QWEN4EXP:
+        return detail::plan_qwen4(options, ckpt, meta_inputs);
     case EMBEDDING_GEMMA2:
         return detail::plan_embedding_gemma2(options, ckpt, meta_inputs);
     default:
@@ -1921,6 +2092,10 @@ void populate_meta_section_sizes(const detail::LayoutPlan& layout, uint64_t tens
         meta_inputs.sizes.experts_prof = static_cast<uint64_t>(layout.moe_plan->prof_bytes.size());
         meta_inputs.sizes.experts = layout.moe_plan->layout.total_experts_bytes;
     }
+    if (layout.ple_plan.has_value()) {
+        meta_inputs.sizes.ple = layout.ple_plan->section_size;
+        meta_inputs.ple_meta = layout.ple_plan->ple_meta;
+    }
     if (layout.drafter_plan.has_value()) {
         meta_inputs.sizes.drafter_mtp = layout.drafter_plan->section_size;
         meta_inputs.drafter_meta = layout.drafter_plan->meta_json;
@@ -2016,8 +2191,7 @@ std::string_view convert_cli_usage() noexcept {
            "  --nvfp4-method <method>    NVFP4 method: "
            "auto|rtn|4over6|gptq|gptq-static|awq-lite-46\n"
            "  --fp8-method <method>      FP8 method: auto|absmax|mse|gptq\n"
-           "  --embedding-precision <p>  Embedding backbone precision: bf16|fp8|mxfp8 "
-           "(default: bf16)\n"
+           "  --embedding-precision <p>  Embedding precision: bf16|fp8|mxfp8 (default: bf16)\n"
            "  --device <idx>             CUDA device index for GPU quantization (default: 0)\n"
            "  --fuse-gate-up             Fuse MLP gate_proj + up_proj into gate_up_proj (default)\n"
            "  --no-fuse-gate-up          Keep MLP gate_proj and up_proj separate\n"

@@ -2217,5 +2217,42 @@ TEST(BenchCliTest, ParsesL2EmbeddingGemma2FlagsCoexistFileAndCaseFilters) {
     }
 }
 
+TEST(BenchCliTest, ParsesL1Qwen4PrimsSuiteAndRejectsPrunedAbGates) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("qwen4_prims"), std::string_view::npos);
+    EXPECT_EQ(usage.find("ab_gate_"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_args{"--level", "l1", "--suite", "qwen4_prims"};
+    const auto default_res = parse_bench_cli_args(default_args);
+    ASSERT_TRUE(default_res.ok()) << default_res.error;
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "qwen4_prims");
+
+    const std::vector<std::string_view> filtered_args{
+        "--level",
+        "l1",
+        "--suite",
+        "qwen4_prims",
+        "--cases",
+        "ple_overlap_nt1,qsa_nvfp4_4k,qsa_nvfp4_nt8_128k,hc_combine_mix_t1,ple_aspm_30ms",
+    };
+    const auto filtered_res = parse_bench_cli_args(filtered_args);
+    ASSERT_TRUE(filtered_res.ok()) << filtered_res.error;
+
+    const auto canon =
+        parse_l1_qwen4_prims_case_filter("ple_overlap_nt1,qsa_nvfp4_4k,ple_aspm_30ms,qsa_nvfp4_4k");
+    ASSERT_TRUE(canon.ok()) << canon.error;
+    const std::vector<std::string> expected{"qsa_nvfp4_4k", "ple_aspm_30ms", "ple_overlap_nt1"};
+    EXPECT_EQ(*canon.value, expected);
+
+    for (const std::string_view pruned : {"ab_gate_a", "ab_gate_b", "ab_gate_c", "ab_gate_d",
+                                          "ab_gate_e", "ple_aspm_idle500ms", "qsa_nvfp4_4k_nt8"}) {
+        const std::vector<std::string_view> bad{
+            "--level", "l1", "--suite", "qwen4_prims", "--cases", pruned,
+        };
+        EXPECT_FALSE(parse_bench_cli_args(bad).ok()) << pruned;
+    }
+}
+
 } // namespace
 } // namespace warp

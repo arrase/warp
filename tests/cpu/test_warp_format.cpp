@@ -207,7 +207,7 @@ TEST(WarpFormatTest, ArchIdsAndNamesMatchHfModelTypes) {
     EXPECT_EQ(warp_arch_name(WarpArchId::GEMMA4_UNIFIED), "gemma4_unified");
     EXPECT_EQ(warp_arch_name(WarpArchId::GEMMA4), "gemma4");
     EXPECT_EQ(warp_arch_name(WarpArchId::QWEN3_5), "qwen3_5");
-    EXPECT_EQ(warp_arch_name(WarpArchId::QWEN4EXP), "qwen4exp");
+    EXPECT_EQ(warp_arch_name(WarpArchId::QWEN4EXP), "qwen4_moe");
     EXPECT_EQ(warp_arch_name(WarpArchId::EMBEDDING_GEMMA2), "embedding_gemma2");
 
     ScopedTempDir tmp(std::filesystem::current_path());
@@ -2581,6 +2581,135 @@ TEST(WarpFormatTest, DirectOnlyModeAndMoeSectionPresence) {
     }
 
     ::munmap(aligned_buf, experts_sec->stored_size);
+}
+
+TEST(WarpFormatTest, Iq4NlRowCodecQuantDequantAndIndexRoundtrip) {
+    EXPECT_EQ(kSectionPle, "ple");
+    EXPECT_EQ(warp_codec_name(WarpCodec::IQ4_NL_ROW), "IQ4_NL_ROW");
+    EXPECT_EQ(parse_warp_codec("IQ4_NL_ROW"), WarpCodec::IQ4_NL_ROW);
+    EXPECT_EQ(warp_codec_name(WarpCodec::I64), "I64");
+    EXPECT_EQ(parse_warp_codec("I64"), WarpCodec::I64);
+    EXPECT_EQ(iq4_nl_row_bytes(ple::kPleRowDim), ple::kPleRowBytes);
+    EXPECT_EQ(iq4_nl_row_bytes(0U), 0ULL);
+    EXPECT_EQ(iq4_nl_row_bytes(30U), 0ULL);
+
+    EXPECT_EQ(kWarpPleDiskLayout, "page_packed_56_per_4k");
+    EXPECT_EQ(kWarpPleScaleMethod, "l2_refined");
+
+    // 1. Exact zero row + exact positive & negative grid rows must round-trip bit-exactly.
+    constexpr uint64_t kExactRows = 3ULL;
+    constexpr uint64_t kDim = ple::kPleRowDim;
+    std::vector<float> exact_src(static_cast<size_t>(kExactRows * kDim), 0.0F);
+    for (uint64_t j = 0ULL; j < kDim; ++j) {
+        const size_t idx_pos =
+            ((j % ple::kPleBlockElems) == 0ULL) ? 0U : static_cast<size_t>((j * 7U) % 16U);
+        const size_t idx_neg =
+            ((j % ple::kPleBlockElems) == 0ULL) ? 0U : static_cast<size_t>((j * 5U + 3U) % 16U);
+        exact_src[static_cast<size_t>(kDim + j)] =
+            static_cast<float>(ple::kIq4NlLut[idx_pos]) * 0.03125F;
+        exact_src[static_cast<size_t>((2ULL * kDim) + j)] =
+            static_cast<float>(ple::kIq4NlLut[idx_neg]) * (-0.0625F);
+    }
+
+    // Sentinel pre-fill with 0xA5 before quantization.
+    std::vector<uint8_t> packed(static_cast<size_t>(kExactRows * ple::kPleRowBytes), 0xA5U);
+    const auto q = quantize_iq4_nl_rows(std::as_bytes(std::span<const float>(exact_src)),
+                                        DType::F32, kExactRows, kDim, packed, 2U);
+    ASSERT_TRUE(q.ok()) << q.error;
+    // Row 0 is all zeros -> all 72 bytes must be zero.
+    for (size_t b = 0U; b < ple::kPleRowBytes; ++b) {
+        EXPECT_EQ(packed[b], 0U);
+    }
+    auto deq = dequantize_iq4_nl_rows(packed, kExactRows, kDim);
+    ASSERT_TRUE(deq.ok()) << deq.error;
+    ASSERT_EQ(deq.value->size(), exact_src.size());
+    for (size_t i = 0U; i < exact_src.size(); ++i) {
+        EXPECT_NEAR((*deq.value)[i], exact_src[i], 1e-6F) << "idx=" << i;
+    }
+
+    // 2. Multi-threaded BF16 continuous distribution: locked L2-refined scale + finite scales +
+    //    exact split-16 nibble layout contract.
+    constexpr uint64_t kManyRows = 600ULL;
+    std::vector<uint16_t> bf16_src(static_cast<size_t>(kManyRows * kDim));
+    std::vector<double> f64_ref(static_cast<size_t>(kManyRows * kDim));
+    for (size_t i = 0U; i < bf16_src.size(); ++i) {
+        const float v = std::sin(static_cast<float>(i) * 0.137F) * 0.75F +
+                        std::cos(static_cast<float>(i) * 0.041F) * 0.25F;
+        bf16_src[i] = f32_to_bf16(v);
+        f64_ref[i] = bf16_to_f64(bf16_src[i]);
+    }
+    std::vector<uint8_t> packed_l2(static_cast<size_t>(kManyRows * ple::kPleRowBytes), 0xFFU);
+    ASSERT_TRUE(quantize_iq4_nl_rows(std::as_bytes(std::span<const uint16_t>(bf16_src)),
+                                     DType::BF16, kManyRows, kDim, packed_l2, 4U)
+                    .ok());
+
+    auto deq_l2 = dequantize_iq4_nl_rows(packed_l2, kManyRows, kDim);
+    ASSERT_TRUE(deq_l2.ok());
+
+    double dot_l2 = 0.0;
+    double norm_ref = 0.0;
+    double norm_l2 = 0.0;
+    for (size_t i = 0U; i < f64_ref.size(); ++i) {
+        const double val = static_cast<double>((*deq_l2.value)[i]);
+        dot_l2 += val * f64_ref[i];
+        norm_ref += f64_ref[i] * f64_ref[i];
+        norm_l2 += val * val;
+    }
+    const double cos_sim = dot_l2 / (std::sqrt(norm_ref) * std::sqrt(norm_l2));
+    EXPECT_GT(cos_sim, 0.99);
+
+    // Negative controls: non-finite BF16 input rejected; NaN/Inf FP16 scale rejected on dequant.
+    {
+        std::vector<uint16_t> bad_bf16 = bf16_src;
+        bad_bf16[17] = 0x7FC0U; // NaN
+        std::vector<uint8_t> out(packed_l2.size(), 0U);
+        EXPECT_FALSE(quantize_iq4_nl_rows(std::as_bytes(std::span<const uint16_t>(bad_bf16)),
+                                          DType::BF16, kManyRows, kDim, out)
+                         .ok());
+    }
+    {
+        std::vector<uint8_t> bad_packed = packed_l2;
+        bad_packed[0] = 0x00U;
+        bad_packed[1] = 0x7EU; // FP16 quiet NaN
+        EXPECT_FALSE(dequantize_iq4_nl_rows(bad_packed, kManyRows, kDim).ok());
+    }
+
+    // 3. WarpTensorIndex serialize/parse/validate round-trip for IQ4_NL_ROW and I64.
+    WarpTensorIndex idx;
+    idx.schema_version = 1U;
+    WarpTensorDesc i64_desc;
+    i64_desc.name = "ple.layer_multipliers";
+    i64_desc.section = "dense";
+    i64_desc.codec = WarpCodec::I64;
+    i64_desc.shape = {3ULL};
+    i64_desc.data_offset = 0ULL;
+    i64_desc.data_size = 24ULL;
+    WarpTensorDesc iq4_desc;
+    iq4_desc.name = "ple.ngram_embedding";
+    iq4_desc.section = std::string(kSectionPle);
+    iq4_desc.codec = WarpCodec::IQ4_NL_ROW;
+    iq4_desc.shape = {16ULL, ple::kPleRowDim};
+    iq4_desc.data_offset = 0ULL;
+    iq4_desc.data_size = 16ULL * ple::kPleRowBytes;
+    idx.tensors = {i64_desc, iq4_desc};
+
+    const std::string json_text = serialize_tensor_index(idx);
+    auto parsed = parse_tensor_index(json_text);
+    ASSERT_TRUE(parsed.ok()) << parsed.error;
+    ASSERT_EQ(parsed.value->tensors.size(), 2U);
+    EXPECT_EQ(parsed.value->tensors[0].codec, WarpCodec::I64);
+    EXPECT_EQ(parsed.value->tensors[1].codec, WarpCodec::IQ4_NL_ROW);
+
+    std::array<SectionEntry, 2> secs{};
+    std::memcpy(secs[0].name.data(), "dense", 5U);
+    secs[0].size = 4096ULL;
+    std::memcpy(secs[1].name.data(), kSectionPle.data(), kSectionPle.size());
+    secs[1].size = 16ULL * ple::kPleRowBytes;
+    EXPECT_TRUE(validate_tensor_index(*parsed.value, secs).ok());
+
+    // Negative control: mismatched data_size on IQ4_NL_ROW fails validate_tensor_index.
+    parsed.value->tensors[1].data_size -= 18ULL;
+    EXPECT_FALSE(validate_tensor_index(*parsed.value, secs).ok());
 }
 
 } // namespace

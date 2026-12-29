@@ -119,6 +119,30 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_qsa_host
+  SOURCES test_qsa_host.cpp
+  LIBS warp_qsa_host
+)
+
+warp_add_cpu_test(
+  NAME test_hc_host
+  SOURCES test_hc_host.cpp
+  LIBS warp_4hc_host
+)
+
+warp_add_cpu_test(
+  NAME test_ple_host
+  SOURCES test_ple_host.cpp
+  LIBS warp_ple_host
+)
+
+warp_add_cpu_test(
+  NAME test_ple_iouring_tsan
+  SOURCES test_ple_iouring_tsan.cpp
+  LIBS warp_ple_host Threads::Threads
+)
+
+warp_add_cpu_test(
   NAME test_bench
   SOURCES test_bench.cpp
   LIBS warp_bench_core warp_cublaslt nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}
@@ -324,6 +348,8 @@ add_custom_target(warp_tsan_tests
   DEPENDS
     tsan_red_control
     test_gdn_core
+    test_ple_host
+    test_ple_iouring_tsan
     test_prober_host_memory
     test_spsc_and_pools
     test_memory_governor

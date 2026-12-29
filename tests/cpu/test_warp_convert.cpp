@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -387,8 +388,8 @@ TEST(WarpConvertNegativeTest, RejectsInvalidCheckpoints) {
     ScopedTempDir tmp(std::filesystem::current_path());
     const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
 
-    // Unsupported model_type (e.g. llama or not-yet-wired qwen4exp).
-    for (const std::string_view bad_type : {"llama", "qwen4exp"}) {
+    // Unsupported model_type (e.g. llama or unknown_arch).
+    for (const std::string_view bad_type : {"llama", "unknown_arch"}) {
         const auto dir = tmp.path / ("bad_arch_" + std::string(bad_type));
         write_synthetic_gemma4_checkpoint(dir, tensors, false);
         write_text_file(
@@ -4048,6 +4049,550 @@ TEST(WarpConvertEmbeddingGemma2Test, TextOnlyModelPrefixUnfusedGateUpAndValidati
         opts.input_dir = bad_emb_shape;
         opts.output_path = tmp.path / "embg2_bad_emb_shape.warp";
         EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+}
+
+struct SyntheticQwen4Config {
+    std::string model_type = "qwen4_moe";
+    std::string text_model_type = "qwen4_moe_text";
+    std::string root_prefix = "model.language_model.";
+    bool use_tiktoken = true;
+    bool sharded_ple = true;
+    uint32_t ple_shard_count = 12U;
+    uint64_t ple_rows_per_shard = 13ULL; // 12 * 13 = 156 rows (crosses 56-row page boundaries!)
+    bool experts_3d = true;
+    bool include_visual_and_mtp = true;
+};
+
+SyntheticTensor make_i64_tensor(std::string name, std::vector<int64_t> values) {
+    SyntheticTensor t;
+    t.name = std::move(name);
+    t.dtype = DType::I64;
+    t.shape = {values.size()};
+    t.raw_bytes.resize(values.size() * sizeof(int64_t));
+    std::memcpy(t.raw_bytes.data(), values.data(), t.raw_bytes.size());
+    return t;
+}
+
+std::vector<SyntheticTensor> build_synthetic_qwen4_tensors(const SyntheticQwen4Config& cfg,
+                                                           std::vector<float>& out_ple_row_tags) {
+    constexpr uint64_t kVocab = 128ULL;
+    constexpr uint64_t kHidden = 256ULL;
+    constexpr uint64_t kHcCount = 4ULL;
+    constexpr uint64_t kHcHidden = kHcCount * kHidden; // 1024
+    constexpr uint64_t kHcLowrank = 64ULL;
+    constexpr uint64_t kNumExperts = 2ULL;
+    constexpr uint64_t kMoeInter = 256ULL;
+    constexpr uint64_t kSharedInter = 256ULL;
+    constexpr uint64_t kPleEmbedDim = 512ULL; // 4 heads * 128
+    constexpr uint64_t kPleRowDim = ple::kPleRowDim;
+    constexpr uint64_t kNumLayers = 4ULL;
+
+    const std::string& pfx = cfg.root_prefix;
+    std::vector<SyntheticTensor> tensors;
+    tensors.push_back(make_bf16_tensor(pfx + "embed_tokens.weight", {kVocab, kHidden}, 1U));
+
+    for (uint64_t l = 0ULL; l < kNumLayers; ++l) {
+        const std::string lp = std::format("{}layers.{}.", pfx, l);
+        const uint64_t s = 100U + (l * 50U);
+
+        // PLE on 0-based layer 1 (ple_layer_ids = [2]).
+        if (l == 1ULL) {
+            tensors.push_back(
+                make_bf16_tensor(lp + "ple.key_proj.weight", {kHcHidden, kPleEmbedDim}, s + 1U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "ple.value_proj.weight", {kHidden, kPleEmbedDim}, s + 2U));
+            tensors.push_back(make_bf16_tensor(lp + "ple.norm_key.weight", {kHcHidden}, s + 3U));
+            tensors.push_back(make_bf16_tensor(lp + "ple.norm_query.weight", {kHcHidden}, s + 4U));
+            tensors.push_back(make_bf16_tensor(lp + "ple.norm_conv.weight", {kHcHidden}, s + 5U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "ple.conv1d.weight", {kHcHidden, 1ULL, 4ULL}, s + 6U));
+            tensors.push_back(
+                make_i64_tensor(lp + "ple.ple_embedding.layer_multipliers", {101LL, 203LL, 305LL}));
+            tensors.push_back(make_i64_tensor(lp + "ple.ple_embedding.ngram_heads_offsets",
+                                              {0LL, 37LL, 78LL, 121LL}));
+            tensors.push_back(make_i64_tensor(lp + "ple.ple_embedding.ngram_heads_vocab_sizes",
+                                              {37LL, 41LL, 43LL, 47LL}));
+
+            const uint64_t total_rows =
+                static_cast<uint64_t>(cfg.ple_shard_count) * cfg.ple_rows_per_shard;
+            out_ple_row_tags.resize(static_cast<size_t>(total_rows));
+
+            auto make_tagged_ple_rows = [&](std::string name, uint64_t row_base, uint64_t n_rows) {
+                std::vector<uint16_t> bf16(static_cast<size_t>(n_rows * kPleRowDim));
+                for (uint64_t r = 0ULL; r < n_rows; ++r) {
+                    const uint64_t global_row = row_base + r;
+                    // Distinct monotonic tag per global row so numeric shard ordering is verified!
+                    const float base_val =
+                        0.03125F * static_cast<float>(1ULL + (global_row % 63ULL));
+                    const float sign = ((global_row / 63ULL) % 2ULL == 0ULL) ? 1.0F : -1.0F;
+                    const float scale = sign * base_val;
+                    for (uint64_t c = 0ULL; c < kPleRowDim; ++c) {
+                        const size_t lut_idx = ((c % ple::kPleBlockElems) == 0ULL)
+                                                   ? 0U
+                                                   : static_cast<size_t>((c + r) % 16U);
+                        const float v = scale * static_cast<float>(ple::kIq4NlLut[lut_idx]);
+                        bf16[static_cast<size_t>((r * kPleRowDim) + c)] = f32_to_bf16(v);
+                    }
+                    out_ple_row_tags[static_cast<size_t>(global_row)] =
+                        bf16_to_f32(bf16[static_cast<size_t>(r * kPleRowDim)]);
+                }
+                SyntheticTensor t;
+                t.name = std::move(name);
+                t.dtype = DType::BF16;
+                t.shape = {n_rows, kPleRowDim};
+                t.raw_bytes.resize(bf16.size() * sizeof(uint16_t));
+                std::memcpy(t.raw_bytes.data(), bf16.data(), t.raw_bytes.size());
+                return t;
+            };
+
+            if (cfg.sharded_ple) {
+                // Intentionally insert shards in lexicographic/scrambled order so numeric sort
+                // (shard_2 before shard_10) is genuinely tested!
+                for (uint32_t sh = cfg.ple_shard_count; sh > 0U; --sh) {
+                    const uint32_t idx = sh - 1U;
+                    tensors.push_back(make_tagged_ple_rows(
+                        std::format("{}ple.ple_embedding.ngram_embedding.shard_{}.weight", lp, idx),
+                        static_cast<uint64_t>(idx) * cfg.ple_rows_per_shard,
+                        cfg.ple_rows_per_shard));
+                }
+            } else {
+                tensors.push_back(make_tagged_ple_rows(
+                    lp + "ple.ple_embedding.ngram_embedding.weight", 0ULL, total_rows));
+            }
+        }
+
+        // 4-HC attn & mlp.
+        for (const std::string_view hc : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
+            const std::string hcp = lp + std::string(hc);
+            tensors.push_back(make_bf16_tensor(hcp + "hc_norm.weight", {kHcHidden}, s + 10U));
+            tensors.push_back(make_bf16_tensor(hcp + "input_mix_weight_down.weight",
+                                               {kHcLowrank, kHcHidden}, s + 11U));
+            tensors.push_back(make_bf16_tensor(hcp + "input_mix_weight_up.weight",
+                                               {kHcHidden, kHcLowrank}, s + 12U));
+            tensors.push_back(make_bf16_tensor(hcp + "block_inject_weight.weight",
+                                               {kHcCount, kHcHidden}, s + 13U));
+        }
+
+        if (l < 3ULL) {
+            // GDN layer.
+            tensors.push_back(make_bf16_tensor(lp + "linear_attn.in_proj_qkv.weight",
+                                               {256ULL, kHidden}, s + 20U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "linear_attn.in_proj_z.weight", {128ULL, kHidden}, s + 21U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "linear_attn.in_proj_a.weight", {8ULL, kHidden}, s + 22U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "linear_attn.in_proj_b.weight", {8ULL, kHidden}, s + 23U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "linear_attn.conv1d.weight", {256ULL, 1ULL, 4ULL}, s + 24U));
+            tensors.push_back(make_f32_tensor(lp + "linear_attn.A_log", {8ULL}, s + 25U));
+            tensors.push_back(make_f32_tensor(lp + "linear_attn.dt_bias", {8ULL}, s + 26U));
+            tensors.push_back(make_f32_tensor(lp + "linear_attn.norm.weight", {64ULL}, s + 27U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "linear_attn.out_proj.weight", {kHidden, 128ULL}, s + 28U));
+        } else {
+            // QSA layer.
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.q_proj.weight", {512ULL, kHidden}, s + 20U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.k_proj.weight", {64ULL, kHidden}, s + 21U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.v_proj.weight", {64ULL, kHidden}, s + 22U));
+            tensors.push_back(make_bf16_tensor(lp + "self_attn.q_norm.weight", {64ULL}, s + 23U));
+            tensors.push_back(make_bf16_tensor(lp + "self_attn.k_norm.weight", {64ULL}, s + 24U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.o_proj.weight", {kHidden, 256ULL}, s + 25U));
+            tensors.push_back(make_bf16_tensor(lp + "self_attn.indexer.index_qk_proj.weight",
+                                               {160ULL, kHidden}, s + 26U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.indexer.q_layernorm.weight", {32ULL}, s + 27U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.indexer.k_layernorm.weight", {32ULL}, s + 28U));
+        }
+
+        // MoE router + shared expert + routed experts.
+        tensors.push_back(
+            make_bf16_tensor(lp + "mlp.gate.weight", {kNumExperts, kHidden}, s + 30U));
+        tensors.push_back(
+            make_bf16_tensor(lp + "mlp.shared_expert_gate.weight", {1ULL, kHidden}, s + 31U));
+        tensors.push_back(make_bf16_tensor(lp + "mlp.shared_expert.gate_proj.weight",
+                                           {kSharedInter, kHidden}, s + 32U));
+        tensors.push_back(make_bf16_tensor(lp + "mlp.shared_expert.up_proj.weight",
+                                           {kSharedInter, kHidden}, s + 33U));
+        tensors.push_back(make_bf16_tensor(lp + "mlp.shared_expert.down_proj.weight",
+                                           {kHidden, kSharedInter}, s + 34U));
+
+        if (cfg.experts_3d) {
+            tensors.push_back(make_bf16_tensor(lp + "mlp.experts.gate_up_proj",
+                                               {kNumExperts, kMoeInter * 2ULL, kHidden}, s + 35U));
+            tensors.push_back(make_bf16_tensor(lp + "mlp.experts.down_proj",
+                                               {kNumExperts, kHidden, kMoeInter}, s + 36U));
+        } else {
+            for (uint64_t e = 0ULL; e < kNumExperts; ++e) {
+                const std::string ep = std::format("{}mlp.experts.{}.", lp, e);
+                tensors.push_back(make_bf16_tensor(ep + "gate_proj.weight", {kMoeInter, kHidden},
+                                                   s + 35U + (e * 3U)));
+                tensors.push_back(make_bf16_tensor(ep + "up_proj.weight", {kMoeInter, kHidden},
+                                                   s + 36U + (e * 3U)));
+                tensors.push_back(make_bf16_tensor(ep + "down_proj.weight", {kHidden, kMoeInter},
+                                                   s + 37U + (e * 3U)));
+            }
+        }
+    }
+
+    // Root hyper_connection_mixer (use_combine=false -> NO block_inject_weight) and NO final norm!
+    tensors.push_back(
+        make_bf16_tensor(pfx + "hyper_connection_mixer.hc_norm.weight", {kHcHidden}, 900U));
+    tensors.push_back(make_bf16_tensor(pfx + "hyper_connection_mixer.input_mix_weight_down.weight",
+                                       {kHcLowrank, kHcHidden}, 901U));
+    tensors.push_back(make_bf16_tensor(pfx + "hyper_connection_mixer.input_mix_weight_up.weight",
+                                       {kHcHidden, kHcLowrank}, 902U));
+    tensors.push_back(make_bf16_tensor("lm_head.weight", {kVocab, kHidden}, 903U));
+
+    if (cfg.include_visual_and_mtp) {
+        tensors.push_back(
+            make_bf16_tensor("model.visual.patch_embed.proj.weight", {64ULL, 64ULL}, 950U));
+        tensors.push_back(make_bf16_tensor("mtp.fc_hidden.weight", {kHidden, kHidden}, 951U));
+    }
+    return tensors;
+}
+
+void write_synthetic_qwen4_checkpoint(const std::filesystem::path& dir,
+                                      const SyntheticQwen4Config& cfg,
+                                      std::span<const SyntheticTensor> tensors) {
+    std::filesystem::create_directories(dir);
+    nlohmann::json tc{
+        {"model_type", cfg.text_model_type},
+        {"num_hidden_layers", 4},
+        {"hidden_size", 256},
+        {"vocab_size", 128},
+        {"num_attention_heads", 4},
+        {"num_key_value_heads", 1},
+        {"head_dim", 64},
+        {"hc_count", 4},
+        {"hc_lowrank", 64},
+        {"indexer_n_heads", 4},
+        {"indexer_kv_heads", 1},
+        {"indexer_head_dim", 32},
+        {"indexer_compress_ratio", 4},
+        {"indexer_budget", 2048},
+        {"linear_num_key_heads", 4},
+        {"linear_num_value_heads", 8},
+        {"linear_key_head_dim", 32},
+        {"linear_value_head_dim", 32},
+        {"linear_conv_kernel_dim", 4},
+        {"num_experts", 2},
+        {"num_experts_per_tok", 1},
+        {"moe_intermediate_size", 256},
+        {"shared_expert_intermediate_size", 256},
+        {"layer_types", nlohmann::json::array({"linear_attention", "linear_attention",
+                                               "linear_attention", "full_attention"})},
+        {"ple_layer_ids", nlohmann::json::array({2})},
+        {"ple_embed_dim", 512},
+        {"ple_conv_kernel_size", 4},
+        {"ngram_size", 3},
+        {"heads_per_ngram", 2},
+        {"ngram_vocab_size_base", 32},
+        {"make_ngram_vocab_size_divisible_by", 16},
+        {"eos_token_id", 127},
+        {"tie_word_embeddings", false},
+    };
+    if (cfg.sharded_ple) {
+        tc["split_ngram_parts"] = cfg.ple_shard_count;
+    }
+    const nlohmann::json config{
+        {"model_type", cfg.model_type},
+        {"tie_word_embeddings", false},
+        {"text_config", std::move(tc)},
+    };
+    write_text_file(dir / "config.json", config.dump(2));
+    if (cfg.use_tiktoken) {
+        write_text_file(dir / "tiktoken.model", "IQ== 0\nIg== 1\nIw== 2\nJA== 3\n");
+    } else {
+        write_text_file(dir / "tokenizer.json",
+                        R"({"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1}}})");
+    }
+    write_text_file(dir / "tokenizer_config.json", R"({"tokenizer_class":"Qwen4Tokenizer"})");
+    write_text_file(dir / "generation_config.json", R"({"eos_token_id":[127]})");
+    write_safetensors_file(dir / "model.safetensors", tensors);
+}
+
+TEST(WarpConvertQwen4Test, PrunedAbCliFlagsRejected) {
+    const std::array<std::string_view, 6> bad_codec{
+        "--input", "/tmp/in", "--output", "/tmp/out.warp", "--qwen4-fixed-codec", "mxfp8",
+    };
+    EXPECT_FALSE(parse_convert_cli_args(bad_codec).ok());
+
+    const std::array<std::string_view, 6> bad_layout{
+        "--input", "/tmp/in", "--output", "/tmp/out.warp", "--ple-disk-layout", "packed_72b",
+    };
+    EXPECT_FALSE(parse_convert_cli_args(bad_layout).ok());
+
+    const std::array<std::string_view, 6> bad_quant{
+        "--input", "/tmp/in", "--output", "/tmp/out.warp", "--ple-quant-method", "absmax",
+    };
+    EXPECT_FALSE(parse_convert_cli_args(bad_quant).ok());
+}
+
+TEST(WarpConvertQwen4Test, EndToEndFp8PagePackedShardedPleTiktokenAnd2DExperts) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // 1. Official qwen4_moe layout: locked FP8 fixed block, PagePacked56Per4K + L2Refined PLE,
+    //    12 sharded PLE (verifying numeric shard_2 < shard_10 order!), tiktoken.model, 3D experts,
+    //    BF16 embed.
+    {
+        const SyntheticQwen4Config cfg{};
+        std::vector<float> expected_row_col0;
+        const std::vector<SyntheticTensor> tensors =
+            build_synthetic_qwen4_tensors(cfg, expected_row_col0);
+        const auto ckpt_dir = tmp.path / "qwen4_moe_fp8_pagepacked";
+        write_synthetic_qwen4_checkpoint(ckpt_dir, cfg, tensors);
+
+        const auto out_warp = tmp.path / "qwen4_fp8_pagepacked.warp";
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+
+        const auto conv = convert_hf_to_warp(opts, &ops);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+        EXPECT_EQ(conv.value->arch_id, WarpArchId::QWEN4EXP);
+        EXPECT_EQ(conv.value->model_id, "qwen4:35b-a3b");
+
+        const VerifyReport quick = verify_warp_file(out_warp, VerifyOptions{.quick = true});
+        ASSERT_TRUE(quick.valid) << verify_report_to_text(quick);
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+        EXPECT_EQ(full.arch_name, "qwen4_moe");
+
+        // Measure fast open latency (< 1 ms, typically < 0.1 ms).
+        const auto t0 = std::chrono::steady_clock::now();
+        auto wf_res = WarpFile::open(out_warp);
+        const auto t1 = std::chrono::steady_clock::now();
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const double open_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        EXPECT_LT(open_ms, 5.0);
+        const WarpFile& wf = *wf_res.value;
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("arch").get<std::string>(), "qwen4_moe");
+        EXPECT_EQ(meta.at("tokenizer_format").get<std::string>(), "tiktoken");
+        EXPECT_EQ(meta.at("embed_placement").get<std::string>(), "pinned_ram");
+        EXPECT_TRUE(meta.at("capabilities").at("moe").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("ple").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("dflash").get<bool>());
+        EXPECT_EQ(meta.at("ple").at("ple_layout").get<std::string>(), kWarpPleDiskLayout);
+        EXPECT_EQ(meta.at("ple").at("row_count").get<uint64_t>(), 156ULL);
+        EXPECT_EQ(meta.at("ple").at("seed").get<uint64_t>(), 1234ULL);
+        EXPECT_EQ(meta.at("ple").at("eos_token_id").get<uint64_t>(), 127ULL);
+        EXPECT_EQ(meta.at("ple").at("iq4_nl_scale_method").get<std::string>(), kWarpPleScaleMethod);
+
+        auto tok_text = wf.read_section_text("tokenizer");
+        ASSERT_TRUE(tok_text.ok());
+        EXPECT_EQ(*tok_text.value, "IQ== 0\nIg== 1\nIw== 2\nJA== 3\n");
+
+        // Verify PLE section rows are in exact numeric shard order (shard_2 before shard_10!)
+        // and packed across 3 PagePacked56Per4K 4 KiB pages.
+        const SectionEntry* ple_sec = wf.find_section(kSectionPle);
+        ASSERT_NE(ple_sec, nullptr);
+        EXPECT_EQ(ple_sec->alignment, kWarpAlign2M);
+        EXPECT_EQ(ple_sec->size, ple::compute_ple_section_bytes(156ULL));
+        EXPECT_EQ(ple_sec->size, 3ULL * ple::kPlePageBytes);
+        auto ple_bytes = wf.read_section_bytes(kSectionPle);
+        ASSERT_TRUE(ple_bytes.ok());
+        for (uint64_t r = 0ULL; r < 156ULL; ++r) {
+            const ple::PleDiskReadSpan span = ple::compute_ple_disk_read_span(0ULL, r);
+            const uint64_t row_off = span.aligned_offset + span.intra_offset;
+            const auto row_u8 = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(ple_bytes.value->data() + row_off),
+                ple::kPleRowBytes);
+            auto deq_row = dequantize_iq4_nl_rows(row_u8, 1ULL, ple::kPleRowDim);
+            ASSERT_TRUE(deq_row.ok()) << deq_row.error;
+            const float tol =
+                std::max(1e-3F, 0.01F * std::fabs(expected_row_col0[static_cast<size_t>(r)]));
+            EXPECT_NEAR((*deq_row.value)[0], expected_row_col0[static_cast<size_t>(r)], tol)
+                << "row=" << r << " (checks numeric shard order)";
+        }
+
+        // Verify skipped visual/mtp tensors, absence of norm.weight, presence of I64 PLE tables,
+        // and FP8 fixed-block linears (never 4-bit for 4-HC!).
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        const WarpTensorIndex& idx = *idx_res.value;
+        EXPECT_EQ(idx.find("model.language_model.norm.weight"), nullptr);
+        EXPECT_EQ(idx.find("model.visual.patch_embed.proj.weight"), nullptr);
+        EXPECT_EQ(idx.find("mtp.fc_hidden.weight"), nullptr);
+        ASSERT_NE(idx.find("model.language_model.lm_head.weight"), nullptr);
+        EXPECT_EQ(idx.find("model.language_model.lm_head.weight")->codec, WarpCodec::FP8);
+        ASSERT_NE(idx.find("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_"
+                           "down.weight"),
+                  nullptr);
+        EXPECT_EQ(idx.find("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_"
+                           "down.weight")
+                      ->codec,
+                  WarpCodec::FP8);
+        ASSERT_NE(idx.find("model.language_model.layers.0.attn_hyper_connection.block_inject_"
+                           "weight.weight"),
+                  nullptr);
+        EXPECT_EQ(idx.find("model.language_model.layers.0.attn_hyper_connection.block_inject_"
+                           "weight.weight")
+                      ->codec,
+                  WarpCodec::BF16);
+        ASSERT_NE(idx.find("model.language_model.layers.1.ple.ple_embedding.layer_multipliers"),
+                  nullptr);
+        EXPECT_EQ(
+            idx.find("model.language_model.layers.1.ple.ple_embedding.layer_multipliers")->codec,
+            WarpCodec::I64);
+        ASSERT_NE(idx.find("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"),
+                  nullptr);
+        EXPECT_EQ(
+            idx.find("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight")->codec,
+            WarpCodec::FP8);
+
+        // Verify experts.layout has 0 B tail padding for NVFP4_PLANES [256x256] and verify
+        // exact production Qwen4-35B-A3B [40x256, 512x2048] MoE layout math.
+        auto layout_text = wf.read_section_text(kSectionExpertsLayout);
+        ASSERT_TRUE(layout_text.ok());
+        auto parsed_layout = parse_moe_layout_json(*layout_text.value);
+        ASSERT_TRUE(parsed_layout.ok());
+        EXPECT_EQ(parsed_layout.value->codec, WarpCodec::NVFP4_PLANES);
+        EXPECT_EQ(parsed_layout.value->tail_pad_bytes, 0ULL);
+        EXPECT_EQ(parsed_layout.value->activation, MoeActivation::SwiGlu);
+        EXPECT_EQ(parsed_layout.value->router_policy, MoeRouterPolicy::SoftmaxTopK);
+
+        const auto prod_moe = compute_moe_blob_layout(MoeBlobLayoutSpec{
+            .codec = WarpCodec::NVFP4_PLANES,
+            .activation = MoeActivation::SwiGlu,
+            .router_policy = MoeRouterPolicy::SoftmaxTopK,
+            .num_layers = 40U,
+            .num_experts = 256U,
+            .top_k = 8U,
+            .hidden_size = 2048U,
+            .intermediate_size = 512U,
+            .norm_topk_prob = true,
+        });
+        ASSERT_TRUE(prod_moe.ok());
+        EXPECT_EQ(prod_moe.value->blob_stride_bytes, 1'769'472ULL);
+        EXPECT_EQ(prod_moe.value->tail_pad_bytes, 0ULL);
+        EXPECT_EQ(prod_moe.value->total_experts_bytes, 18'119'393'280ULL);
+        EXPECT_EQ(prod_moe.value->num_layers * prod_moe.value->num_experts *
+                      kWarpMoeNvfp4GlobalScalesPerExpert * sizeof(float),
+                  122'880ULL);
+        const auto prod_prof = make_uniform_moe_profile(40U, 256U);
+        ASSERT_TRUE(prod_prof.ok());
+        const auto prod_prof_bytes = serialize_moe_prof(*prod_prof.value);
+        ASSERT_TRUE(prod_prof_bytes.ok());
+        EXPECT_EQ(prod_prof_bytes.value->size(), sizeof(MoeProfHeader) + 40'960ULL);
+    }
+
+    // 2. Synthetic qwen4_exp variant: locked FP8 fixed block + MXFP8 embed_tokens +
+    //    PagePacked56Per4K + 2D per-expert layout + custom expert profile + unfused gate/up.
+    {
+        SyntheticQwen4Config cfg{};
+        cfg.model_type = "qwen4_exp";
+        cfg.text_model_type = "qwen4_exp_text";
+        cfg.experts_3d = false;
+        cfg.sharded_ple = true;
+        std::vector<float> expected_row_col0;
+        const std::vector<SyntheticTensor> tensors =
+            build_synthetic_qwen4_tensors(cfg, expected_row_col0);
+        const auto ckpt_dir = tmp.path / "qwen4_exp_2d_experts";
+        write_synthetic_qwen4_checkpoint(ckpt_dir, cfg, tensors);
+
+        const auto prof_path = tmp.path / "custom_qwen4_prof.json";
+        write_text_file(
+            prof_path,
+            nlohmann::json(
+                {
+                    {"num_layers", 4},
+                    {"num_experts", 2},
+                    {"frequencies", {{0.7F, 0.3F}, {0.4F, 0.6F}, {0.8F, 0.2F}, {0.5F, 0.5F}}},
+                })
+                .dump(2));
+
+        const auto out_warp = tmp.path / "qwen4_exp_2d_experts.warp";
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.expert_profile_path = prof_path;
+        opts.num_threads = 2U;
+        opts.embedding_precision = EmbeddingPrecision::MXFP8;
+        opts.fuse_gate_up = false;
+
+        const auto conv = convert_hf_to_warp(opts, &ops);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok());
+        const WarpFile& wf = *wf_res.value;
+
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok());
+        EXPECT_EQ(idx_res.value->find("model.language_model.embed_tokens.weight")->codec,
+                  WarpCodec::MXFP8);
+        EXPECT_EQ(idx_res.value->find("model.language_model.lm_head.weight")->codec,
+                  WarpCodec::FP8);
+        EXPECT_NE(
+            idx_res.value->find("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"),
+            nullptr);
+
+        // Verify every row via compute_ple_disk_read_span() across the 3 4KiB pages (156 rows).
+        const SectionEntry* ple_sec = wf.find_section(kSectionPle);
+        ASSERT_NE(ple_sec, nullptr);
+        EXPECT_EQ(ple_sec->size, 3ULL * ple::kPlePageBytes);
+        auto ple_bytes = wf.read_section_bytes(kSectionPle);
+        ASSERT_TRUE(ple_bytes.ok());
+        for (uint64_t r = 0ULL; r < 156ULL; ++r) {
+            const ple::PleDiskReadSpan span = ple::compute_ple_disk_read_span(0ULL, r);
+            const uint64_t row_off = span.aligned_offset + span.intra_offset;
+            const auto row_u8 = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(ple_bytes.value->data() + row_off),
+                ple::kPleRowBytes);
+            auto deq_row = dequantize_iq4_nl_rows(row_u8, 1ULL, ple::kPleRowDim);
+            ASSERT_TRUE(deq_row.ok()) << deq_row.error;
+            const float tol =
+                std::max(1e-3F, 0.01F * std::fabs(expected_row_col0[static_cast<size_t>(r)]));
+            EXPECT_NEAR((*deq_row.value)[0], expected_row_col0[static_cast<size_t>(r)], tol)
+                << "row=" << r;
+        }
+    }
+
+    // 3. Negative control: gap in PLE shard numbering must fail conversion cleanly.
+    {
+        SyntheticQwen4Config cfg{};
+        cfg.ple_shard_count = 3U;
+        std::vector<float> tags;
+        std::vector<SyntheticTensor> tensors = build_synthetic_qwen4_tensors(cfg, tags);
+        for (SyntheticTensor& t : tensors) {
+            if (t.name.ends_with("shard_1.weight")) {
+                t.name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_9."
+                         "weight";
+                break;
+            }
+        }
+        const auto bad_dir = tmp.path / "qwen4_bad_shards";
+        write_synthetic_qwen4_checkpoint(bad_dir, cfg, tensors);
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend ops = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "qwen4_bad_shards.warp";
+        const auto res = convert_hf_to_warp(opts, &ops);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("contiguous"), std::string::npos) << res.error;
     }
 }
 

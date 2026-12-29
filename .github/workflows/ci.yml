@@ -163,6 +163,10 @@ jobs:
           cmake -DTARGET_FILE=build/libwarp_model_gemma4_12b.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_model_gemma4_26b.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_gdn.a -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_qsa.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_qsa_sm120a.a -DEXPECTED_ARCH=sm_120a -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_4hc_tap.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_ple.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_sampling_gpu.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_speculative_mtp.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_convert_gpu.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
@@ -182,6 +186,14 @@ jobs:
             echo "error: check_kernel_stack accepted sm_120 MoE archive under EXPECTED_ARCH=sm_120a" >&2
             exit 1
           fi
+          if cmake -DTARGET_FILE=build/libwarp_qsa_sm120a.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake 2>/dev/null; then
+            echo "error: check_kernel_stack accepted sm_120a QSA archive under EXPECTED_ARCH=sm_120" >&2
+            exit 1
+          fi
+          if cmake -DTARGET_FILE=build/libwarp_qsa.a -DEXPECTED_ARCH=sm_120a -P cmake/check_kernel_stack.cmake 2>/dev/null; then
+            echo "error: check_kernel_stack accepted sm_120 QSA archive under EXPECTED_ARCH=sm_120a" >&2
+            exit 1
+          fi
           python3 tools/check_pdl_order.py \
             build/libwarp_kernels_dense_int4.a \
             build/libwarp_kernels_sm120a.a \
@@ -196,6 +208,10 @@ jobs:
             build/libwarp_model_gemma4_12b.a \
             build/libwarp_model_gemma4_26b.a \
             build/libwarp_gdn.a \
+            build/libwarp_qsa.a \
+            build/libwarp_qsa_sm120a.a \
+            build/libwarp_4hc_tap.a \
+            build/libwarp_ple.a \
             build/libwarp_sampling_gpu.a \
             build/libwarp_speculative_mtp.a \
             build/libwarp_convert_gpu.a \
@@ -219,7 +235,7 @@ jobs:
               exit 1
             fi
           done
-          for target in build/libwarp_format.a build/libwarp_gdn_host.a build/libwarp_vmm_core.a build/libwarp_kernels_host.a build/libwarp_kernels_cpu.a build/libwarp_speculative_core.a build/libwarp_bench_core.a build/warp-verify; do
+          for target in build/libwarp_format.a build/libwarp_gdn_host.a build/libwarp_qsa_host.a build/libwarp_4hc_host.a build/libwarp_ple_host.a build/libwarp_vmm_core.a build/libwarp_kernels_host.a build/libwarp_kernels_cpu.a build/libwarp_speculative_core.a build/libwarp_bench_core.a build/warp-verify; do
             nm_out="$(nm "${target}")"
             if grep -qE '__cudaRegisterFatBinary|cudaLaunchKernel|cudaMalloc' <<<"${nm_out}"; then
               echo "error: ${target} must remain CPU-only (found forbidden CUDA symbols)" >&2

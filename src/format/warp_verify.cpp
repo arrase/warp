@@ -3,6 +3,7 @@
 #include "format_internal.hpp"
 #include "json_parse.hpp"
 #include "warp/moe_layout.hpp"
+#include "warp/ple/ple_types.hpp"
 #include "warp/warp_convert.hpp"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -1138,12 +1140,173 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
     }
 }
 
+struct VerifiedPleMeta {
+    uint64_t row_count = 0ULL;
+};
+
 struct VerifiedMetaOutputs {
     std::optional<size_t> readout_code_count;
     std::optional<VerifiedVisionMeta> vision_meta;
     std::optional<VerifiedAudioMeta> audio_meta;
     std::optional<VerifiedGemma4UnifiedMeta> unified_meta;
+    std::optional<VerifiedPleMeta> ple_meta;
 };
+
+void verify_meta_tokenizer(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+                           std::vector<std::string>& errors) {
+    const auto tf_it = doc.find("tokenizer_format");
+    if (tf_it == doc.end() || tf_it->is_null()) {
+        return;
+    }
+    if (!tf_it->is_string()) {
+        errors.emplace_back("meta section tokenizer_format must be a string");
+        return;
+    }
+    const std::string_view fmt = tf_it->get_ref<const std::string&>();
+    if (fmt != "hf_tokenizer_json" && fmt != "tiktoken") {
+        errors.push_back(std::format(
+            "meta section tokenizer_format '{}' must be 'hf_tokenizer_json' or 'tiktoken'", fmt));
+        return;
+    }
+    const SectionEntry* tok_sec = find_active_section(active_sections, "tokenizer");
+    if (tok_sec == nullptr) {
+        errors.emplace_back("meta section specifies tokenizer_format without a 'tokenizer' "
+                            "section");
+        return;
+    }
+    if (tok_sec->alignment != kWarpAlign4K) {
+        errors.push_back(std::format("tokenizer section must use ALIGN_4K alignment (got {})",
+                                     tok_sec->alignment));
+    }
+}
+
+void verify_meta_ple_fields(const nlohmann::json& ple_obj,
+                            std::optional<VerifiedPleMeta>& out_ple_meta,
+                            std::vector<std::string>& errors) {
+    constexpr std::array<std::string_view, 6> kPosU64Keys = {
+        "ple_embed_dim",
+        "ple_conv_kernel_size",
+        "heads_per_ngram",
+        "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by",
+        "row_count",
+    };
+    bool ok = true;
+    for (const std::string_view key : kPosU64Keys) {
+        if (!has_valid_u64(ple_obj, key, true)) {
+            errors.push_back(std::format("meta section ple.{} must be a positive integer", key));
+            ok = false;
+        }
+    }
+    uint64_t ngram_size = 0ULL;
+    if (!ple_obj.contains("ngram_size") || !parse_u64(ple_obj.at("ngram_size"), ngram_size) ||
+        ngram_size < 2ULL) {
+        errors.emplace_back("meta section ple.ngram_size must be an integer >= 2");
+        ok = false;
+    }
+    if (ok) {
+        uint64_t ple_embed_dim = 0ULL;
+        uint64_t heads_per_ngram = 0ULL;
+        (void)parse_u64(ple_obj.at("ple_embed_dim"), ple_embed_dim);
+        (void)parse_u64(ple_obj.at("heads_per_ngram"), heads_per_ngram);
+        uint64_t total_heads = 0ULL;
+        uint64_t expected_embed_dim = 0ULL;
+        if (!checked_mul_u64(ngram_size - 1ULL, heads_per_ngram, total_heads) ||
+            !checked_mul_u64(total_heads, static_cast<uint64_t>(ple::kPleRowDim),
+                             expected_embed_dim)) {
+            errors.emplace_back(
+                "meta section ple.(ngram_size - 1) * heads_per_ngram * row_dim overflows uint64");
+            ok = false;
+        } else if (expected_embed_dim != ple_embed_dim) {
+            errors.push_back(std::format("meta section ple.ple_embed_dim ({}) does not match "
+                                         "(ngram_size - 1) * heads_per_ngram * {} ({})",
+                                         ple_embed_dim, ple::kPleRowDim, expected_embed_dim));
+            ok = false;
+        }
+    }
+    for (const std::string_view key : {"seed", "eos_token_id"}) {
+        if (!has_valid_u64(ple_obj, key, false)) {
+            errors.push_back(
+                std::format("meta section ple.{} must be a non-negative integer", key));
+        }
+    }
+    if (const auto lids_it = ple_obj.find("ple_layer_ids");
+        lids_it == ple_obj.end() || !lids_it->is_array() || lids_it->empty()) {
+        errors.emplace_back(
+            "meta section ple.ple_layer_ids must be a non-empty array of positive integers");
+    } else {
+        for (size_t i = 0U; i < lids_it->size(); ++i) {
+            uint64_t lid = 0ULL;
+            if (!parse_u64((*lids_it)[i], lid) || lid == 0ULL) {
+                errors.push_back(std::format(
+                    "meta section ple.ple_layer_ids[{}] must be a positive integer", i));
+            }
+        }
+    }
+    if (const auto rd_it = ple_obj.find("row_dim"); rd_it != ple_obj.end() && !rd_it->is_null()) {
+        uint64_t row_dim = 0ULL;
+        if (!parse_u64(*rd_it, row_dim) || row_dim != ple::kPleRowDim) {
+            errors.push_back(
+                std::format("meta section ple.row_dim must equal {}", ple::kPleRowDim));
+        }
+    }
+    if (const auto codec_it = ple_obj.find("codec");
+        codec_it != ple_obj.end() && !codec_it->is_null() &&
+        (!codec_it->is_string() ||
+         codec_it->get_ref<const std::string&>() != warp_codec_name(WarpCodec::IQ4_NL_ROW))) {
+        errors.emplace_back("meta section ple.codec must be 'IQ4_NL_ROW'");
+    }
+    if (const auto meth_it = ple_obj.find("iq4_nl_scale_method");
+        meth_it != ple_obj.end() && !meth_it->is_null() &&
+        (!meth_it->is_string() || meth_it->get_ref<const std::string&>() != kWarpPleScaleMethod)) {
+        errors.emplace_back("meta section ple.iq4_nl_scale_method must be 'l2_refined'");
+    }
+
+    if (const auto lay_it = ple_obj.find("ple_layout");
+        lay_it == ple_obj.end() || !lay_it->is_string()) {
+        errors.emplace_back("meta section ple.ple_layout must be a string");
+        ok = false;
+    } else if (lay_it->get_ref<const std::string&>() != kWarpPleDiskLayout) {
+        errors.push_back(std::format("meta section ple.ple_layout '{}' must be '{}'",
+                                     lay_it->get_ref<const std::string&>(), kWarpPleDiskLayout));
+        ok = false;
+    }
+
+    if (ok) {
+        uint64_t row_count = 0ULL;
+        (void)parse_u64(ple_obj.at("row_count"), row_count);
+        out_ple_meta = VerifiedPleMeta{.row_count = row_count};
+    }
+}
+
+void verify_meta_ple(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+                     std::optional<VerifiedPleMeta>& out_ple_meta,
+                     std::vector<std::string>& errors) {
+    const SectionEntry* ple_sec = find_active_section(active_sections, kSectionPle);
+    if (ple_sec == nullptr) {
+        if (const auto ple_it = doc.find("ple"); ple_it != doc.end() && !ple_it->is_null()) {
+            errors.emplace_back("meta section contains 'ple' metadata without a 'ple' section");
+        }
+        if (has_capability_true(doc, "ple")) {
+            errors.emplace_back("meta section capabilities.ple is true without a 'ple' section");
+        }
+        return;
+    }
+
+    if (const auto caps_it = doc.find("capabilities");
+        caps_it != doc.end() && caps_it->is_object() && !has_capability_true(doc, "ple")) {
+        errors.emplace_back(
+            "meta section capabilities.ple must be true when 'ple' section is present");
+    }
+
+    const auto ple_it = doc.find("ple");
+    if (ple_it == doc.end() || !ple_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'ple' must be a JSON object when 'ple' section is present");
+        return;
+    }
+    verify_meta_ple_fields(*ple_it, out_ple_meta, errors);
+}
 
 void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
                          std::span<const SectionEntry> active_sections,
@@ -1173,10 +1336,12 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
         errors.push_back(
             std::format("meta section arch does not match header arch '{}'", expected_arch));
     }
+    verify_meta_tokenizer(doc, active_sections, errors);
     verify_meta_embed_and_readout(doc, active_sections, out_meta.readout_code_count, errors);
     verify_meta_drafter(doc, active_sections, errors);
     verify_meta_vision(doc, active_sections, out_meta.vision_meta, out_meta.audio_meta,
                        out_meta.unified_meta, errors);
+    verify_meta_ple(doc, active_sections, out_meta.ple_meta, errors);
     const auto fp_it = doc.find("footprint");
     if (fp_it == doc.end() || !fp_it->is_object()) {
         errors.emplace_back("meta section footprint must be a JSON object");
@@ -2161,6 +2326,192 @@ void verify_gemma4_unified_section(int fd, std::span<const SectionEntry> active_
     }
 }
 
+constexpr uint64_t kPleVerifyPagesPerChunk = 256ULL; // 1 MiB (256 * 4096 B)
+
+Result<bool> check_iq4_nl_row_scales(std::span<const std::byte> row_bytes, uint64_t row_index,
+                                     uint64_t row_file_offset, std::string_view label) {
+    for (uint32_t blk = 0U; blk < ple::kPleBlocksPerRow; ++blk) {
+        const size_t scale_off =
+            (static_cast<size_t>(blk) * ple::kPleBlockBytes) + ple::kPleBlockScaleOffsetBytes;
+        const auto lo = std::to_integer<uint16_t>(row_bytes[scale_off]);
+        const auto hi = std::to_integer<uint16_t>(row_bytes[scale_off + 1U]);
+        if (const auto raw_scale = static_cast<uint16_t>(lo | static_cast<uint16_t>(hi << 8U));
+            (raw_scale & 0x7C00U) == 0x7C00U) {
+            return Result<bool>::failure(std::format(
+                "{} contains non-finite IQ4_NL_ROW FP16 scale 0x{:04X} at row {}, block {} (file "
+                "offset {})",
+                label, raw_scale, row_index, blk, row_file_offset + scale_off));
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> verify_ple_page_packed_chunk(int fd, uint64_t section_offset, uint64_t total_rows,
+                                          uint64_t page_start, uint64_t page_count,
+                                          std::vector<std::byte>& buf) {
+    const uint64_t byte_len = page_count * ple::kPlePageBytes;
+    const uint64_t chunk_off = section_offset + (page_start * ple::kPlePageBytes);
+    if (buf.size() < byte_len) {
+        buf.resize(static_cast<size_t>(byte_len));
+    }
+    if (int err = 0; !read_exact_pread(fd, buf.data(), byte_len, chunk_off, err)) {
+        const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+        return Result<bool>::failure(
+            std::format("failed reading ple section at page {}: {}", page_start, detail));
+    }
+    for (uint64_t p = 0ULL; p < page_count; ++p) {
+        const uint64_t page_idx = page_start + p;
+        const uint64_t page_file_off = chunk_off + (p * ple::kPlePageBytes);
+        const std::byte* const page_ptr = buf.data() + static_cast<size_t>(p * ple::kPlePageBytes);
+        const uint64_t first_row = page_idx * ple::kPlePagePackedRowsPer4K;
+        const uint64_t rows_on_page =
+            std::min<uint64_t>(ple::kPlePagePackedRowsPer4K, total_rows - first_row);
+
+        for (uint64_t slot = 0ULL; slot < rows_on_page; ++slot) {
+            const uint64_t intra_off = slot * ple::kPleRowBytes;
+            const auto row_span =
+                std::span<const std::byte>(page_ptr + intra_off, ple::kPleRowBytes);
+            if (auto r = check_iq4_nl_row_scales(row_span, first_row + slot,
+                                                 page_file_off + intra_off, "ple section");
+                !r.ok()) {
+                return r;
+            }
+        }
+
+        const uint64_t tail_off = rows_on_page * ple::kPleRowBytes;
+        const uint64_t tail_len = ple::kPlePageBytes - tail_off;
+        if (const std::span<const std::byte> tail_span(page_ptr + tail_off,
+                                                       static_cast<size_t>(tail_len));
+            !all_bytes_zero_u64(tail_span)) {
+            return Result<bool>::failure(
+                format_nonzero_byte_error(tail_span, page_file_off + tail_off,
+                                          std::format("ple page {} tail padding", page_idx)));
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+struct PleVerifyPoolState {
+    int fd = -1;
+    uint64_t section_offset = 0ULL;
+    uint64_t total_rows = 0ULL;
+    uint64_t total_pages = 0ULL;
+    uint64_t num_chunks = 0ULL;
+    std::atomic<uint64_t> next_chunk{0ULL};
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+    std::mutex err_mu;
+    std::string first_err;
+
+    void record_error(std::string msg) {
+        std::scoped_lock lock(err_mu);
+        if (first_err.empty()) {
+            first_err = std::move(msg);
+        }
+        failed.store(true);
+    }
+};
+
+void run_ple_verify_worker(PleVerifyPoolState& state, bool own_fd,
+                           std::vector<std::byte>* external_buf) noexcept {
+    try {
+        const ScopedFd local_fd(own_fd ? open_worker_fd(state.fd) : -1);
+        const int worker_fd = (local_fd.get() >= 0) ? local_fd.get() : state.fd;
+        std::vector<std::byte> local_buf;
+        std::vector<std::byte>& buf = (external_buf != nullptr) ? *external_buf : local_buf;
+
+        while (!state.failed.load()) {
+            const uint64_t chunk_idx = state.next_chunk.fetch_add(1ULL);
+            if (chunk_idx >= state.num_chunks) {
+                return;
+            }
+            const uint64_t p0 = chunk_idx * kPleVerifyPagesPerChunk;
+            const uint64_t count =
+                std::min<uint64_t>(kPleVerifyPagesPerChunk, state.total_pages - p0);
+            Result<bool> res = verify_ple_page_packed_chunk(worker_fd, state.section_offset,
+                                                            state.total_rows, p0, count, buf);
+            (void)::posix_fadvise(
+                worker_fd, static_cast<off_t>(state.section_offset + (p0 * ple::kPlePageBytes)),
+                static_cast<off_t>(count * ple::kPlePageBytes), POSIX_FADV_DONTNEED);
+            if (!res.ok()) {
+                state.record_error(std::move(res.error));
+                return;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("worker out of memory");
+        state.failed.store(true);
+    } catch (const std::exception&) {
+        state.fatal_err.store("worker threw unexpected exception");
+        state.failed.store(true);
+    }
+}
+
+void verify_ple_section(int fd, std::span<const SectionEntry> active_sections,
+                        const std::optional<VerifiedPleMeta>& ple_meta, bool full_mode,
+                        size_t num_threads, std::vector<std::byte>& buf,
+                        std::vector<std::string>& errors) {
+    const SectionEntry* ple_sec = find_active_section(active_sections, kSectionPle);
+    if (ple_sec == nullptr) {
+        return;
+    }
+    if (ple_sec->alignment != kWarpAlign2M) {
+        errors.push_back(
+            std::format("ple section must use ALIGN_2M alignment (got {})", ple_sec->alignment));
+    }
+    if (!ple_meta.has_value()) {
+        if (find_active_section(active_sections, "meta") == nullptr &&
+            (ple_sec->size % ple::kPlePageBytes) != 0ULL) {
+            errors.push_back(std::format("ple section size ({}) is not a multiple of {} bytes",
+                                         ple_sec->size, ple::kPlePageBytes));
+        }
+        return;
+    }
+
+    const uint64_t expected_bytes = ple::compute_ple_section_bytes(ple_meta->row_count);
+    if (expected_bytes == 0ULL || ple_sec->size != expected_bytes) {
+        errors.push_back(std::format(
+            "ple section size ({}) does not match expected compute_ple_section_bytes({}) ({})",
+            ple_sec->size, ple_meta->row_count, expected_bytes));
+        return;
+    }
+    if (!full_mode) {
+        return;
+    }
+
+    PleVerifyPoolState state;
+    state.fd = fd;
+    state.section_offset = ple_sec->offset;
+    state.total_rows = ple_meta->row_count;
+    state.total_pages = ((ple_meta->row_count - 1ULL) / ple::kPlePagePackedRowsPer4K) + 1ULL;
+    state.num_chunks =
+        (state.total_pages + kPleVerifyPagesPerChunk - 1ULL) / kPleVerifyPagesPerChunk;
+
+    const size_t requested = (num_threads == 0U) ? default_worker_threads(8U)
+                                                 : std::min<size_t>(num_threads, kMaxVerifyThreads);
+    const auto active_threads = static_cast<size_t>(
+        std::min<uint64_t>(requested, std::max<uint64_t>(1ULL, state.num_chunks)));
+
+    if (active_threads <= 1U) {
+        run_ple_verify_worker(state, false, &buf);
+    } else {
+        std::vector<std::jthread> pool;
+        pool.reserve(active_threads - 1U);
+        for (size_t t = 1U; t < active_threads; ++t) {
+            pool.emplace_back(run_ple_verify_worker, std::ref(state), true, nullptr);
+        }
+        run_ple_verify_worker(state, false, &buf);
+    }
+
+    (void)::posix_fadvise(fd, static_cast<off_t>(ple_sec->offset),
+                          static_cast<off_t>(ple_sec->stored_size), POSIX_FADV_DONTNEED);
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
+        errors.emplace_back(fatal);
+    } else if (!state.first_err.empty()) {
+        errors.push_back(std::move(state.first_err));
+    }
+}
+
 void verify_embedding_gemma2_sections(int fd, uint32_t arch_id,
                                       std::span<const SectionEntry> active_sections,
                                       const std::optional<WarpTensorIndex>& index, bool full_mode,
@@ -2287,11 +2638,78 @@ Result<bool> verify_int4_tensor_scales(int fd, const WarpTensorDesc& desc,
         });
 }
 
+Result<bool> verify_iq4_nl_tensor_scales(int fd, const WarpTensorDesc& desc,
+                                         uint64_t data_file_offset, std::vector<std::byte>& buf) {
+    if (desc.shape.size() != 2U) {
+        return Result<bool>::failure(std::format("IQ4_NL_ROW tensor '{}' must be 2D", desc.name));
+    }
+    const uint64_t row_bytes = iq4_nl_row_bytes(desc.shape[1]);
+    if (row_bytes == 0ULL) {
+        return Result<bool>::failure(std::format(
+            "IQ4_NL_ROW tensor '{}' has invalid row dimension {}", desc.name, desc.shape[1]));
+    }
+    const uint64_t blocks_per_row = desc.shape[1] / ple::kPleBlockElems;
+    const uint64_t rows_per_chunk = std::max<uint64_t>(1ULL, kVerifyChunkBytes / row_bytes);
+    const auto cap =
+        static_cast<size_t>(std::min<uint64_t>(desc.data_size, rows_per_chunk * row_bytes));
+    if (buf.size() < cap) {
+        buf.resize(cap);
+    }
+
+    uint64_t row_done = 0ULL;
+    Result<bool> result = Result<bool>::success(true);
+    while (row_done < desc.shape[0] && result.ok()) {
+        const uint64_t chunk_rows = std::min<uint64_t>(rows_per_chunk, desc.shape[0] - row_done);
+        const uint64_t chunk_bytes = chunk_rows * row_bytes;
+        const uint64_t chunk_off = data_file_offset + (row_done * row_bytes);
+        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk_bytes, chunk_off, err)) {
+            const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+            result = Result<bool>::failure(std::format(
+                "failed reading IQ4_NL_ROW data for tensor '{}': {}", desc.name, detail));
+            break;
+        }
+        for (uint64_t r = 0ULL; r < chunk_rows && result.ok(); ++r) {
+            for (uint64_t blk = 0ULL; blk < blocks_per_row; ++blk) {
+                const auto scale_off = static_cast<size_t>(
+                    (r * row_bytes) + (blk * ple::kPleBlockBytes) + ple::kPleBlockScaleOffsetBytes);
+                const auto lo = std::to_integer<uint16_t>(buf[scale_off]);
+                const auto hi = std::to_integer<uint16_t>(buf[scale_off + 1U]);
+                if (const auto raw_scale =
+                        static_cast<uint16_t>(lo | static_cast<uint16_t>(hi << 8U));
+                    (raw_scale & 0x7C00U) == 0x7C00U) {
+                    result = Result<bool>::failure(std::format(
+                        "IQ4_NL_ROW tensor '{}' contains non-finite FP16 scale 0x{:04X} at row "
+                        "{}, block {} (file offset {})",
+                        desc.name, raw_scale, row_done + r, blk, chunk_off + scale_off));
+                    break;
+                }
+            }
+        }
+        row_done += chunk_rows;
+    }
+    (void)::posix_fadvise(fd, static_cast<off_t>(data_file_offset),
+                          static_cast<off_t>(desc.data_size), POSIX_FADV_DONTNEED);
+    return result;
+}
+
 void verify_quantized_scales(int fd, std::span<const SectionEntry> active_sections,
                              const WarpTensorIndex& index, std::vector<std::byte>& buf,
                              std::vector<std::string>& errors) {
     using enum WarpCodec;
     for (const WarpTensorDesc& desc : index.tensors) {
+        if (desc.codec == IQ4_NL_ROW) {
+            const SectionEntry* sec = find_active_section(active_sections, desc.section);
+            if (sec == nullptr || desc.data_offset > sec->size ||
+                desc.data_size > sec->size - desc.data_offset) {
+                continue;
+            }
+            if (auto res =
+                    verify_iq4_nl_tensor_scales(fd, desc, sec->offset + desc.data_offset, buf);
+                !res.ok()) {
+                errors.push_back(std::move(res.error));
+            }
+            continue;
+        }
         if (desc.codec != MXFP8 && desc.codec != NVFP4_PLANES && desc.codec != INT4_SYM_G32) {
             continue;
         }
@@ -2595,6 +3013,8 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     verify_readout_section(fd.get(), active_sections, parsed_index, meta_outputs.readout_code_count,
                            !options.quick, io_buf, report.errors);
     verify_moe_sections(fd.get(), active_sections, !options.quick, io_buf, report.errors);
+    verify_ple_section(fd.get(), active_sections, meta_outputs.ple_meta, !options.quick,
+                       options.num_threads, io_buf, report.errors);
     verify_drafter_mtp_section(active_sections, parsed_index, report.errors);
     verify_vision_section(fd.get(), active_sections, parsed_index, meta_outputs.vision_meta,
                           !options.quick, io_buf, report.errors);

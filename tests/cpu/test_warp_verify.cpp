@@ -20,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -2385,6 +2386,375 @@ TEST(WarpVerifyEmbeddingGemma2AudioTest, AuditsAudioClampsNonFiniteAlignShaCover
         }
         EXPECT_TRUE(saw_emb_align) << verify_report_to_text(rep);
         EXPECT_TRUE(saw_missing_dense) << verify_report_to_text(rep);
+    }
+}
+
+TEST(WarpVerifyQwen4PleTest, PositiveAndNegativePleScalePaddingTruncationAndTiktokenAudits) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // Build a minimal valid QWEN4EXP .warp with tiktoken.model, NVFP4_PLANES experts,
+    // MXFP8 dense tensor, and locked PagePacked56Per4K PLE section.
+    auto build_qwen4_ple_warp = [&](const std::filesystem::path& out_path, uint64_t row_count,
+                                    std::string_view tokenizer_format) {
+        const auto moe_layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+            .codec = WarpCodec::NVFP4_PLANES,
+            .activation = MoeActivation::SwiGlu,
+            .router_policy = MoeRouterPolicy::SoftmaxTopK,
+            .num_layers = 2U,
+            .num_experts = 2U,
+            .top_k = 1U,
+            .hidden_size = 256U,
+            .intermediate_size = 256U,
+            .norm_topk_prob = true,
+        });
+        ASSERT_TRUE(moe_layout_res.ok());
+        const MoeExpertBlobLayout& moe_layout = *moe_layout_res.value;
+        ASSERT_EQ(moe_layout.tail_pad_bytes, 0ULL);
+        const std::string layout_text = serialize_moe_layout_json(moe_layout);
+
+        const auto prof_res = make_uniform_moe_profile(2U, 2U);
+        ASSERT_TRUE(prof_res.ok());
+        const auto prof_bytes = serialize_moe_prof(*prof_res.value);
+        ASSERT_TRUE(prof_bytes.ok());
+
+        const std::vector<float> exp_scales(
+            static_cast<size_t>(moe_layout.num_layers * moe_layout.num_experts *
+                                kWarpMoeNvfp4GlobalScalesPerExpert),
+            0.05F);
+        std::vector<std::byte> exp_payload(static_cast<size_t>(moe_layout.total_experts_bytes),
+                                           std::byte{kWarpNvfp4ScaleUnit});
+
+        // One valid MXFP8 dense tensor (128x128 -> 16384 codes + 512 scales).
+        const uint64_t mxfp8_codes_sz = 128ULL * 128ULL;
+        const uint64_t mxfp8_scales_sz = warp_mxfp8_scale_bytes(128ULL, 128ULL);
+        std::vector<std::byte> dense_bytes(static_cast<size_t>(mxfp8_codes_sz + mxfp8_scales_sz),
+                                           std::byte{0x00U});
+        std::memset(dense_bytes.data() + mxfp8_codes_sz, kWarpMxfp8ScaleUnit,
+                    static_cast<size_t>(mxfp8_scales_sz));
+        std::vector<std::byte> emb_bytes(16ULL * 128ULL * 2ULL, std::byte{0x00U});
+
+        // Build valid IQ4_NL_ROW PagePacked56Per4K PLE payload.
+        std::vector<float> ple_src(static_cast<size_t>(row_count * ple::kPleRowDim), 0.25F);
+        std::vector<uint8_t> ple_rows(static_cast<size_t>(row_count * ple::kPleRowBytes), 0U);
+        ASSERT_TRUE(quantize_iq4_nl_rows(std::as_bytes(std::span<const float>(ple_src)), DType::F32,
+                                         row_count, ple::kPleRowDim, ple_rows)
+                        .ok());
+
+        const uint64_t ple_sec_bytes = ple::compute_ple_section_bytes(row_count);
+        std::vector<std::byte> ple_payload(static_cast<size_t>(ple_sec_bytes), std::byte{0});
+        for (uint64_t r = 0ULL; r < row_count; ++r) {
+            const ple::PleDiskReadSpan span = ple::compute_ple_disk_read_span(0ULL, r);
+            std::memcpy(ple_payload.data() + span.aligned_offset + span.intra_offset,
+                        ple_rows.data() + (r * ple::kPleRowBytes), ple::kPleRowBytes);
+        }
+
+        WarpTensorIndex idx;
+        idx.schema_version = 1U;
+        WarpTensorDesc emb;
+        emb.name = "model.language_model.embed_tokens.weight";
+        emb.section = "embeddings";
+        emb.codec = WarpCodec::BF16;
+        emb.shape = {16ULL, 128ULL};
+        emb.data_offset = 0ULL;
+        emb.data_size = emb_bytes.size();
+
+        WarpTensorDesc lin;
+        lin.name = "model.language_model.lm_head.weight";
+        lin.section = "dense";
+        lin.codec = WarpCodec::MXFP8;
+        lin.shape = {128ULL, 128ULL};
+        lin.data_offset = 0ULL;
+        lin.data_size = mxfp8_codes_sz;
+        lin.scales_offset = mxfp8_codes_sz;
+        lin.scales_size = mxfp8_scales_sz;
+        lin.scales_dtype = std::string(kWarpMxfp8ScalesDtype);
+        lin.scale_layout = std::string(kWarpMxfp8ScaleLayout);
+        lin.group_size = kWarpMxfp8GroupSize;
+        idx.tensors = {emb, lin};
+
+        const std::string idx_text = serialize_tensor_index(idx);
+        const std::string tok_payload = "IQ== 0\nIg== 1\n"; // Non-JSON tiktoken payload!
+
+        nlohmann::json meta_doc{
+            {"schema_version", 1},
+            {"model_id", "qwen4-verify-test"},
+            {"arch", warp_arch_name(WarpArchId::QWEN4EXP)},
+            {"embed_placement", "pinned_ram"},
+            {"tokenizer_format", tokenizer_format},
+            {"capabilities", {{"moe", true}, {"ple", true}, {"vision", false}, {"dflash", false}}},
+            {"ple",
+             {
+                 {"ple_layer_ids", nlohmann::json::array({2})},
+                 {"ple_embed_dim", 512},
+                 {"ple_conv_kernel_size", 4},
+                 {"ngram_size", 3},
+                 {"heads_per_ngram", 2},
+                 {"ngram_vocab_size_base", 32},
+                 {"make_ngram_vocab_size_divisible_by", 16},
+                 {"seed", 1234},
+                 {"eos_token_id", 127},
+                 {"ple_layout", kWarpPleDiskLayout},
+                 {"row_count", row_count},
+                 {"row_dim", ple::kPleRowDim},
+                 {"codec", "IQ4_NL_ROW"},
+                 {"iq4_nl_scale_method", kWarpPleScaleMethod},
+             }},
+            {"footprint",
+             {
+                 {"meta", 0ULL},
+                 {"tokenizer", tok_payload.size()},
+                 {"tensors.index", idx_text.size()},
+                 {std::string(kSectionExpertsLayout), layout_text.size()},
+                 {std::string(kSectionExpertsScales), exp_scales.size() * sizeof(float)},
+                 {std::string(kSectionExpertsProf), prof_bytes.value->size()},
+                 {"embeddings", emb_bytes.size()},
+                 {"dense", dense_bytes.size()},
+                 {std::string(kSectionExperts), exp_payload.size()},
+                 {std::string(kSectionPle), ple_payload.size()},
+             }},
+        };
+        std::string meta_text;
+        uint64_t meta_sz = 0ULL;
+        for (int iter = 0; iter < 8; ++iter) {
+            meta_doc["footprint"]["meta"] = meta_sz;
+            meta_text = meta_doc.dump(2) + "\n";
+            if (meta_text.size() == meta_sz) {
+                break;
+            }
+            meta_sz = meta_text.size();
+        }
+        ASSERT_EQ(meta_text.size(), meta_sz);
+
+        auto w = WarpWriter::create(out_path, WarpArchId::QWEN4EXP);
+        ASSERT_TRUE(w.ok()) << w.error;
+        ASSERT_TRUE(w.value
+                        ->write_section("meta", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(meta_text)))
+                        .ok());
+        ASSERT_TRUE(w.value
+                        ->write_section("tokenizer", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(tok_payload)))
+                        .ok());
+        ASSERT_TRUE(w.value
+                        ->write_section("tensors.index", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(idx_text)))
+                        .ok());
+        ASSERT_TRUE(w.value
+                        ->write_section(kSectionExpertsLayout, kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(layout_text)))
+                        .ok());
+        ASSERT_TRUE(w.value
+                        ->write_section(kSectionExpertsScales, kWarpAlign4K,
+                                        std::as_bytes(std::span<const float>(exp_scales)))
+                        .ok());
+        ASSERT_TRUE(
+            w.value->write_section(kSectionExpertsProf, kWarpAlign4K, *prof_bytes.value).ok());
+        ASSERT_TRUE(w.value->write_section("embeddings", kWarpAlign2M, emb_bytes).ok());
+        ASSERT_TRUE(w.value->write_section("dense", kWarpAlign2M, dense_bytes).ok());
+        ASSERT_TRUE(w.value->write_section(kSectionExperts, kWarpAlign2M, exp_payload).ok());
+        ASSERT_TRUE(w.value->write_section(kSectionPle, kWarpAlign2M, ple_payload).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+    };
+
+    const auto paged_base = tmp.path / "qwen4_ple_paged.warp";
+    build_qwen4_ple_warp(paged_base, 130ULL, "tiktoken");
+
+    ASSERT_TRUE(verify_warp_file(paged_base, VerifyOptions{.quick = true}).valid);
+    ASSERT_TRUE(
+        verify_warp_file(paged_base, VerifyOptions{.quick = false, .num_threads = 2U}).valid);
+
+    // 1. Red control: NaN (0x7E00) and +/-Inf (0x7C00 / 0xFC00) FP16 scale in PagePacked56Per4K.
+    {
+        constexpr size_t kBadScaleOff =
+            static_cast<size_t>(ple::kPlePageBytes + (5ULL * ple::kPleRowBytes) + 36ULL);
+        auto wf_res = WarpFile::open(paged_base);
+        ASSERT_TRUE(wf_res.ok());
+        auto orig_ple = wf_res.value->read_section_bytes(kSectionPle);
+        ASSERT_TRUE(orig_ple.ok());
+
+        for (const uint16_t bad_bits : {uint16_t{0x7E00U}, uint16_t{0x7C00U}, uint16_t{0xFC00U}}) {
+            std::vector<std::byte> mutated = *orig_ple.value;
+            mutated[kBadScaleOff] = static_cast<std::byte>(bad_bits & 0xFFU);
+            mutated[kBadScaleOff + 1U] = static_cast<std::byte>((bad_bits >> 8U) & 0xFFU);
+            const auto p = tmp.path / std::format("ple_paged_bad_scale_{:04x}.warp", bad_bits);
+            rewrite_warp_replacing_section(paged_base, p, kSectionPle, mutated);
+
+            EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+            const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+            EXPECT_FALSE(full.valid);
+            ASSERT_FALSE(full.errors.empty());
+            EXPECT_NE(full.errors[0].find("non-finite IQ4_NL_ROW FP16 scale"), std::string::npos)
+                << full.errors[0];
+        }
+    }
+
+    // 2. Red control: truncated ple section (with updated footprint + valid SHA-256) -> FAILS quick & full.
+    {
+        auto wf_res = WarpFile::open(paged_base);
+        ASSERT_TRUE(wf_res.ok());
+        auto orig_ple = wf_res.value->read_section_bytes(kSectionPle);
+        ASSERT_TRUE(orig_ple.ok());
+        const auto truncated = std::span<const std::byte>(*orig_ple.value)
+                                   .subspan(0U, orig_ple.value->size() - ple::kPlePageBytes);
+        const auto p = tmp.path / "ple_truncated.warp";
+        rewrite_warp_replacing_section(paged_base, p, kSectionPle, truncated);
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("compute_ple_section_bytes"), std::string::npos)
+            << rep.errors[0];
+    }
+
+    // 3. Red control: non-zero byte in 64 B page tail (and partial last page tail) of PagePacked56Per4K.
+    {
+        auto wf_res = WarpFile::open(paged_base);
+        ASSERT_TRUE(wf_res.ok());
+        auto orig_ple = wf_res.value->read_section_bytes(kSectionPle);
+        ASSERT_TRUE(orig_ple.ok());
+
+        for (const size_t bad_off :
+             {size_t{4032U + 13U}, size_t{(2U * 4096U) + (18U * 72U) + 5U}}) {
+            std::vector<std::byte> mutated = *orig_ple.value;
+            mutated[bad_off] = std::byte{0x01U};
+            const auto p = tmp.path / std::format("ple_paged_tail_{}.warp", bad_off);
+            rewrite_warp_replacing_section(paged_base, p, kSectionPle, mutated);
+
+            EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+            const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+            EXPECT_FALSE(full.valid);
+            ASSERT_FALSE(full.errors.empty());
+            EXPECT_NE(full.errors[0].find("tail padding"), std::string::npos) << full.errors[0];
+        }
+    }
+
+    // 4. Red control: UE8M0 == 0xFF in MXFP8 dense tensor -> FAILS full.
+    {
+        auto wf_res = WarpFile::open(paged_base);
+        ASSERT_TRUE(wf_res.ok());
+        auto orig_dense = wf_res.value->read_section_bytes("dense");
+        ASSERT_TRUE(orig_dense.ok());
+        std::vector<std::byte> mutated = *orig_dense.value;
+        mutated[128U * 128U + 3U] = std::byte{0xFFU};
+        const auto p = tmp.path / "qwen4_bad_ue8m0.warp";
+        rewrite_warp_replacing_section(paged_base, p, "dense", mutated);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("0xFF"), std::string::npos) << full.errors[0];
+    }
+
+    // 5. Red control: invalid tokenizer_format -> FAILS quick & full.
+    {
+        const auto p = tmp.path / "qwen4_bad_tok_fmt.warp";
+        build_qwen4_ple_warp(p, 64ULL, "bogus_tok");
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("tokenizer_format"), std::string::npos) << rep.errors[0];
+    }
+
+    // 6. Red control: UE4M3 == 0x7F and 0x80 in NVFP4_PLANES experts scale plane -> FAILS full.
+    {
+        auto wf_res = WarpFile::open(paged_base);
+        ASSERT_TRUE(wf_res.ok());
+        auto layout_text = wf_res.value->read_section_text(kSectionExpertsLayout);
+        ASSERT_TRUE(layout_text.ok());
+        auto layout_res = parse_moe_layout_json(*layout_text.value);
+        ASSERT_TRUE(layout_res.ok());
+        auto orig_exp = wf_res.value->read_section_bytes(kSectionExperts);
+        ASSERT_TRUE(orig_exp.ok());
+
+        for (const uint8_t bad_ue4m3 : {uint8_t{0x7FU}, uint8_t{0x80U}}) {
+            std::vector<std::byte> mutated = *orig_exp.value;
+            mutated[static_cast<size_t>(layout_res.value->planes.gate_scales_offset + 7ULL)] =
+                static_cast<std::byte>(bad_ue4m3);
+            const auto p = tmp.path / std::format("qwen4_bad_ue4m3_{:02x}.warp", bad_ue4m3);
+            rewrite_warp_replacing_section(paged_base, p, kSectionExperts, mutated);
+            const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+            EXPECT_FALSE(full.valid) << std::hex << static_cast<unsigned>(bad_ue4m3);
+            ASSERT_FALSE(full.errors.empty());
+            EXPECT_NE(full.errors[0].find("UE4M3"), std::string::npos) << full.errors[0];
+        }
+    }
+
+    // 7. Red control: experts.layout blob_stride_bytes % 4096 != 0 -> FAILS quick & full.
+    {
+        auto wf_res = WarpFile::open(paged_base);
+        ASSERT_TRUE(wf_res.ok());
+        auto layout_text = wf_res.value->read_section_text(kSectionExpertsLayout);
+        ASSERT_TRUE(layout_text.ok());
+        nlohmann::json bad_layout = nlohmann::json::parse(*layout_text.value);
+        bad_layout["blob_stride_bytes"] = bad_layout["blob_stride_bytes"].get<uint64_t>() + 64ULL;
+        const std::string bad_text = bad_layout.dump(2) + "\n";
+        const auto p = tmp.path / "qwen4_bad_blob_stride.warp";
+        rewrite_warp_replacing_section(paged_base, p, kSectionExpertsLayout,
+                                       std::as_bytes(std::span<const char>(bad_text)));
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("4096"), std::string::npos) << quick.errors[0];
+    }
+
+    // 8. Red control: ple section aligned to 4 KiB instead of 2 MiB -> FAILS quick & full.
+    {
+        const auto p = tmp.path / "qwen4_ple_align_4k.warp";
+        std::filesystem::copy_file(paged_base, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) {
+            for (uint32_t i = 0U; i < blk.file_header.section_count; ++i) {
+                if (section_entry_name(blk.sections[i]) == kSectionPle) {
+                    blk.sections[i].alignment = kWarpAlign4K;
+                }
+            }
+        });
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+    }
+
+    // 9. Red control: mismatched ple_embed_dim, uint64 overflow, legacy packed_72b / absmax -> FAILS.
+    {
+        auto wf_res = WarpFile::open(paged_base);
+        ASSERT_TRUE(wf_res.ok());
+        auto orig_meta = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(orig_meta.ok());
+        const nlohmann::json base_meta = nlohmann::json::parse(*orig_meta.value);
+
+        auto run_bad_ple_meta = [&](std::string_view tag, std::string_view expected_substr,
+                                    const std::function<void(nlohmann::json&)>& mutate) {
+            nlohmann::json mutated = base_meta;
+            mutate(mutated["ple"]);
+            std::string text;
+            uint64_t meta_sz = 0ULL;
+            for (int iter = 0; iter < 8; ++iter) {
+                mutated["footprint"]["meta"] = meta_sz;
+                text = mutated.dump(2) + "\n";
+                if (text.size() == meta_sz) {
+                    break;
+                }
+                meta_sz = text.size();
+            }
+            ASSERT_EQ(text.size(), meta_sz) << tag;
+            const auto p = tmp.path / ("qwen4_ple_bad_" + std::string(tag) + ".warp");
+            rewrite_warp_replacing_section(paged_base, p, "meta",
+                                           std::as_bytes(std::span<const char>(text)));
+            const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+            EXPECT_FALSE(quick.valid) << tag;
+            ASSERT_FALSE(quick.errors.empty()) << tag;
+            EXPECT_NE(quick.errors[0].find(expected_substr), std::string::npos)
+                << tag << ": " << quick.errors[0];
+            const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+            EXPECT_FALSE(full.valid) << tag;
+        };
+
+        run_bad_ple_meta("embed_dim_mismatch", "ple_embed_dim",
+                         [](nlohmann::json& ple) { ple["ple_embed_dim"] = 256ULL; });
+        run_bad_ple_meta("embed_dim_overflow", "overflows", [](nlohmann::json& ple) {
+            ple["ngram_size"] = std::numeric_limits<uint64_t>::max();
+            ple["heads_per_ngram"] = 2ULL;
+        });
+        run_bad_ple_meta("legacy_packed_layout", "page_packed_56_per_4k",
+                         [](nlohmann::json& ple) { ple["ple_layout"] = "packed_72b"; });
+        run_bad_ple_meta("legacy_absmax_scale", "l2_refined",
+                         [](nlohmann::json& ple) { ple["iq4_nl_scale_method"] = "absmax"; });
     }
 }
 

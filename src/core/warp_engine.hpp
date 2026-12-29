@@ -209,9 +209,11 @@ struct ModelMemoryUsage {
     uint64_t pinned_audio_bytes = 0ULL;
     uint64_t host_mlocked_bytes = 0ULL;
     uint64_t host_parked_bytes = 0ULL;
+    uint64_t host_ple_bytes = 0ULL;
     bool is_mlocked = false;
     bool has_vision = false;
     bool has_audio = false;
+    bool has_ple = false;
 };
 
 struct ModelSnapshot {
@@ -251,6 +253,7 @@ struct ModelLoadPayload {
     uint64_t moe_vram_budget_bytes = 0ULL;
     uint32_t vision_mode = WARP_VISION_MODE_AUTO;
     uint32_t audio_mode = static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO);
+    uint32_t ple_placement = static_cast<uint32_t>(WARP_PLE_PLACEMENT_AUTO);
     warp_model_load_result_t result{};
     std::shared_ptr<PipeBInstallPayload> pipe_b_install;
 };

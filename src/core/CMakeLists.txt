@@ -92,6 +92,12 @@ target_link_libraries(warp_core
     $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:warp_llguidance_c>
 )
 
+if(WARP_LIBURING_IS_STATIC)
+  set(WARP_LIBURING_MANIFEST_ENTRY "cpu_only_archive=${WARP_LIBURING_ARTIFACT}\n")
+else()
+  set(WARP_LIBURING_MANIFEST_ENTRY "system_lib=uring\n")
+endif()
+
 # Emit static link manifest for Phase 09+ Rust build.rs (deliberately excluding libllguidance.a,
 # which is supplied as a Cargo rlib in the unified Rust binary, and clearly marking pure-CPU
 # archives in exact topological order for zero-GPU-wakeup inspection/feasibility crates).
@@ -125,6 +131,10 @@ archive=$<TARGET_FILE:warp_kernels_moe_sm120a>\n\
 archive=$<TARGET_FILE:warp_kernels_moe_gpu>\n\
 cpu_only_archive=$<TARGET_FILE:warp_kernels_cpu>\n\
 cpu_only_archive=$<TARGET_FILE:warp_format>\n\
+archive=$<TARGET_FILE:warp_qsa>\n\
+archive=$<TARGET_FILE:warp_qsa_sm120a>\n\
+archive=$<TARGET_FILE:warp_4hc_tap>\n\
+archive=$<TARGET_FILE:warp_ple>\n\
 archive=$<TARGET_FILE:warp_cublaslt_executor>\n\
 archive=$<TARGET_FILE:warp_cublaslt_plan>\n\
 archive=$<TARGET_FILE:warp_cublaslt>\n\
@@ -133,6 +143,10 @@ archive=$<TARGET_FILE:warp_attn_nonpaged>\n\
 cpu_only_archive=$<TARGET_FILE:warp_attn_host>\n\
 archive=$<TARGET_FILE:warp_gdn>\n\
 cpu_only_archive=$<TARGET_FILE:warp_gdn_host>\n\
+cpu_only_archive=$<TARGET_FILE:warp_qsa_host>\n\
+cpu_only_archive=$<TARGET_FILE:warp_4hc_host>\n\
+cpu_only_archive=$<TARGET_FILE:warp_ple_host>\n\
+${WARP_LIBURING_MANIFEST_ENTRY}\
 archive=$<TARGET_FILE:warp_kernels_sm120a>\n\
 archive=$<TARGET_FILE:warp_kernels_dense_int4>\n\
 archive=$<TARGET_FILE:warp_kernels_host>\n\
@@ -176,6 +190,10 @@ add_custom_target(warp_core_archives
     warp_kernels_moe_gpu
     warp_kernels_cpu
     warp_format
+    warp_qsa
+    warp_qsa_sm120a
+    warp_4hc_tap
+    warp_ple
     warp_cublaslt_executor
     warp_cublaslt_plan
     warp_cublaslt
@@ -184,6 +202,9 @@ add_custom_target(warp_core_archives
     warp_attn_host
     warp_gdn
     warp_gdn_host
+    warp_qsa_host
+    warp_4hc_host
+    warp_ple_host
     warp_kernels_sm120a
     warp_kernels_dense_int4
     warp_kernels_host

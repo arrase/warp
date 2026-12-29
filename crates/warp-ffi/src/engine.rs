@@ -131,6 +131,49 @@ impl From<sys::warp_audio_mode_t> for AudioMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PlePlacement {
+    #[default]
+    Auto,
+    NvmeIoUring,
+    HostRam,
+}
+
+impl PlePlacement {
+    pub const fn to_raw(self) -> sys::warp_ple_placement_t {
+        match self {
+            Self::Auto => sys::WARP_PLE_PLACEMENT_AUTO,
+            Self::NvmeIoUring => sys::WARP_PLE_PLACEMENT_NVME_IOURING,
+            Self::HostRam => sys::WARP_PLE_PLACEMENT_HOST_RAM,
+        }
+    }
+
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Auto),
+            1 => Some(Self::NvmeIoUring),
+            2 => Some(Self::HostRam),
+            _ => None,
+        }
+    }
+}
+
+impl From<PlePlacement> for sys::warp_ple_placement_t {
+    fn from(mode: PlePlacement) -> Self {
+        mode.to_raw()
+    }
+}
+
+impl From<sys::warp_ple_placement_t> for PlePlacement {
+    fn from(raw: sys::warp_ple_placement_t) -> Self {
+        match raw {
+            sys::WARP_PLE_PLACEMENT_AUTO => Self::Auto,
+            sys::WARP_PLE_PLACEMENT_NVME_IOURING => Self::NvmeIoUring,
+            sys::WARP_PLE_PLACEMENT_HOST_RAM => Self::HostRam,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaKind {
     ImageRgb8,
@@ -537,6 +580,7 @@ pub struct WarpModelConfig {
     pub moe_vram_budget_bytes: u64,
     pub vision_mode: VisionMode,
     pub audio_mode: AudioMode,
+    pub ple_placement: PlePlacement,
 }
 
 impl Default for WarpModelConfig {
@@ -556,6 +600,7 @@ impl Default for WarpModelConfig {
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
             audio_mode: AudioMode::Auto,
+            ple_placement: PlePlacement::Auto,
         }
     }
 }
@@ -592,6 +637,7 @@ pub(crate) struct PreparedModelConfig {
     moe_vram_budget_bytes: u64,
     vision_mode: u32,
     audio_mode: u32,
+    ple_placement: u32,
 }
 
 impl PreparedModelConfig {
@@ -620,6 +666,7 @@ impl PreparedModelConfig {
             moe_vram_budget_bytes: cfg.moe_vram_budget_bytes,
             vision_mode: cfg.vision_mode.to_raw() as u32,
             audio_mode: cfg.audio_mode.to_raw() as u32,
+            ple_placement: cfg.ple_placement.to_raw() as u32,
         })
     }
 
@@ -639,6 +686,8 @@ impl PreparedModelConfig {
             moe_vram_budget_bytes: self.moe_vram_budget_bytes,
             vision_mode: self.vision_mode,
             audio_mode: self.audio_mode,
+            ple_placement: self.ple_placement,
+            reserved_ple: 0,
             ..Default::default()
         }
     }
