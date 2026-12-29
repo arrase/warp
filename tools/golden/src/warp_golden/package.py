@@ -551,3 +551,29 @@ def extract_qat_package(  # noqa: PLR0913
 
     resolved_revision = revision or _default_revision(input_root)
     return write_package(output_dir, tensors, repo_id=repo_id, revision=resolved_revision)
+
+
+def to_f64_finite(arr: np.ndarray, name: str) -> np.ndarray:
+    """Return a contiguous float64 view/copy and reject NaN/Inf inputs."""
+    out = np.ascontiguousarray(arr, dtype=np.float64)
+    if not bool(np.isfinite(out).all()):
+        raise GoldenError(f"{name} contains non-finite values")
+    return out
+
+
+def to_bf16(arr: np.ndarray) -> np.ndarray:
+    """Return a contiguous ml_dtypes.bfloat16 copy of arr."""
+    return np.ascontiguousarray(arr, dtype=ml_dtypes.bfloat16)
+
+
+def sigmoid_f64(x: np.ndarray) -> np.ndarray:
+    """Numerically stable FP64 logistic sigmoid."""
+    pos = x >= 0.0
+    exp_neg = np.exp(np.where(pos, -x, 0.0))
+    exp_pos = np.exp(np.where(pos, 0.0, x))
+    return np.asarray(np.where(pos, 1.0 / (1.0 + exp_neg), exp_pos / (1.0 + exp_pos)), dtype=np.float64)
+
+
+def silu_f64(x: np.ndarray) -> np.ndarray:
+    """FP64 SiLU activation x * sigmoid(x)."""
+    return np.asarray(x * sigmoid_f64(x), dtype=np.float64)

@@ -18,6 +18,7 @@ runs:
           ccache \
           ninja-build \
           libssl-dev \
+          liburing-dev \
           libgtest-dev \
           nlohmann-json3-dev \
           cuda-nvcc-13-1 \

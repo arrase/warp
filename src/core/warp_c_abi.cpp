@@ -48,38 +48,12 @@ static_assert(alignof(warp_embed_payload_header_t) == 8U);
 static_assert(offsetof(warp_embed_payload_header_t, total_payload_bytes) == 40U);
 static_assert(sizeof(warp_request_t) == 136U);
 static_assert(offsetof(warp_request_t, embed_dimensions) == 132U);
-static_assert(sizeof(warp_feasibility_t) == 192U);
-static_assert(alignof(warp_feasibility_t) == 8U);
-static_assert(sizeof(warp_model_config_t) == 72U);
-static_assert(alignof(warp_model_config_t) == 8U);
-static_assert(sizeof(warp_model_load_result_t) == 296U);
-static_assert(alignof(warp_model_load_result_t) == 8U);
-static_assert(sizeof(warp_model_info_t) == 376U);
+// Layout assertions for warp_feasibility_t, warp_model_config_t, and warp_model_load_result_t
+// live in src/core/host/warp_feasibility_c.cpp (always linked via warp_core_host).
+static_assert(sizeof(warp_model_info_t) == 392U);
 static_assert(alignof(warp_model_info_t) == 8U);
 static_assert(sizeof(warp_engine_metrics_t) == 480U);
 static_assert(alignof(warp_engine_metrics_t) == 8U);
-static_assert(offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
-static_assert(offsetof(warp_feasibility_t, vram_vision_bytes) == 152U);
-static_assert(offsetof(warp_feasibility_t, pinned_vision_bytes) == 160U);
-static_assert(offsetof(warp_feasibility_t, recommended_vision_mode) == 168U);
-static_assert(offsetof(warp_feasibility_t, recommended_audio_mode) == 172U);
-static_assert(offsetof(warp_feasibility_t, vram_audio_bytes) == 176U);
-static_assert(offsetof(warp_feasibility_t, pinned_audio_bytes) == 184U);
-static_assert(offsetof(warp_model_config_t, target_residency) == 40U);
-static_assert(offsetof(warp_model_config_t, kv_codec) == 44U);
-static_assert(offsetof(warp_model_config_t, speculative) == 48U);
-static_assert(offsetof(warp_model_config_t, priority) == 52U);
-static_assert(offsetof(warp_model_config_t, moe_vram_budget_bytes) == 56U);
-static_assert(offsetof(warp_model_config_t, vision_mode) == 64U);
-static_assert(offsetof(warp_model_config_t, audio_mode) == 68U);
-static_assert(offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
-static_assert(offsetof(warp_model_load_result_t, feasibility) == 64U);
-static_assert(offsetof(warp_model_load_result_t, vision_mode) == 256U);
-static_assert(offsetof(warp_model_load_result_t, audio_mode) == 260U);
-static_assert(offsetof(warp_model_load_result_t, vram_vision_bytes) == 264U);
-static_assert(offsetof(warp_model_load_result_t, pinned_vision_bytes) == 272U);
-static_assert(offsetof(warp_model_load_result_t, vram_audio_bytes) == 280U);
-static_assert(offsetof(warp_model_load_result_t, pinned_audio_bytes) == 288U);
 static_assert(offsetof(warp_model_info_t, is_mlocked) == 196U);
 static_assert(offsetof(warp_model_info_t, vram_weights_bytes) == 200U);
 static_assert(offsetof(warp_model_info_t, host_parked_bytes) == 296U);
@@ -96,6 +70,9 @@ static_assert(offsetof(warp_model_info_t, vram_audio_bytes) == 352U);
 static_assert(offsetof(warp_model_info_t, pinned_audio_bytes) == 360U);
 static_assert(offsetof(warp_model_info_t, pipeline) == 368U);
 static_assert(offsetof(warp_model_info_t, embedding_dim) == 372U);
+static_assert(offsetof(warp_model_info_t, ple_placement) == 376U);
+static_assert(offsetof(warp_model_info_t, has_ple) == 380U);
+static_assert(offsetof(warp_model_info_t, host_ple_bytes) == 384U);
 static_assert(offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
 static_assert(offsetof(warp_engine_metrics_t, refused_capacity_total) == 288U);
 static_assert(offsetof(warp_engine_metrics_t, vram_moe_bytes) == 296U);
@@ -122,9 +99,6 @@ static_assert(offsetof(warp_engine_metrics_t, green_ctx_active) == 456U);
 static_assert(offsetof(warp_engine_metrics_t, green_ctx_p0_sms) == 464U);
 static_assert(offsetof(warp_engine_metrics_t, green_ctx_backfill_sms) == 472U);
 static_assert(std::is_standard_layout_v<warp_engine_options_t>);
-static_assert(std::is_standard_layout_v<warp_feasibility_t>);
-static_assert(std::is_standard_layout_v<warp_model_config_t>);
-static_assert(std::is_standard_layout_v<warp_model_load_result_t>);
 static_assert(std::is_standard_layout_v<warp_model_info_t>);
 static_assert(std::is_standard_layout_v<warp_staging_lease_t>);
 static_assert(std::is_standard_layout_v<warp_classify_payload_header_t>);
@@ -204,7 +178,9 @@ validate_model_config(const warp_model_config_t* cfg,
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg->vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED) ||
-        cfg->audio_mode > static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED)) {
+        cfg->audio_mode > static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED) ||
+        cfg->ple_placement > static_cast<uint32_t>(WARP_PLE_PLACEMENT_HOST_RAM) ||
+        cfg->reserved_ple != 0U) {
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg->model_id == nullptr || cfg->model_id[0] == '\0' ||

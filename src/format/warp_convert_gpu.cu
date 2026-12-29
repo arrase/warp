@@ -190,11 +190,33 @@ template <typename T> class DeviceBuffer {
         return is_expert ? "expert_down_in" : "down_in";
     }
     if (proj == "in_proj_qkv" || proj == "in_proj_z" || proj == "q_proj" || proj == "k_proj" ||
-        proj == "v_proj" || proj == "qkv_proj" || proj == "qk_proj") {
+        proj == "v_proj" || proj == "qkv_proj" || proj == "qk_proj" || proj == "index_qk_proj") {
         return "attn_in";
     }
     if (proj == "out_proj" || proj == "o_proj") {
         return "o_in";
+    }
+    if (proj == "input_mix_weight_down") {
+        if (tensor_name.find(".attn_hyper_connection.") != std::string_view::npos) {
+            return "attn_hc_in";
+        }
+        if (tensor_name.find(".mlp_hyper_connection.") != std::string_view::npos) {
+            return "mlp_hc_in";
+        }
+        return "hc_mixer_in";
+    }
+    if (proj == "input_mix_weight_up") {
+        if (tensor_name.find(".attn_hyper_connection.") != std::string_view::npos) {
+            return "attn_hc_up_in";
+        }
+        if (tensor_name.find(".mlp_hyper_connection.") != std::string_view::npos) {
+            return "mlp_hc_up_in";
+        }
+        return "hc_mixer_up_in";
+    }
+    if ((proj == "key_proj" || proj == "value_proj") &&
+        tensor_name.find(".ple.") != std::string_view::npos) {
+        return "ple_in";
     }
     return {};
 }
@@ -641,7 +663,8 @@ struct GpuQuantizerSession::Impl {
         }
         const Nvfp4QuantMethod nvfp4_m =
             resolve_nvfp4_method(req.nvfp4_method, !calibration_dir.empty());
-        const Fp8QuantMethod fp8_m = resolve_fp8_method(req.fp8_method, !calibration_dir.empty());
+        const Fp8QuantMethod fp8_m =
+            resolve_fp8_method(req.fp8_method, !calibration_dir.empty() && req.layer_index >= 0);
         if (requires_calibration(req.codec, nvfp4_m, fp8_m)) {
             if (calibration_dir.empty()) {
                 const std::string_view m_name = (req.codec == WarpCodec::NVFP4_PLANES)
@@ -698,7 +721,8 @@ struct GpuQuantizerSession::Impl {
         }
         const Nvfp4QuantMethod nvfp4_m =
             resolve_nvfp4_method(req.nvfp4_method, !calibration_dir.empty());
-        const Fp8QuantMethod fp8_m = resolve_fp8_method(req.fp8_method, !calibration_dir.empty());
+        const Fp8QuantMethod fp8_m =
+            resolve_fp8_method(req.fp8_method, !calibration_dir.empty() && req.layer_index >= 0);
         if (requires_calibration(req.codec, nvfp4_m, fp8_m) && calibration_dir.empty()) {
             const std::string_view m_name = (req.codec == WarpCodec::NVFP4_PLANES)
                                                 ? nvfp4_quant_method_name(nvfp4_m)

@@ -718,6 +718,36 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
             model.embedding_dim
         );
     }
+
+    let _ = writeln!(out, "# TYPE warp_model_ple_placement gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_ple_placement{{model=\"{label}\"}} {}",
+            model.ple_placement
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_has_ple gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_has_ple{{model=\"{label}\"}} {}",
+            u8::from(model.has_ple)
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_host_ple_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_host_ple_bytes{{model=\"{label}\"}} {}",
+            model.host_ple_bytes
+        );
+    }
 }
 
 fn escape_label(raw: &str) -> String {

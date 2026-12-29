@@ -252,6 +252,14 @@ struct Embgemma2EncodersBenchOptions {
     int iters = 50;
 };
 
+struct Qwen4PrimsBenchOptions {
+    std::string file_path;
+    std::string case_filter;
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+};
+
 struct BenchCliParseResult {
     BenchCliOptions options;
     std::string error;
@@ -299,6 +307,8 @@ parse_bench_speculative_mode(std::string_view text) noexcept;
 [[nodiscard]] bool is_embeddinggemma2_model_id(std::string_view model_id) noexcept;
 [[nodiscard]] Result<std::vector<std::string>> parse_l1_embgemma2_case_filter(std::string_view csv);
 [[nodiscard]] Result<std::vector<std::string>>
+parse_l1_qwen4_prims_case_filter(std::string_view csv);
+[[nodiscard]] Result<std::vector<std::string>>
 parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:12b-it-qat");
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
@@ -323,6 +333,7 @@ parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:1
 [[nodiscard]] BenchResult run_unified_embedder_bench(const UnifiedEmbedderBenchOptions& options);
 [[nodiscard]] BenchResult
 run_embgemma2_encoders_bench(const Embgemma2EncodersBenchOptions& options);
+[[nodiscard]] BenchResult run_qwen4_prims_bench(const Qwen4PrimsBenchOptions& options);
 [[nodiscard]] BenchResult run_l2_bench(const BenchCliOptions& options);
 
 } // namespace warp

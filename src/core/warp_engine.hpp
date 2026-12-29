@@ -191,27 +191,39 @@ struct ModelAdmissionRecord {
     }
 };
 
+struct MoeMemoryUsage {
+    uint64_t vram_bytes = 0ULL;
+    uint64_t vram_budget_bytes = 0ULL;
+    uint32_t hot_experts = 0U;
+    uint32_t total_experts = 0U;
+};
+
+struct MediaMemoryUsage {
+    uint64_t vram_bytes = 0ULL;
+    uint64_t pinned_bytes = 0ULL;
+    bool present = false;
+};
+
+struct HostMemoryUsage {
+    uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t mlocked_bytes = 0ULL;
+    uint64_t parked_bytes = 0ULL;
+    uint64_t ple_bytes = 0ULL;
+    bool is_mlocked = false;
+    bool has_ple = false;
+};
+
 struct ModelMemoryUsage {
     uint64_t vram_weights_bytes = 0ULL;
-    uint64_t vram_moe_bytes = 0ULL;
-    uint64_t vram_moe_budget_bytes = 0ULL;
-    uint32_t moe_hot_experts = 0U;
-    uint32_t moe_total_experts = 0U;
     uint64_t vram_kv_bytes = 0ULL;
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t vram_graphs_bytes = 0ULL;
-    uint64_t vram_vision_bytes = 0ULL;
-    uint64_t vram_audio_bytes = 0ULL;
     uint64_t persistent_scratch_bytes = 0ULL;
-    uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t pinned_vision_bytes = 0ULL;
-    uint64_t pinned_audio_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
-    uint64_t host_parked_bytes = 0ULL;
-    bool is_mlocked = false;
-    bool has_vision = false;
-    bool has_audio = false;
+    MoeMemoryUsage moe{};
+    MediaMemoryUsage vision{};
+    MediaMemoryUsage audio{};
+    HostMemoryUsage host{};
 };
 
 struct ModelSnapshot {
@@ -251,6 +263,7 @@ struct ModelLoadPayload {
     uint64_t moe_vram_budget_bytes = 0ULL;
     uint32_t vision_mode = WARP_VISION_MODE_AUTO;
     uint32_t audio_mode = static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO);
+    uint32_t ple_placement = static_cast<uint32_t>(WARP_PLE_PLACEMENT_AUTO);
     warp_model_load_result_t result{};
     std::shared_ptr<PipeBInstallPayload> pipe_b_install;
 };

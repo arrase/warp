@@ -323,6 +323,15 @@ constexpr auto kL1Embgemma2ValidCases = std::to_array<std::string_view>({
     "attn_nonpaged_splitd_hd512_b1_s512",
 });
 
+constexpr auto kL1Qwen4PrimsValidCases = std::to_array<std::string_view>({
+    "qsa_nvfp4_4k",      "qsa_nvfp4_32k",      "qsa_nvfp4_128k",      "qsa_nvfp4_1m",
+    "qsa_nvfp4_nt8_4k",  "qsa_nvfp4_nt8_128k", "qsa_int8_4k",         "qsa_int8_32k",
+    "qsa_int8_128k",     "qsa_int8_1m",        "qsa_int8_nt8_4k",     "qsa_int8_nt8_128k",
+    "hc_combine_mix_t1", "hc_combine_mix_t8",  "hc_combine_mix_t512", "hc_combine_mix_t4096",
+    "ple_iouring_nt1",   "ple_iouring_nt8",    "ple_iouring_m512",    "ple_aspm_30ms",
+    "ple_overlap_nt1",   "ple_overlap_nt8",
+});
+
 constexpr auto kL2Embgemma2ValidCases = std::to_array<std::string_view>({
     "embed_text_b1_s32",
     "embed_text_b1_s128",
@@ -543,6 +552,9 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
         }
         return {};
     }
+    if (options.suite == "qwen4_prims") {
+        return {};
+    }
     if (options.suite == "prober" || options.suite == "vmm" || options.suite == "attn" ||
         options.suite == "gdn" || options.suite == "moe_gpu" || options.suite == "moe_cpu") {
         if (!options.file_path.empty()) {
@@ -552,8 +564,8 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
     }
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
                        "'gemm_ref', 'gemm_int4', 'gemm_sm120a', 'vmm', 'attn', 'gdn', "
-                       "'moe_gpu', 'moe_cpu', 'vision', 'unified_embedder', or "
-                       "'embgemma2_encoders')",
+                       "'moe_gpu', 'moe_cpu', 'vision', 'unified_embedder', "
+                       "'embgemma2_encoders', or 'qwen4_prims')",
                        options.suite);
 }
 
@@ -600,6 +612,46 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     return {};
 }
 
+std::string validate_l1_case_filter(const BenchCliOptions& options, bool saw_cases) {
+    if (!saw_cases) {
+        return {};
+    }
+    if (options.suite == "embgemma2_encoders") {
+        const auto parsed = parse_l1_embgemma2_case_filter(options.case_filter);
+        return parsed.ok() ? std::string{} : parsed.error;
+    }
+    if (options.suite == "qwen4_prims") {
+        const auto parsed = parse_l1_qwen4_prims_case_filter(options.case_filter);
+        return parsed.ok() ? std::string{} : parsed.error;
+    }
+    return "--cases / --case-filter is only accepted for --level l2 or --level l1 "
+           "--suite embgemma2_encoders|qwen4_prims";
+}
+
+std::string validate_l1_options(const BenchCliOptions& options, const ParsedFlagUsage& usage,
+                                bool has_l2_flags) {
+    if (options.suite.empty()) {
+        return "--level and --suite must both be specified";
+    }
+    if (has_l2_flags) {
+        return "--model and L2 benchmark flags are only accepted for --level l2";
+    }
+    if (std::string err = validate_l1_suite(options); !err.empty()) {
+        return err;
+    }
+    if (std::string err = validate_l1_case_filter(options, usage.saw_cases); !err.empty()) {
+        return err;
+    }
+    if (options.suite != "io" && (usage.saw_io_mib || usage.saw_threads)) {
+        return "--io-mib and --threads are only accepted for --level l1 --suite io";
+    }
+    if (options.suite != "gemm_int4" && options.suite != "gemm_sm120a" &&
+        !options.reference_path.empty()) {
+        return "--reference is only accepted for --level l1 --suite gemm_int4 or gemm_sm120a";
+    }
+    return {};
+}
+
 std::string validate_mode_options(const BenchCliOptions& options, const ParsedFlagUsage& usage) {
     const bool has_l2_flags = !options.model_id.empty() || usage.saw_l2_knob;
     const bool has_suite_flags = !options.level.empty() || !options.suite.empty() ||
@@ -615,8 +667,8 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test, --level l1 --suite "
                "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu|vision|"
-               "unified_embedder|embgemma2_encoders>, or --level l2 --model <id> --file "
-               "<path.warp> (see --help)";
+               "unified_embedder|embgemma2_encoders|qwen4_prims>, or --level l2 --model <id> "
+               "--file <path.warp> (see --help)";
     }
     if (options.level.empty()) {
         return "--level must be specified";
@@ -627,32 +679,7 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     if (options.level != "l1") {
         return std::format("unsupported --level '{}' (expected 'l1' or 'l2')", options.level);
     }
-    if (options.suite.empty()) {
-        return "--level and --suite must both be specified";
-    }
-    if (has_l2_flags) {
-        return "--model and L2 benchmark flags are only accepted for --level l2";
-    }
-    if (std::string err = validate_l1_suite(options); !err.empty()) {
-        return err;
-    }
-    if (usage.saw_cases) {
-        if (options.suite != "embgemma2_encoders") {
-            return "--cases / --case-filter is only accepted for --level l2 or --level l1 "
-                   "--suite embgemma2_encoders";
-        }
-        if (const auto parsed = parse_l1_embgemma2_case_filter(options.case_filter); !parsed.ok()) {
-            return parsed.error;
-        }
-    }
-    if (options.suite != "io" && (usage.saw_io_mib || usage.saw_threads)) {
-        return "--io-mib and --threads are only accepted for --level l1 --suite io";
-    }
-    if (options.suite != "gemm_int4" && options.suite != "gemm_sm120a" &&
-        !options.reference_path.empty()) {
-        return "--reference is only accepted for --level l1 --suite gemm_int4 or gemm_sm120a";
-    }
-    return {};
+    return validate_l1_options(options, usage, has_l2_flags);
 }
 
 std::string validate_numeric_options(const BenchCliOptions& options) {
@@ -1020,6 +1047,14 @@ Result<std::vector<std::string>> parse_l1_embgemma2_case_filter(std::string_view
     return parse_csv_case_filter(csv, kL1Embgemma2ValidCases, kAllowed);
 }
 
+Result<std::vector<std::string>> parse_l1_qwen4_prims_case_filter(std::string_view csv) {
+    constexpr std::string_view kAllowed =
+        "qsa_nvfp4_{4k,32k,128k,1m}, qsa_nvfp4_nt8_{4k,128k}, qsa_int8_{4k,32k,128k,1m}, "
+        "qsa_int8_nt8_{4k,128k}, hc_combine_mix_t{1,8,512,4096}, ple_iouring_{nt1,nt8,m512}, "
+        "ple_aspm_30ms, ple_overlap_{nt1,nt8}";
+    return parse_csv_case_filter(csv, kL1Qwen4PrimsValidCases, kAllowed);
+}
+
 Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
                                                       std::string_view model_id) {
     std::span<const std::string_view> valid_cases;
@@ -1117,6 +1152,8 @@ std::string_view bench_cli_usage() noexcept {
            "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l1 --suite embgemma2_encoders --file <path.warp> [--device <id>]\n"
            "             [--cases <csv>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite qwen4_prims [--file <path.warp>] [--device <id>]\n"
+           "             [--cases <csv>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
            "             [--device <id>] [--tied-bf16-lm-head] [--speculative <mode>]\n"
            "             [--moe-vram-budget <bytes>] [--cases <csv>] [--output <path>]\n"
@@ -1128,7 +1165,7 @@ std::string_view bench_cli_usage() noexcept {
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
            "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision, unified_embedder, "
-           "embgemma2_encoders; l2: engine)\n"
+           "embgemma2_encoders, qwen4_prims; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
            "gemma4:26b-a4b-it-qat, pplx-decider:4b, embeddinggemma-2, embeddinggemma-2:latest)\n"
            "  --file <path>           Input .warp file path (required for l1 "
@@ -1148,6 +1185,7 @@ std::string_view bench_cli_usage() noexcept {
            "auto)\n"
            "  --cases <csv>           Optional workload filter (alias: --case-filter; "
            "l1 embgemma2_encoders: vit_embed2_vram_1img..attn_nonpaged_splitd_hd512_b1_s512; "
+           "l1 qwen4_prims: qsa_nvfp4_4k..ple_overlap_nt8; "
            "gemma4:12b: pp512..hot_reconfig,pp_image..pp_trimodal,"
            "tg256_b1_prose_off..tg128_b1_llg_json_mtp; "
            "gemma4:26b: pp512..tg128_b1_llg_json_mtp; "

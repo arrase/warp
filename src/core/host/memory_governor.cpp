@@ -66,6 +66,7 @@ infeasible_reason_to_status(uint32_t infeasible_reason) noexcept {
     case WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE:
     case WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE:
     case WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE:
+    case WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT:
         return WARP_ERR_UNSUPPORTED;
     case WARP_INFEASIBLE_VRAM_BUDGET:
     case WARP_INFEASIBLE_HOST_PINNED_BUDGET:
@@ -165,6 +166,7 @@ struct BorrowOrderKey {
     case WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE:
     case WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE:
     case WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE:
+    case WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT:
     case WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE:
     case WARP_INFEASIBLE_PERSISTENT_SCRATCH:
         return true;
@@ -323,6 +325,9 @@ merge_reconfig_defaults(const warp_model_config_t& req_cfg,
         eff.audio_mode == static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO) && !coupled_vision_toggled) {
         eff.audio_mode = static_cast<uint32_t>(cur.audio_mode);
     }
+    if (eff.ple_placement == static_cast<uint32_t>(WARP_PLE_PLACEMENT_AUTO)) {
+        eff.ple_placement = static_cast<uint32_t>(cur.ple_placement);
+    }
     return eff;
 }
 
@@ -372,6 +377,11 @@ build_resolved_model_config(const ModelFootprintSpec& spec, const warp_model_con
         resolved.audio_mode = static_cast<warp_audio_mode_t>(eff.audio_mode);
     } else {
         resolved.audio_mode = WARP_AUDIO_MODE_DISABLED;
+    }
+    if (feas.recommended_ple_placement <= static_cast<uint32_t>(WARP_PLE_PLACEMENT_HOST_RAM)) {
+        resolved.ple_placement = static_cast<warp_ple_placement_t>(feas.recommended_ple_placement);
+    } else {
+        resolved.ple_placement = WARP_PLE_PLACEMENT_AUTO;
     }
     resolved.moe_vram_budget_bytes = eff.moe_vram_budget_bytes;
     resolved.prefix_cache_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
@@ -480,6 +490,9 @@ void finalize_load_plan_status(LoadPlanOutcome& outcome, const Result<warp_kv_co
     } else if (outcome.feasibility.infeasible_reason ==
                static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE)) {
         outcome.error = "requested audio_mode is unsupported by this model";
+    } else if (outcome.feasibility.infeasible_reason ==
+               static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT)) {
+        outcome.error = "requested ple_placement is unsupported by this model";
     } else {
         outcome.error = "model configuration failed feasibility check";
     }
@@ -599,8 +612,9 @@ struct MemoryGovernorOps {
             const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.host.pinned_ram_bytes);
 
             snap.host.pinned_used_bytes += rec.host.pinned_ram_bytes + driver_ram;
-            snap.host.ram_used_by_models_bytes +=
-                rec.host.pinned_ram_bytes + driver_ram + rec.host.parked_bytes + rec.host.ram_bytes;
+            snap.host.ram_used_by_models_bytes += rec.host.pinned_ram_bytes + driver_ram +
+                                                  rec.host.parked_bytes + rec.host.ram_bytes +
+                                                  rec.host.ple_bytes;
             mlocked_used += rec.host.mlocked_bytes;
             snap.persistent_scratch_used_bytes += rec.persistent_scratch_bytes;
 
@@ -661,7 +675,8 @@ struct MemoryGovernorOps {
             const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.host.pinned_ram_bytes);
             const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.host.pinned_ram_bytes);
             const uint64_t pinned_total = rec.host.pinned_ram_bytes + driver_ram;
-            current_host_ram_used += pinned_total + rec.host.parked_bytes + rec.host.ram_bytes;
+            current_host_ram_used +=
+                pinned_total + rec.host.parked_bytes + rec.host.ram_bytes + rec.host.ple_bytes;
 
             if (rec.in_flight_requests != 0U) {
                 continue;
@@ -684,7 +699,7 @@ struct MemoryGovernorOps {
                     .vram_freed_bytes = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
                                         rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
                                         rec.vision.vram_bytes + rec.audio.vram_bytes,
-                    .ram_freed_bytes = pinned_total + rec.host.ram_bytes,
+                    .ram_freed_bytes = pinned_total + rec.host.ram_bytes + rec.host.ple_bytes,
                     .pinned_freed_bytes = pinned_total,
                     .mmu_freed_bytes = vram_mmu,
                 });
@@ -694,7 +709,8 @@ struct MemoryGovernorOps {
                     .rank = eviction_rank(rec.active_config.priority),
                     .parkable = false,
                     .last_active_ns = rec.last_active_ns,
-                    .ram_freed_bytes = rec.host.parked_bytes + pinned_total + rec.host.ram_bytes,
+                    .ram_freed_bytes = rec.host.parked_bytes + pinned_total + rec.host.ram_bytes +
+                                       rec.host.ple_bytes,
                     .pinned_freed_bytes = pinned_total,
                     .mmu_freed_bytes = vram_mmu,
                 });
@@ -1209,9 +1225,12 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
     if (req_cfg.target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED) ||
         req_cfg.priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2) ||
         req_cfg.vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED) ||
-        req_cfg.audio_mode > static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED)) {
+        req_cfg.audio_mode > static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED) ||
+        req_cfg.ple_placement > static_cast<uint32_t>(WARP_PLE_PLACEMENT_HOST_RAM) ||
+        req_cfg.reserved_ple != 0U) {
         outcome.status = WARP_ERR_INVALID_ARG;
-        outcome.error = "invalid target_residency, priority, vision_mode, or audio_mode enum value";
+        outcome.error =
+            "invalid target_residency, priority, vision_mode, audio_mode, or ple_placement value";
         return outcome;
     }
 
@@ -1239,6 +1258,7 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
     outcome.planned_pinned_vision_bytes = outcome.feasibility.pinned_vision_bytes;
     outcome.planned_vram_audio_bytes = outcome.feasibility.vram_audio_bytes;
     outcome.planned_pinned_audio_bytes = outcome.feasibility.pinned_audio_bytes;
+    outcome.planned_host_ple_bytes = outcome.feasibility.host_ple_bytes;
 
     const auto codec_res = validate_kv_codec(spec, eff.kv_codec);
     const auto spec_res = validate_speculative(spec, eff.speculative);
@@ -1332,7 +1352,7 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
             ledger.pinned_ram += rec.host.pinned_ram_bytes;
             ledger.host_parked += rec.host.parked_bytes;
             ledger.host_mlocked += rec.host.mlocked_bytes;
-            ledger.host_ram += rec.host.ram_bytes;
+            ledger.host_ram += rec.host.ram_bytes + rec.host.ple_bytes;
         }
         queries.reserve(arenas_.size());
         for (const auto& [id, entry] : arenas_) {

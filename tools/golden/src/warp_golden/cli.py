@@ -36,6 +36,12 @@ from warp_golden.gdn_oracle import (
     DEFAULT_GDN_SEED,
     generate_gdn_ref_package,
 )
+from warp_golden.hc_oracle import (
+    DEFAULT_HC_REPO_ID,
+    DEFAULT_HC_REVISION,
+    DEFAULT_HC_SEED,
+    generate_hc_ref_package,
+)
 from warp_golden.moe_oracle import (
     DEFAULT_MOE_REPO_ID,
     DEFAULT_MOE_REVISION,
@@ -53,6 +59,18 @@ from warp_golden.package import (
     extract_qat_package,
     generate_synthetic_package,
     verify_package,
+)
+from warp_golden.ple_oracle import (
+    DEFAULT_PLE_REPO_ID,
+    DEFAULT_PLE_REVISION,
+    DEFAULT_PLE_SEED,
+    generate_ple_ref_package,
+)
+from warp_golden.qsa_oracle import (
+    DEFAULT_QSA_REPO_ID,
+    DEFAULT_QSA_REVISION,
+    DEFAULT_QSA_SEED,
+    generate_qsa_ref_package,
 )
 from warp_golden.quant_oracle import (
     DEFAULT_QUANT_REPO_ID,
@@ -371,12 +389,44 @@ def _add_capture_embeddinggemma2_parser(
     )
 
 
+def _add_qwen4_primitive_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    gen_qsa = subparsers.add_parser(
+        "generate-qsa-ref",
+        help="Generate clean-room FP64/FP32 Phase 21 QSA sparse attention, M-RoPE, and FWHT-256 oracles.",
+    )
+    gen_qsa.add_argument("--output", default="", help=_HELP_OUTPUT_DIR)
+    gen_qsa.add_argument("--seed", type=int, default=DEFAULT_QSA_SEED, help=_HELP_RNG_SEED)
+    gen_qsa.add_argument("--repo-id", default=DEFAULT_QSA_REPO_ID, help=_HELP_REPO_ID)
+    gen_qsa.add_argument("--revision", default=DEFAULT_QSA_REVISION, help=_HELP_REVISION_MANIFEST)
+
+    gen_hc = subparsers.add_parser(
+        "generate-hc-ref",
+        help="Generate clean-room FP64/FP32/BF16 Phase 21 4-HC (GatedResidual) and LayerTapBuffer oracles.",
+    )
+    gen_hc.add_argument("--output", default="", help=_HELP_OUTPUT_DIR)
+    gen_hc.add_argument("--seed", type=int, default=DEFAULT_HC_SEED, help=_HELP_RNG_SEED)
+    gen_hc.add_argument("--repo-id", default=DEFAULT_HC_REPO_ID, help=_HELP_REPO_ID)
+    gen_hc.add_argument("--revision", default=DEFAULT_HC_REVISION, help=_HELP_REVISION_MANIFEST)
+
+    gen_ple = subparsers.add_parser(
+        "generate-ple-ref",
+        help="Generate clean-room Phase 21 PLE (SplitMix64, IQ4_NL_ROW, signed-sqrt gate, dilated Conv1d) oracles.",
+    )
+    gen_ple.add_argument("--output", default="", help=_HELP_OUTPUT_DIR)
+    gen_ple.add_argument("--seed", type=int, default=DEFAULT_PLE_SEED, help=_HELP_RNG_SEED)
+    gen_ple.add_argument("--repo-id", default=DEFAULT_PLE_REPO_ID, help=_HELP_REPO_ID)
+    gen_ple.add_argument("--revision", default=DEFAULT_PLE_REVISION, help=_HELP_REVISION_MANIFEST)
+
+
 def _add_multimodal_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
     _add_vision_parsers(subparsers)
     _add_audio_parsers(subparsers)
     _add_capture_embeddinggemma2_parser(subparsers)
+    _add_qwen4_primitive_parsers(subparsers)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -767,6 +817,39 @@ def _run_generate_moe_ref(args: argparse.Namespace) -> None:
     print(f"generated MoE reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_generate_qsa_ref(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_qsa_ref_package(
+        output_dir=output_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated QSA reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
+def _run_generate_hc_ref(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_hc_ref_package(
+        output_dir=output_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated 4-HC reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
+def _run_generate_ple_ref(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_ple_ref_package(
+        output_dir=output_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated PLE reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_generate_audio_dsp(args: argparse.Namespace) -> None:
     output_dir = _resolve_output_dir(args.output)
     manifest = generate_audio_dsp_package(
@@ -843,6 +926,9 @@ def run_cli(argv: list[str]) -> int:
         "generate-quant-ref": _run_generate_quant_ref,
         "generate-gdn-ref": _run_generate_gdn_ref,
         "generate-moe-ref": _run_generate_moe_ref,
+        "generate-qsa-ref": _run_generate_qsa_ref,
+        "generate-hc-ref": _run_generate_hc_ref,
+        "generate-ple-ref": _run_generate_ple_ref,
         "generate-vision-dsp": _run_generate_vision_dsp,
         "generate-audio-dsp": _run_generate_audio_dsp,
         "capture-vision-vit": _run_capture_vision_vit,

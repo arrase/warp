@@ -502,6 +502,35 @@ Result<bool> validate_nvfp4_codec_and_sizes(const WarpTensorDesc& desc) {
     return Result<bool>::success(true);
 }
 
+Result<bool> validate_iq4_nl_row_codec_and_sizes(const WarpTensorDesc& desc) {
+    if (desc.shape.size() != 2U) {
+        return Result<bool>::failure("IQ4_NL_ROW tensor '" + desc.name + "' must be 2D");
+    }
+    const uint64_t rows = desc.shape[0];
+    const uint64_t cols = desc.shape[1];
+    const uint64_t row_bytes = iq4_nl_row_bytes(cols);
+    if (row_bytes == 0ULL) {
+        return Result<bool>::failure("IQ4_NL_ROW tensor '" + desc.name +
+                                     "' requires cols % 32 == 0");
+    }
+    if (desc.scales_offset != 0ULL || desc.scales_size != 0ULL) {
+        return Result<bool>::failure("IQ4_NL_ROW tensor '" + desc.name +
+                                     "' must have scales_offset == 0 and scales_size == 0");
+    }
+    if (!desc.scales_dtype.empty() || !desc.scale_layout.empty() || !desc.codes_layout.empty() ||
+        desc.group_size != 0U) {
+        return Result<bool>::failure(
+            "IQ4_NL_ROW tensor '" + desc.name +
+            "' must not specify scales_dtype, scale_layout, codes_layout, or group_size");
+    }
+    if (uint64_t expected_bytes = 0ULL;
+        !checked_mul_u64(rows, row_bytes, expected_bytes) || desc.data_size != expected_bytes) {
+        return Result<bool>::failure("IQ4_NL_ROW data_size mismatch for tensor '" + desc.name +
+                                     "'");
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
     if (desc.shape.empty()) {
         return Result<bool>::failure("empty shape for tensor '" + desc.name + "'");
@@ -530,6 +559,9 @@ Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
     if (desc.codec == WarpCodec::MXFP8) {
         return validate_mxfp8_codec_and_sizes(desc);
     }
+    if (desc.codec == WarpCodec::IQ4_NL_ROW) {
+        return validate_iq4_nl_row_codec_and_sizes(desc);
+    }
 
     uint64_t numel = 1U;
     for (uint64_t dim : desc.shape) {
@@ -537,9 +569,14 @@ Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
             return Result<bool>::failure("shape overflow for tensor '" + desc.name + "'");
         }
     }
+    uint64_t elem_bytes = 2ULL;
+    if (desc.codec == WarpCodec::F32) {
+        elem_bytes = 4ULL;
+    } else if (desc.codec == WarpCodec::I64) {
+        elem_bytes = 8ULL;
+    }
     if (uint64_t expected_bytes = 0;
-        !checked_mul_u64(numel, (desc.codec == WarpCodec::F32) ? 4ULL : 2ULL, expected_bytes) ||
-        desc.data_size != expected_bytes) {
+        !checked_mul_u64(numel, elem_bytes, expected_bytes) || desc.data_size != expected_bytes) {
         return Result<bool>::failure("data_size mismatch for tensor '" + desc.name + "'");
     }
     return Result<bool>::success(true);
@@ -569,6 +606,12 @@ std::optional<WarpCodec> parse_warp_codec(std::string_view name) noexcept {
     }
     if (name == "NVFP4_PLANES") {
         return NVFP4_PLANES;
+    }
+    if (name == "IQ4_NL_ROW") {
+        return IQ4_NL_ROW;
+    }
+    if (name == "I64") {
+        return I64;
     }
     return std::nullopt;
 }

@@ -251,7 +251,7 @@ def test_reference_matches_all_four_keys(
 def _resolve_fake_doc_model_id(cmd: list[str], level: str, suite: str, model: str | None) -> str | None:
     if level == "l2":
         return model
-    if suite in ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu"):
+    if suite in ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "qwen4_prims"):
         return None
     if "--file" in cmd:
         return read_warp_model_id(Path(cmd[cmd.index("--file") + 1]))
@@ -345,6 +345,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -380,6 +381,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_int4",
     ]
@@ -409,6 +411,7 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -450,11 +453,12 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "gemm_int4",
     ]
-    fresh_ref = bench_cmds[7][bench_cmds[7].index("--output") + 1]
+    fresh_ref = bench_cmds[8][bench_cmds[8].index("--output") + 1]
     int4_cmd = bench_cmds[-1]
     assert int4_cmd[int4_cmd.index("--reference") + 1] == fresh_ref
     assert fresh_ref != str(reference_dir / "l1_gemm_ref_gemma4_12b.json")
@@ -476,6 +480,7 @@ def test_check_passes_fresh_tmp_reference_when_reference_missing_or_corrupt(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -508,11 +513,12 @@ def test_check_passes_fresh_tmp_reference_when_reference_missing_or_corrupt(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "gemm_int4",
     ]
-    fresh_ref = bench_cmds[7][bench_cmds[7].index("--output") + 1]
+    fresh_ref = bench_cmds[8][bench_cmds[8].index("--output") + 1]
     assert bench_cmds[-1][bench_cmds[-1].index("--reference") + 1] == fresh_ref
     assert fresh_ref != str(reference_dir / "l1_gemm_ref_gemma4_12b.json")
 
@@ -564,6 +570,14 @@ def test_check_fails_on_missing_baseline_or_diff_failure(
 
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
 
+    rc_missing_qwen4_prims = main(
+        ["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)]
+    )
+    assert rc_missing_qwen4_prims == 1
+    assert "l1_qwen4_prims.json" in capsys.readouterr().err
+
+    (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+
     rc_missing_dsp = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
     assert rc_missing_dsp == 1
     assert "l1_image_dsp.json" in capsys.readouterr().err
@@ -576,7 +590,17 @@ def test_check_fails_on_missing_baseline_or_diff_failure(
 
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
 
-    for failing_suite in ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "image_dsp", "audio_dsp"):
+    for failing_suite in (
+        "prober",
+        "vmm",
+        "attn",
+        "gdn",
+        "moe_gpu",
+        "moe_cpu",
+        "qwen4_prims",
+        "image_dsp",
+        "audio_dsp",
+    ):
         monkeypatch.setattr(
             subprocess,
             "run",
@@ -618,6 +642,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gdn.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_gpu.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_cpu.json",
+        benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_prims.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_audio_dsp.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json",
@@ -639,6 +664,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "gemm_int4",
@@ -647,8 +673,8 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
     assert l2_first_cmds[0][l2_first_cmds[0].index("--model") + 1] == "gemma4:12b-it-qat"
     assert l2_first_cmds[0][l2_first_cmds[0].index("--file") + 1] == str(warp_file)
     # First run passes the freshly staged tmp l1_gemm_ref_gemma4_12b.json output directly into gemm_int4.
-    staged_ref_out = l1_first_cmds[7][l1_first_cmds[7].index("--output") + 1]
-    assert l1_first_cmds[8][l1_first_cmds[8].index("--reference") + 1] == staged_ref_out
+    staged_ref_out = l1_first_cmds[8][l1_first_cmds[8].index("--output") + 1]
+    assert l1_first_cmds[9][l1_first_cmds[9].index("--reference") + 1] == staged_ref_out
 
     recorded_second: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_second))
@@ -675,10 +701,11 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_int4",
     ]
-    assert l1_second_cmds[7][l1_second_cmds[7].index("--reference") + 1] == str(ref_file)
+    assert l1_second_cmds[8][l1_second_cmds[8].index("--reference") + 1] == str(ref_file)
     assert len(l2_second_cmds) == 1
 
 
@@ -691,6 +718,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "image_dsp",
         "audio_dsp",
         "io",
@@ -735,6 +763,7 @@ def test_update_refuses_to_write_any_json_when_throttled(
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gdn.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_gpu.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_cpu.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_prims.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_audio_dsp.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json").exists()
@@ -793,6 +822,7 @@ def test_update_refuses_invalid_or_debug_docs(
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gdn.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_gpu.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_cpu.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_prims.json").exists()
 
 
 def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_io_hint(
@@ -810,6 +840,7 @@ def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_i
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
@@ -910,6 +941,7 @@ def test_check_runs_l2_when_baseline_present_and_respects_skip_l2(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -1153,6 +1185,7 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
     assert (baselines_dir / "l1_gdn.json").is_file()
     assert (baselines_dir / "l1_moe_gpu.json").is_file()
     assert (baselines_dir / "l1_moe_cpu.json").is_file()
+    assert (baselines_dir / "l1_qwen4_prims.json").is_file()
     assert (baselines_dir / "l1_image_dsp.json").is_file()
     assert (baselines_dir / "l1_audio_dsp.json").is_file()
     assert (baselines_dir / "l1_io.json").is_file()
@@ -1173,6 +1206,7 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "gemm_sm120a",
@@ -1208,6 +1242,7 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_sm120a",
     ]
@@ -1297,6 +1332,7 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
         baselines_dir / "l1_gdn.json",
         baselines_dir / "l1_moe_gpu.json",
         baselines_dir / "l1_moe_cpu.json",
+        baselines_dir / "l1_qwen4_prims.json",
         baselines_dir / "l1_image_dsp.json",
         baselines_dir / "l1_audio_dsp.json",
         baselines_dir / "l1_io.json",
@@ -1320,15 +1356,16 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "gemm_int4",
         "gemm_ref",
         "gemm_sm120a",
     ]
-    assert l1_upd[6][l1_upd[6].index("--file") + 1] == str(gemma4_warp)
     assert l1_upd[7][l1_upd[7].index("--file") + 1] == str(gemma4_warp)
-    assert l1_upd[9][l1_upd[9].index("--file") + 1] == str(pplx_warp)
+    assert l1_upd[8][l1_upd[8].index("--file") + 1] == str(gemma4_warp)
+    assert l1_upd[10][l1_upd[10].index("--file") + 1] == str(pplx_warp)
     assert [cmd[cmd.index("--model") + 1] for cmd in l2_upd] == ["gemma4:12b-it-qat", "pplx-decider:4b"]
 
     # 3. Second check skips BOTH matching references, runs io once, checks both GEMM suites + both L2s.
@@ -1360,12 +1397,13 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_int4",
         "gemm_sm120a",
     ]
-    assert l1_chk[7][l1_chk[7].index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_gemma4_12b.json")
-    assert l1_chk[8][l1_chk[8].index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_pplx_decider_4b.json")
+    assert l1_chk[8][l1_chk[8].index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_gemma4_12b.json")
+    assert l1_chk[9][l1_chk[9].index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_pplx_decider_4b.json")
     assert [cmd[cmd.index("--model") + 1] for cmd in l2_chk] == ["gemma4:12b-it-qat", "pplx-decider:4b"]
 
 
@@ -1441,7 +1479,7 @@ def test_suites_filtering_and_error_validation(
 
     # Validation errors fail cleanly with exit code 1.
     no_id_warp = write_fake_warp(tmp_path / "noid.warp", b'{"schema_version":1}')
-    unknown_warp = write_fake_warp(tmp_path / "other.warp", b'{"model_id":"qwen4:35b-a3b"}')
+    unknown_warp = write_fake_warp(tmp_path / "other.warp", b'{"model_id":"unknown-model:1b"}')
     for argv, expected_err in (
         (["check", "--suites", "gemm_ref", "--build", str(tmp_path / "b")], "requires at least one --warp-file"),
         (
@@ -1630,6 +1668,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "l1_gdn.json",
         "l1_moe_gpu.json",
         "l1_moe_cpu.json",
+        "l1_qwen4_prims.json",
         "l1_image_dsp.json",
         "l1_audio_dsp.json",
         "l1_io.json",
@@ -1652,6 +1691,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "vision",
@@ -1683,6 +1723,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "vision",
     ]
@@ -1715,6 +1756,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "vision",
@@ -1783,6 +1825,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         baselines_dir / "l1_gdn.json",
         baselines_dir / "l1_moe_gpu.json",
         baselines_dir / "l1_moe_cpu.json",
+        baselines_dir / "l1_qwen4_prims.json",
         baselines_dir / "l1_image_dsp.json",
         baselines_dir / "l1_audio_dsp.json",
         baselines_dir / "l1_io.json",
@@ -1808,6 +1851,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_ref",
         "gemm_int4",
@@ -1851,6 +1895,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         "gdn",
         "moe_gpu",
         "moe_cpu",
+        "qwen4_prims",
         "io",
         "gemm_int4",
         "vision",
@@ -1871,7 +1916,7 @@ def test_unknown_model_fails_fast_before_running_any_gpu_suite(
     command: str,
 ) -> None:
     gemma4_warp = write_fake_warp(tmp_path / "gemma4.warp", b'{"model_id":"gemma4:12b-it-qat"}')
-    unknown_warp = write_fake_warp(tmp_path / "unknown.warp", b'{"model_id":"qwen4:35b-a3b"}')
+    unknown_warp = write_fake_warp(tmp_path / "unknown.warp", b'{"model_id":"unknown-model:1b"}')
     benchmarks_dir = tmp_path / "benchmarks"
 
     recorded: list[list[str]] = []
@@ -1890,7 +1935,7 @@ def test_unknown_model_fails_fast_before_running_any_gpu_suite(
         ]
     )
     assert rc == 1
-    assert "unsupported model_id 'qwen4:35b-a3b'" in capsys.readouterr().err
+    assert "unsupported model_id 'unknown-model:1b'" in capsys.readouterr().err
     assert not [cmd for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
     assert not benchmarks_dir.exists()
 
@@ -2778,3 +2823,60 @@ def test_embeddinggemma2_short_alias_and_default_skips_gemm_ref(
         for cmd in recorded_ref
         if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
     ] == ["gemm_ref"]
+
+
+def test_qwen4_prims_standalone_and_qwen4_gemm_ref(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert parse_suites_filter("qwen4_prims,gemm_ref") == {"qwen4_prims", "gemm_ref"}
+    qwen4_warp = write_fake_warp(tmp_path / "qwen4.warp", b'{"model_id":"qwen4:35b-a3b"}')
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+    reference_dir = benchmarks_dir / "reference" / "rtx5060ti_16g"
+
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(qwen4_warp),
+            "--suites",
+            "qwen4_prims,gemm_ref",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    assert (baselines_dir / "l1_qwen4_prims.json").is_file()
+    assert (reference_dir / "l1_gemm_ref_qwen4_35b_a3b.json").is_file()
+    upd_suites = [
+        cmd[cmd.index("--suite") + 1]
+        for cmd in recorded_upd
+        if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
+    ]
+    assert upd_suites == ["qwen4_prims", "gemm_ref"]
+
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(qwen4_warp),
+            "--suites",
+            "qwen4_prims,gemm_ref",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    out = capsys.readouterr().out
+    assert "RUN l1_qwen4_prims" in out
+    assert "SKIP l1_gemm_ref" in out

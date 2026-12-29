@@ -27,6 +27,7 @@ add_library(warp_bench STATIC
   bench_moe_cpu.cu
   bench_vision.cu
   bench_embgemma2.cu
+  bench_qwen4_prims.cu
   bench_l2.cu
   l2_flush.cu
 )
@@ -55,6 +56,9 @@ target_link_libraries(warp_bench
     warp_attn
     warp_attn_nonpaged
     warp_gdn
+    warp_qsa
+    warp_4hc_tap
+    warp_ple
     warp_gemma4_vit
     warp_unified_embedder
     warp_usm_conformer

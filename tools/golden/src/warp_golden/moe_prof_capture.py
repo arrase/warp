@@ -7,28 +7,61 @@ import json
 import os
 import struct
 import sys
+from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
+from safetensors import SafetensorError, safe_open
 
-from warp_golden.package import CONFIG_FILENAME, GoldenError, load_json_object
+from warp_golden.package import CONFIG_FILENAME, GoldenError, load_checkpoint_weight_map, load_json_object
+from warp_golden.ple_oracle import PleConfig, PleHashParams, build_ple_hash_params, compute_ngram_ids
+
+if TYPE_CHECKING:
+    import torch
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRotaryEmbedding
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 _TORCH: Any
 _AUTO_MODEL: Any
 _AUTO_TOKENIZER: Any
+_QWEN4_TEXT_CONFIG: Any
+_QWEN4_DECODER_LAYER: Any
+_QWEN4_ROTARY_EMB: Any
+_CREATE_COMPRESSION_MASK: Any
+_CREATE_RECURRENT_MASK: Any
 try:
-    import torch
+    import torch as _torch_mod
     from transformers import AutoModel, AutoTokenizer
+    from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig as _Qwen4TextCfgCls
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextDecoderLayer as _Qwen4DecoderLayerCls,
+    )
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextRotaryEmbedding as _Qwen4RotaryEmbCls,
+    )
 
-    _TORCH = torch
+    _TORCH = _torch_mod
     _AUTO_MODEL = AutoModel
     _AUTO_TOKENIZER = AutoTokenizer
+    _QWEN4_TEXT_CONFIG = _Qwen4TextCfgCls
+    _QWEN4_DECODER_LAYER = _Qwen4DecoderLayerCls
+    _QWEN4_ROTARY_EMB = _Qwen4RotaryEmbCls
+    _CREATE_COMPRESSION_MASK = create_compression_mask
+    _CREATE_RECURRENT_MASK = create_recurrent_attention_mask
 except ModuleNotFoundError:
     _TORCH = None
     _AUTO_MODEL = None
     _AUTO_TOKENIZER = None
+    _QWEN4_TEXT_CONFIG = None
+    _QWEN4_DECODER_LAYER = None
+    _QWEN4_ROTARY_EMB = None
+    _CREATE_COMPRESSION_MASK = None
+    _CREATE_RECURRENT_MASK = None
 
 WARP_MOE_PROF_MAGIC = b"WARPPROF"
 WARP_MOE_PROF_VERSION = 1
@@ -44,6 +77,9 @@ DEFAULT_PROF_MAX_LENGTH = 512
 DEFAULT_PROF_SEED = 20260420
 DEFAULT_ZIPF_ALPHA = 1.15
 
+QWEN4_MODEL_TYPES = frozenset({"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"})
+_TOKENIZER_COMPAT_DIR = "tokenizer-compat"
+
 _CALIBRATION_PROMPTS: tuple[str, ...] = (
     "Explain how virtual memory management avoids fragmentation when mapping 2 MiB pages onto a GPU.",
     "Write a concise C++20 implementation of a lock-free single-producer single-consumer ring buffer.",
@@ -54,6 +90,42 @@ _CALIBRATION_PROMPTS: tuple[str, ...] = (
     "Provide a clear SQL query that ranks daily active sessions by p95 latency per region over the last 7 days.",
     "Explain how deterministic reduction order guarantees bit-identical outputs across speculative decode batch sizes.",
 )
+
+
+class _PrecomputedPleProtocol(Protocol):
+    current_embeddings: torch.Tensor | None
+
+
+def _precomputed_ple_forward(
+    self: _PrecomputedPleProtocol,
+    input_ids: torch.Tensor,
+    cache: object = None,
+    **_kwargs: object,
+) -> torch.Tensor:
+    _ = (input_ids, cache)
+    embeddings = self.current_embeddings
+    if embeddings is None:
+        raise GoldenError("precomputed PLE embeddings were not set before layer forward")
+    return embeddings
+
+
+def _make_precomputed_ple_module() -> _PrecomputedPleProtocol:
+    """Create a lightweight torch.nn.Module replacing Qwen4ExpTextNGramEmbedding during capture."""
+    mod_cls = type("_PrecomputedPleModule", (_TORCH.nn.Module,), {"forward": _precomputed_ple_forward})
+    mod = cast("_PrecomputedPleProtocol", mod_cls())
+    mod.current_embeddings = None
+    return mod
+
+
+@dataclass(frozen=True, slots=True)
+class _Qwen4StreamContext:
+    text_cfg: Qwen4ExpTextConfig
+    prefix: str
+    weight_map: dict[str, Path]
+    batches: list[tuple[torch.Tensor, torch.Tensor]]
+    hidden_batches: list[torch.Tensor]
+    rotary_emb: Qwen4ExpTextRotaryEmbedding
+    torch_device: torch.device
 
 
 def _validated_freq_2d(freq_2d: np.ndarray) -> np.ndarray:
@@ -170,8 +242,7 @@ def build_synthetic_zipf_profile(
     return freq
 
 
-def _extract_moe_config(input_root: Path) -> tuple[int, int, int]:
-    raw_cfg = load_json_object(input_root / CONFIG_FILENAME, "config")
+def _extract_moe_config(raw_cfg: dict[str, Any]) -> tuple[int, int, int]:
     nested = raw_cfg.get("text_config")
     cfg: dict[str, Any] = nested if isinstance(nested, dict) else raw_cfg
 
@@ -187,6 +258,39 @@ def _extract_moe_config(input_root: Path) -> tuple[int, int, int]:
     return num_layers, num_experts, top_k
 
 
+def _is_qwen4_moe_config(raw_cfg: dict[str, Any]) -> bool:
+    top_type = raw_cfg.get("model_type")
+    if isinstance(top_type, str) and top_type in QWEN4_MODEL_TYPES:
+        return True
+    nested = raw_cfg.get("text_config")
+    if isinstance(nested, dict):
+        nested_type = nested.get("model_type")
+        if isinstance(nested_type, str) and nested_type in QWEN4_MODEL_TYPES:
+            return True
+    return False
+
+
+def _build_qwen4_text_config(raw_cfg: dict[str, Any]) -> Qwen4ExpTextConfig:
+    nested = raw_cfg.get("text_config")
+    cfg_dict: dict[str, Any] = dict(nested) if isinstance(nested, dict) else dict(raw_cfg)
+    cfg_dict["model_type"] = "qwen4_exp_text"
+    cfg: Qwen4ExpTextConfig = _QWEN4_TEXT_CONFIG(**cfg_dict)
+    return cfg
+
+
+def _load_hf_tokenizer(input_root: Path) -> PreTrainedTokenizerBase:
+    try:
+        tokenizer: PreTrainedTokenizerBase = _AUTO_TOKENIZER.from_pretrained(str(input_root))
+    except (ImportError, ValueError):
+        compat_dir = input_root / _TOKENIZER_COMPAT_DIR
+        if not compat_dir.is_dir():
+            raise
+        tokenizer = _AUTO_TOKENIZER.from_pretrained(str(compat_dir))
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    return tokenizer
+
+
 def _build_calibration_prompts(num_samples: int) -> list[str]:
     if num_samples <= 0:
         raise GoldenError("samples must be a positive integer")
@@ -200,7 +304,7 @@ def _build_calibration_prompts(num_samples: int) -> list[str]:
 
 
 def _accumulate_router_logits(
-    router_logits: Sequence[Any],
+    router_logits: Sequence[torch.Tensor | None],
     counts: np.ndarray,
     active_mask_flat: np.ndarray,
     *,
@@ -218,7 +322,7 @@ def _accumulate_router_logits(
         np.add.at(counts[layer_idx], topk_idx.reshape(-1), 1)
 
 
-def _load_hf_model_and_device(input_root: Path, device: str) -> tuple[Any, Any]:
+def _load_hf_model_and_device(input_root: Path, device: str) -> tuple[Any, torch.device]:
     dtype = _TORCH.bfloat16
     if device == "auto":
         model = _AUTO_MODEL.from_pretrained(str(input_root), dtype=dtype, device_map="auto")
@@ -226,7 +330,7 @@ def _load_hf_model_and_device(input_root: Path, device: str) -> tuple[Any, Any]:
         target = getattr(model, "language_model", model)
         return target, next(target.parameters()).device
 
-    torch_device = _TORCH.device(device)
+    torch_device: torch.device = _TORCH.device(device)
     model = _AUTO_MODEL.from_pretrained(str(input_root), dtype=dtype)
     model.requires_grad_(requires_grad=False).eval().to(torch_device)
     target = getattr(model, "language_model", model)
@@ -243,6 +347,312 @@ def _normalize_layer_frequencies(counts: np.ndarray, num_experts: int) -> np.nda
         else:
             freq[layer_idx] = np.float32(1.0 / num_experts)
     return freq
+
+
+def _detect_qwen4_text_prefix(weight_map: dict[str, Path]) -> str:
+    for prefix in ("model.language_model.", "language_model.", "model.", ""):
+        if f"{prefix}embed_tokens.weight" in weight_map:
+            return prefix
+    raise GoldenError("checkpoint weight_map missing embed_tokens.weight")
+
+
+def _resolve_streaming_device(device: str) -> torch.device:
+    if device == "auto":
+        resolved: torch.device = _TORCH.device("cuda" if _TORCH.cuda.is_available() else "cpu")
+        return resolved
+    explicit: torch.device = _TORCH.device(device)
+    return explicit
+
+
+def _gather_rows_from_shards(
+    shard_tensors: Sequence[tuple[Path, str]],
+    unique_row_ids: np.ndarray,
+) -> torch.Tensor:
+    """Read only unique_row_ids from one or more row-sharded safetensors weight matrices."""
+    if unique_row_ids.size == 0:
+        raise GoldenError("unique_row_ids must be non-empty")
+
+    shard_bounds: list[tuple[int, int, Path, str]] = []
+    cursor = 0
+    row_dim = 0
+    try:
+        for shard_path, tensor_name in shard_tensors:
+            with safe_open(str(shard_path), framework="pt") as reader:
+                shape = reader.get_slice(tensor_name).get_shape()
+            rows_in_shard = int(shape[0])
+            row_dim = int(shape[1])
+            shard_bounds.append((cursor, cursor + rows_in_shard, shard_path, tensor_name))
+            cursor += rows_in_shard
+
+        out: torch.Tensor = _TORCH.empty((int(unique_row_ids.size), row_dim), dtype=_TORCH.bfloat16)
+        for start, end, shard_path, tensor_name in shard_bounds:
+            mask = (unique_row_ids >= start) & (unique_row_ids < end)
+            if not bool(np.any(mask)):
+                continue
+            out_positions = np.nonzero(mask)[0]
+            local_ids = unique_row_ids[out_positions] - start
+            with safe_open(str(shard_path), framework="pt") as reader:
+                tensor_slice = reader.get_slice(tensor_name)
+                for pos, local_idx in zip(out_positions.tolist(), local_ids.tolist(), strict=True):
+                    out[pos] = tensor_slice[local_idx : local_idx + 1, :].squeeze(0).to(dtype=_TORCH.bfloat16)
+    except SafetensorError as exc:
+        raise GoldenError(f"failed reading safetensors rows: {exc}") from exc
+    return out
+
+
+def _ple_embedding_shards(weight_map: dict[str, Path], layer_prefix: str) -> list[tuple[Path, str]]:
+    unsharded = f"{layer_prefix}ple.ple_embedding.ngram_embedding.weight"
+    if unsharded in weight_map:
+        return [(weight_map[unsharded], unsharded)]
+    shard_prefix = f"{layer_prefix}ple.ple_embedding.ngram_embedding.shard_"
+    matched: list[tuple[int, Path, str]] = []
+    for key, path in weight_map.items():
+        if key.startswith(shard_prefix) and key.endswith(".weight"):
+            idx_raw = key[len(shard_prefix) : -len(".weight")]
+            if idx_raw.isdigit():
+                matched.append((int(idx_raw), path, key))
+    if not matched:
+        raise GoldenError(f"missing PLE ngram_embedding weights under prefix '{layer_prefix}'")
+    matched.sort(key=lambda item: item[0])
+    return [(path, key) for _, path, key in matched]
+
+
+def _load_layer_state_dict(
+    weight_map: dict[str, Path],
+    layer_prefix: str,
+    torch_device: torch.device,
+) -> dict[str, torch.Tensor]:
+    by_shard: dict[Path, list[tuple[str, str]]] = defaultdict(list)
+    for full_name, shard_path in weight_map.items():
+        if not full_name.startswith(layer_prefix):
+            continue
+        rel_name = full_name[len(layer_prefix) :]
+        if rel_name.startswith("ple.ple_embedding."):
+            continue
+        by_shard[shard_path].append((full_name, rel_name))
+
+    state_dict: dict[str, torch.Tensor] = {}
+    try:
+        for shard_path, entries in by_shard.items():
+            with safe_open(str(shard_path), framework="pt", device=str(torch_device)) as reader:
+                for full_name, rel_name in entries:
+                    tensor = reader.get_tensor(full_name)
+                    state_dict[rel_name] = (
+                        tensor if tensor.dtype == _TORCH.float32 else tensor.to(dtype=_TORCH.bfloat16)
+                    )
+    except SafetensorError as exc:
+        raise GoldenError(f"failed loading layer weights for '{layer_prefix}': {exc}") from exc
+    return state_dict
+
+
+def _make_ple_config(text_cfg: Qwen4ExpTextConfig) -> PleConfig:
+    eos_raw = text_cfg.eos_token_id
+    if eos_raw is None or (isinstance(eos_raw, list) and not eos_raw):
+        raise GoldenError("Qwen4 PLE config requires eos_token_id")
+    eos_id = int(eos_raw[0]) if isinstance(eos_raw, list) else int(eos_raw)
+    ple_embed_dim = text_cfg.ple_embed_dim
+    if ple_embed_dim is None:
+        raise GoldenError("Qwen4 PLE config missing ple_embed_dim")
+    return PleConfig(
+        hidden_size=int(text_cfg.hidden_size),
+        hc_count=int(text_cfg.hc_count),
+        ple_embed_dim=int(ple_embed_dim),
+        ple_conv_kernel_size=int(text_cfg.ple_conv_kernel_size),
+        ngram_size=int(text_cfg.ngram_size),
+        heads_per_ngram=int(text_cfg.heads_per_ngram),
+        unigram_vocab_size=int(text_cfg.vocab_size),
+        ngram_vocab_size_base=int(text_cfg.ngram_vocab_size_base),
+        make_ngram_vocab_size_divisible_by=int(text_cfg.make_ngram_vocab_size_divisible_by),
+        seed=int(text_cfg.seed),
+        eos_token_id=eos_id,
+        rms_norm_eps=float(text_cfg.rms_norm_eps),
+    )
+
+
+def _pregather_ple_batch_embeddings(
+    batch_ple_ids: Sequence[np.ndarray],
+    ple_shards: Sequence[tuple[Path, str]],
+    ple_cfg: PleConfig,
+    hash_params: PleHashParams,
+) -> list[torch.Tensor]:
+    """Hash all calibration batches once and gather only unique PLE rows from safetensors shards."""
+    per_batch_ngram_ids: list[np.ndarray] = []
+    unique_chunks: list[np.ndarray] = []
+    for ids_2d in batch_ple_ids:
+        rows_list = [compute_ngram_ids(row, params=hash_params, config=ple_cfg)[0] for row in ids_2d]
+        ngram_3d = np.stack(rows_list, axis=0)
+        per_batch_ngram_ids.append(ngram_3d)
+        unique_chunks.append(ngram_3d.reshape(-1))
+
+    unique_ids = np.unique(np.concatenate(unique_chunks, axis=0))
+    row_table = _gather_rows_from_shards(ple_shards, unique_ids)
+
+    gathered: list[torch.Tensor] = []
+    for ngram_3d in per_batch_ngram_ids:
+        compact_idx = np.searchsorted(unique_ids, ngram_3d)
+        idx_t = _TORCH.from_numpy(compact_idx.astype(np.int64))
+        gathered.append(row_table[idx_t].flatten(-2))
+    return gathered
+
+
+def _encode_calibration_batches(
+    tokenizer: PreTrainedTokenizerBase,
+    prompts: Sequence[str],
+    batch_size: int,
+    max_length: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for start in range(0, len(prompts), batch_size):
+        encoded = tokenizer(
+            list(prompts[start : start + batch_size]),
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=max_length,
+        )
+        batches.append((encoded["input_ids"], encoded["attention_mask"]))
+    return batches
+
+
+def _embed_calibration_batches(
+    batches: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    embed_shard: tuple[Path, str],
+    hc_count: int,
+) -> list[torch.Tensor]:
+    all_ids = np.unique(np.concatenate([ids.numpy().reshape(-1) for ids, _ in batches]))
+    embed_table = _gather_rows_from_shards([embed_shard], all_ids)
+    hidden_batches: list[torch.Tensor] = []
+    for input_ids, _ in batches:
+        compact = np.searchsorted(all_ids, input_ids.numpy())
+        emb = embed_table[_TORCH.from_numpy(compact.astype(np.int64))]
+        hidden_batches.append(emb.repeat(1, 1, hc_count).contiguous())
+    return hidden_batches
+
+
+def _prepare_ple_layer_batches(
+    ctx: _Qwen4StreamContext,
+    layer_idx: int,
+    layer_prefix: str,
+) -> list[torch.Tensor]:
+    ple_cfg = _make_ple_config(ctx.text_cfg)
+    ple_layer_ids = ctx.text_cfg.ple_layer_ids
+    if not ple_layer_ids:
+        raise GoldenError("Qwen4 PLE layer encountered with empty ple_layer_ids")
+    ple_layer_index = list(ple_layer_ids).index(layer_idx + 1)
+    hash_params = build_ple_hash_params(ple_cfg, ple_layer_index=ple_layer_index)
+    ple_shards = _ple_embedding_shards(ctx.weight_map, layer_prefix)
+    ple_ids_np = [
+        np.where(attention_mask.bool().numpy(), input_ids.numpy(), ple_cfg.eos_token_id).astype(np.int64)
+        for input_ids, attention_mask in ctx.batches
+    ]
+    return _pregather_ple_batch_embeddings(ple_ids_np, ple_shards, ple_cfg, hash_params)
+
+
+def _run_streamed_qwen4_layer(
+    ctx: _Qwen4StreamContext,
+    layer_idx: int,
+    counts_row: np.ndarray,
+) -> None:
+    layer_prefix = f"{ctx.prefix}layers.{layer_idx}."
+    with _TORCH.device("meta"):
+        layer = _QWEN4_DECODER_LAYER(ctx.text_cfg, layer_idx)
+    layer.load_state_dict(
+        _load_layer_state_dict(ctx.weight_map, layer_prefix, ctx.torch_device), strict=False, assign=True
+    )
+    layer.requires_grad_(requires_grad=False).eval()
+
+    ple_batches: list[torch.Tensor] | None = None
+    ple_lookup: _PrecomputedPleProtocol | None = None
+    if layer.ple is not None:
+        ple_batches = _prepare_ple_layer_batches(ctx, layer_idx, layer_prefix)
+        ple_lookup = _make_precomputed_ple_module()
+        layer.ple.ple_embedding = ple_lookup
+
+    captured: list[torch.Tensor] = []
+
+    def _router_hook(_module: object, _inputs: object, outputs: tuple[torch.Tensor, ...]) -> None:
+        captured.append(outputs[0])
+
+    hook = layer.mlp.gate.register_forward_hook(_router_hook)
+    try:
+        for b_idx, (input_ids, attention_mask) in enumerate(ctx.batches):
+            h = ctx.hidden_batches[b_idx].to(device=ctx.torch_device, dtype=_TORCH.bfloat16)
+            mask_dev = attention_mask.to(device=ctx.torch_device)
+            batch_sz, seq_len = input_ids.shape
+            pos_3d = _TORCH.arange(seq_len, device=ctx.torch_device).view(1, 1, -1).expand(3, batch_sz, -1)
+            pos_emb = ctx.rotary_emb(h, pos_3d)
+            attn_mask = (
+                _CREATE_COMPRESSION_MASK(
+                    config=ctx.text_cfg, inputs_embeds=h, attention_mask=mask_dev, layer_idx=layer_idx
+                )
+                if layer.layer_type == "indexed_attention"
+                else None
+            )
+            conv_mask = _CREATE_RECURRENT_MASK(config=ctx.text_cfg, inputs_embeds=h, attention_mask=mask_dev)
+            if ple_batches is not None and ple_lookup is not None:
+                ple_lookup.current_embeddings = ple_batches[b_idx].to(device=ctx.torch_device, dtype=_TORCH.bfloat16)
+            captured.clear()
+            h_out = layer(
+                h,
+                position_embeddings=pos_emb,
+                attention_mask=attn_mask,
+                conv_mask=conv_mask,
+                ple_input_ids=input_ids.to(device=ctx.torch_device),
+            )
+            if not captured:
+                raise GoldenError(f"Qwen4 layer {layer_idx} forward did not emit router_logits")
+            active_flat = attention_mask.bool().numpy().reshape(-1)
+            _accumulate_router_logits(
+                captured,
+                counts_row,
+                active_flat,
+                num_experts=int(ctx.text_cfg.num_experts),
+                top_k=int(ctx.text_cfg.num_experts_per_tok),
+            )
+            ctx.hidden_batches[b_idx] = h_out.detach().cpu()
+    finally:
+        hook.remove()
+
+
+def _capture_qwen4_moe_profile_streaming(  # noqa: PLR0913
+    input_root: Path,
+    raw_cfg: dict[str, Any],
+    *,
+    prompts: Sequence[str],
+    device: str,
+    batch_size: int,
+    max_length: int,
+) -> np.ndarray:
+    """Stream Qwen4-MoE / Qwen4-Exp layers one at a time to avoid 38+ GiB PLE & 70 GiB model OOM."""
+    if _QWEN4_TEXT_CONFIG is None or _QWEN4_DECODER_LAYER is None or _QWEN4_ROTARY_EMB is None:
+        raise GoldenError("transformers with qwen4_exp support is required for Qwen4 MoE profile capture")
+
+    text_cfg = _build_qwen4_text_config(raw_cfg)
+    tokenizer = _load_hf_tokenizer(input_root)
+    weight_map = load_checkpoint_weight_map(input_root)
+    prefix = _detect_qwen4_text_prefix(weight_map)
+    torch_device = _resolve_streaming_device(device)
+
+    batches = _encode_calibration_batches(tokenizer, prompts, batch_size, max_length)
+    embed_key = f"{prefix}embed_tokens.weight"
+    hidden_batches = _embed_calibration_batches(batches, (weight_map[embed_key], embed_key), int(text_cfg.hc_count))
+    ctx = _Qwen4StreamContext(
+        text_cfg=text_cfg,
+        prefix=prefix,
+        weight_map=weight_map,
+        batches=batches,
+        hidden_batches=hidden_batches,
+        rotary_emb=_QWEN4_ROTARY_EMB(text_cfg).to(torch_device),
+        torch_device=torch_device,
+    )
+
+    num_layers = int(text_cfg.num_hidden_layers)
+    num_experts = int(text_cfg.num_experts)
+    counts = np.zeros((num_layers, num_experts), dtype=np.int64)
+    with _TORCH.inference_mode():
+        for layer_idx in range(num_layers):
+            _run_streamed_qwen4_layer(ctx, layer_idx, counts[layer_idx : layer_idx + 1])
+    return _normalize_layer_frequencies(counts, num_experts)
 
 
 def capture_hf_moe_profile(
@@ -262,12 +672,21 @@ def capture_hf_moe_profile(
     if batch_size <= 0 or max_length <= 0:
         raise GoldenError("batch_size and max_length must be positive integers")
 
-    num_layers, num_experts, top_k = _extract_moe_config(input_root)
+    raw_cfg = load_json_object(input_root / CONFIG_FILENAME, "config")
+    num_layers, num_experts, top_k = _extract_moe_config(raw_cfg)
     prompts = _build_calibration_prompts(samples)
 
-    tokenizer = _AUTO_TOKENIZER.from_pretrained(str(input_root))
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    if _is_qwen4_moe_config(raw_cfg):
+        return _capture_qwen4_moe_profile_streaming(
+            input_root,
+            raw_cfg,
+            prompts=prompts,
+            device=device,
+            batch_size=batch_size,
+            max_length=max_length,
+        )
+
+    tokenizer = _load_hf_tokenizer(input_root)
     target, input_device = _load_hf_model_and_device(input_root, device)
 
     counts = np.zeros((num_layers, num_experts), dtype=np.int64)

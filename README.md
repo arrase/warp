@@ -40,7 +40,7 @@
 ---
 
 > [!NOTE]
-> **Active Development — 20 / 27 sprints completed.**
+> **Active Development — 21 / 27 sprints completed.**
 > Warp is built incrementally across 6 milestones (`v0.0` → `v1.0`) from the [MVP v1.0 Design Specification](docs/design/warp_mvp_v1_spec.md).
 
 ## Roadmap
@@ -92,11 +92,11 @@
 | **19** | [`UnifiedEmbedder` & `gemma4:12b` Image + Audio](docs/phases/19_v0.4_unified_embedder_gemma4_12b_image_and_audio.md) | ✅ Completed |
 | **20** | [Pipeline B (`embeddinggemma-2`), Green Contexts & `/v1/embeddings` / `/v1/rerank`](docs/phases/20_v0.4_pipeline_b_embeddinggemma2_green_ctx_embeddings_rerank.md) | ✅ Completed |
 
-### `v1.0` — `qwen4:35b-a3b`, Hugging Face Registry, API & Release `(0/7)`
+### `v1.0` — `qwen4:35b-a3b`, Hugging Face Registry, API & Release `(1/7)`
 
 | # | Step | Status |
 | :---: | :--- | :---: |
-| **21** | [`qwen4` Primitives (`QSA`, `4-HC` Tap & `io_uring` `PLE`)](docs/phases/21_v1.0_qwen4_qsa_4hc_primitives_and_ple_iouring.md) | ⬜ Pending |
+| **21** | [`qwen4` Primitives (`QSA`, `4-HC` Tap & `io_uring` `PLE`)](docs/phases/21_v1.0_qwen4_qsa_4hc_primitives_and_ple_iouring.md) | ✅ Completed |
 | **22** | [`qwen4:35b-a3b` Runner, `QwenViT` & `tiktoken` Encoder](docs/phases/22_v1.0_qwen4_35b_qwenvit_runner_and_tiktoken_chat_encoder.md) | ⬜ Pending |
 | **23** | [`DFlash 2` CUDA Graph Speculative Drafter](docs/phases/23_v1.0_dflash2_cuda_graph_qwen4_drafter.md) | ⬜ Pending |
 | **24** | [Hugging Face Registry, `warp-publish` & `warp models` CLI](docs/phases/24_v1.0_huggingface_registry_and_model_management.md) | ⬜ Pending |

@@ -53,12 +53,34 @@ struct ReadoutPlan {
     nlohmann::json release_manifest;
 };
 
+struct MoePerExpertNames {
+    std::string gate_src_name;
+    std::string up_src_name;
+    std::string down_src_name;
+};
+
 struct MoeLayerPlan {
     int32_t layer_index = -1;
     std::string gate_up_src_name;
     std::string down_src_name;
     DType gate_up_dtype = DType::BF16;
     DType down_dtype = DType::BF16;
+    std::vector<MoePerExpertNames>
+        per_expert_src_names{}; // NOLINT(readability-redundant-member-init) -- required by GCC -Wmissing-field-initializers on designated inits
+};
+
+struct PleShardSource {
+    std::string src_name;
+    DType dtype = DType::BF16;
+    uint64_t row_count = 0ULL;
+};
+
+struct PlePlan {
+    std::vector<PleShardSource> sources;
+    uint64_t row_count = 0ULL;
+    uint32_t row_dim = ple::kPleRowDim;
+    uint64_t section_size = 0ULL;
+    nlohmann::json ple_meta;
 };
 
 struct MoePlan {
@@ -99,6 +121,7 @@ struct LayoutPlan {
     std::optional<ReadoutPlan> readout_plan;
     std::vector<PlannedTensor> dense_plan;
     std::optional<MoePlan> moe_plan;
+    std::optional<PlePlan> ple_plan;
     std::optional<DrafterPlan> drafter_plan;
     std::optional<VisionPlan> vision_plan;
     std::optional<AudioPlan> audio_plan;
@@ -119,10 +142,25 @@ struct CommonMetaInputs {
         uint64_t embeddings = 0;
         uint64_t dense = 0;
         uint64_t experts = 0;
+        uint64_t ple = 0;
         uint64_t drafter_mtp = 0;
         uint64_t vision = 0;
         uint64_t audio = 0;
         uint64_t gemma4_unified = 0;
+    };
+
+    struct TokenizerMeta {
+        std::string format = "hf_tokenizer_json";
+        nlohmann::json config;
+        nlohmann::json chat_template;
+        std::vector<std::byte> bytes;
+    };
+
+    struct SectionMeta {
+        nlohmann::json ple;
+        nlohmann::json drafter;
+        nlohmann::json vision;
+        nlohmann::json audio;
     };
 
     WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
@@ -134,17 +172,13 @@ struct CommonMetaInputs {
     nlohmann::json capabilities;
     nlohmann::json hf_config;
     nlohmann::json generation_config;
-    nlohmann::json tokenizer_config;
     nlohmann::json processor_config;
     nlohmann::json sentence_transformers_config;
     nlohmann::json pooling_config;
     nlohmann::json task_prompts;
-    nlohmann::json chat_template;
-    std::vector<std::byte> tokenizer_bytes;
+    TokenizerMeta tokenizer{};
     SectionSizes sizes{};
-    nlohmann::json drafter_meta;
-    nlohmann::json vision_meta;
-    nlohmann::json audio_meta;
+    SectionMeta section_meta{};
 };
 
 [[nodiscard]] Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path);
@@ -198,6 +232,11 @@ plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name
                                                      std::string_view src_prefix,
                                                      std::span<const std::string_view> suffixes,
                                                      LayoutPlan& plan, int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool>
+append_dense_i64_checked_tensor(const SafetensorsCheckpoint& ckpt, std::string_view dst_name,
+                                std::string_view src_name, std::span<const uint64_t> expected_shape,
+                                LayoutPlan& plan, int32_t layer_index = -1);
 
 [[nodiscard]] Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt,
                                                      const std::string& name,
@@ -254,6 +293,20 @@ load_planned_tensor_source(const SafetensorsCheckpoint& ckpt, const PlannedTenso
 void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
                                      const PlannedTensor& pt) noexcept;
 
+struct Moe3DLayerSpec {
+    uint32_t layer_index = 0U;
+    uint32_t num_experts = 0U;
+    uint32_t hidden_size = 0U;
+    uint32_t moe_intermediate_size = 0U;
+    std::string_view gate_up_name;
+    std::string_view down_name;
+};
+
+[[nodiscard]] Result<MoePlan> init_moe_plan(const ConvertOptions& options,
+                                            const MoeBlobLayoutSpec& spec);
+[[nodiscard]] Result<MoeLayerPlan> validate_moe_layer_3d_experts(const SafetensorsCheckpoint& ckpt,
+                                                                 const Moe3DLayerSpec& spec);
+
 [[nodiscard]] Result<bool> plan_gemma4_layer_attention(const SafetensorsCheckpoint& ckpt,
                                                        bool attention_k_eq_v,
                                                        std::span<const std::string> layer_types,
@@ -272,6 +325,9 @@ void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
 [[nodiscard]] Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options,
                                               const SafetensorsCheckpoint& ckpt,
                                               CommonMetaInputs& meta_inputs);
+[[nodiscard]] Result<LayoutPlan> plan_qwen4(const ConvertOptions& options,
+                                            const SafetensorsCheckpoint& ckpt,
+                                            CommonMetaInputs& meta_inputs);
 [[nodiscard]] Result<LayoutPlan> plan_embedding_gemma2(const ConvertOptions& options,
                                                        const SafetensorsCheckpoint& ckpt,
                                                        CommonMetaInputs& meta_inputs);

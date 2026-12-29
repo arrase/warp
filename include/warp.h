@@ -122,6 +122,12 @@ typedef enum warp_audio_mode_t {
     WARP_AUDIO_MODE_DISABLED = 3
 } warp_audio_mode_t;
 
+typedef enum warp_ple_placement_t {
+    WARP_PLE_PLACEMENT_AUTO = 0,
+    WARP_PLE_PLACEMENT_NVME_IOURING,
+    WARP_PLE_PLACEMENT_HOST_RAM
+} warp_ple_placement_t;
+
 typedef enum warp_media_kind_t {
     WARP_MEDIA_IMAGE_RGB8 = 1,
     WARP_MEDIA_AUDIO_PCM16K = 2,
@@ -153,7 +159,8 @@ typedef enum warp_infeasible_reason_t {
     WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE = 6,
     WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7,
     WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE = 8,
-    WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE = 9
+    WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE = 9,
+    WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT = 10
 } warp_infeasible_reason_t;
 
 typedef enum warp_task_kind_t {
@@ -350,6 +357,9 @@ typedef struct warp_feasibility_t {
     uint32_t recommended_audio_mode;  /* warp_audio_mode_t */
     uint64_t vram_audio_bytes;
     uint64_t pinned_audio_bytes;
+    uint32_t recommended_ple_placement; /* warp_ple_placement_t */
+    uint32_t reserved_ple;
+    uint64_t host_ple_bytes;
 } warp_feasibility_t;
 
 typedef struct warp_model_config_t {
@@ -368,6 +378,8 @@ typedef struct warp_model_config_t {
     uint64_t moe_vram_budget_bytes; /* 0 = AUTO */
     uint32_t vision_mode;           /* warp_vision_mode_t; 0 = AUTO */
     uint32_t audio_mode;            /* warp_audio_mode_t; 0 = AUTO */
+    uint32_t ple_placement;         /* warp_ple_placement_t; 0 = AUTO */
+    uint32_t reserved_ple;
 } warp_model_config_t;
 
 typedef struct warp_model_load_result_t {
@@ -391,6 +403,9 @@ typedef struct warp_model_load_result_t {
     uint64_t pinned_vision_bytes;
     uint64_t vram_audio_bytes;
     uint64_t pinned_audio_bytes;
+    uint32_t ple_placement; /* warp_ple_placement_t */
+    uint32_t reserved_ple;
+    uint64_t host_ple_bytes;
 } warp_model_load_result_t;
 
 typedef struct warp_model_info_t {
@@ -439,6 +454,9 @@ typedef struct warp_model_info_t {
     uint64_t pinned_audio_bytes;
     uint32_t pipeline; /* warp_pipeline_t */
     uint32_t embedding_dim;
+    uint32_t ple_placement; /* warp_ple_placement_t */
+    uint32_t has_ple;
+    uint64_t host_ple_bytes;
 } warp_model_info_t;
 
 typedef struct warp_staging_lease_t {
