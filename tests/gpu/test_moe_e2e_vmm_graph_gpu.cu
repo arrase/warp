@@ -2842,6 +2842,134 @@ TEST(MoeE2eVmmGraphGpuTest, Test5cInt4SlotAccumulationBitExactAcrossBatchPartiti
 }
 
 // =========================================================================
+// Test 5d: Multi-batch moe_nvfp4_dispatch_slots_bf16 + single final
+// moe_weighted_finalize_bf16 matches single-batch full-resident
+// moe_nvfp4_dispatch_layer_bf16 BIT-EXACT across TileOnly, HybridSplit,
+// and GroupedOnly regimes regardless of expert batch partitioning.
+// =========================================================================
+TEST(MoeE2eVmmGraphGpuTest, Test5dNvfp4SlotAccumulationBitExactAcrossBatchPartitions) {
+    ASSERT_EQ(moe_nvfp4_dispatch_prepare(), WARP_OK);
+    ScopedStream stream;
+    const int sm = device_sm_count();
+    const MoeDispatchCalibration cal = default_moe_dispatch_calibration(sm);
+    const MoeLayerGeometry geom = make_nvfp4_geom();
+    auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
+    ASSERT_TRUE(lay_res.ok()) << lay_res.error;
+    const MoeExpertBlobLayout& blob_layout = *lay_res.value;
+
+    uint32_t rng = 0x5D02B88DU;
+    std::vector<uint8_t> h_blobs(static_cast<size_t>(blob_layout.total_experts_bytes));
+    for (int32_t e = 0; e < geom.num_experts; ++e) {
+        fill_nvfp4_expert_blob(h_blobs.data() +
+                                   (static_cast<size_t>(e) * blob_layout.blob_stride_bytes),
+                               blob_layout, rng);
+    }
+    const std::vector<float> h_scales =
+        make_nvfp4_expert_scales(geom.num_experts, geom.hidden_size, geom.intermediate_size, rng);
+    const DevBuf<uint8_t> d_blobs(h_blobs);
+    const DevBuf<float> d_scales(h_scales);
+    const MoeNvfp4ExpertTable full_tbl =
+        make_moe_nvfp4_expert_table(blob_layout, d_blobs.ptr, nullptr, d_scales.ptr);
+
+    struct RegimeCase {
+        const char* name;
+        int64_t m;
+        bool zipf;
+        MoeDispatchMode expected_mode;
+    };
+    const std::array<RegimeCase, 3U> cases = {{
+        {"TileOnly_M8", 8LL, true, MoeDispatchMode::TileOnly},
+        {"HybridSplit_M128_Zipf", 128LL, true, MoeDispatchMode::HybridSplit},
+        {"GroupedOnly_M512_Uniform", 512LL, false, MoeDispatchMode::GroupedOnly},
+    }};
+    const std::array<int32_t, 2U> batch_counts = {2, 5};
+
+    for (const RegimeCase& rc : cases) {
+        SCOPED_TRACE(rc.name);
+        const std::vector<__nv_bfloat16> h_x = make_bf16_input(rc.m, geom.hidden_size, rng);
+        const RoutingData rt = make_routing(rc.m, geom.num_experts, geom.top_k, rc.zipf, rng);
+        const DevBuf<__nv_bfloat16> d_x(h_x);
+        const DevBuf<int32_t> d_idx(rt.indices);
+        const DevBuf<float> d_w(rt.weights);
+
+        const MoeNvfp4DispatchScratchLayout sc_lay =
+            moe_nvfp4_dispatch_scratch_layout(rc.m, geom, cal, kNvfp4FixedMidGs);
+        ASSERT_GT(sc_lay.total_bytes, 0U);
+        ASSERT_EQ(sc_lay.mode, rc.expected_mode);
+        DevBuf<uint8_t> d_scratch(sc_lay.total_bytes);
+        DevBuf<__nv_bfloat16> d_ref(static_cast<size_t>(rc.m * geom.hidden_size));
+        DevBuf<__nv_bfloat16> d_got(static_cast<size_t>(rc.m * geom.hidden_size));
+
+        // Full-resident single-batch reference.
+        d_scratch.fill_sentinel(kSentinelByte, stream.handle);
+        d_ref.fill_sentinel(kSentinelByte, stream.handle);
+        const MoeNvfp4DispatchParams ref_params{
+            .x_bf16 = d_x.ptr,
+            .topk_indices = d_idx.ptr,
+            .topk_weights = d_w.ptr,
+            .experts = full_tbl,
+            .m = rc.m,
+            .geom = geom,
+            .cal = cal,
+            .scratch = d_scratch.ptr,
+            .scratch_bytes = d_scratch.bytes(),
+            .fixed_mid_global_scale = kNvfp4FixedMidGs,
+        };
+        ASSERT_EQ(moe_nvfp4_dispatch_layer_bf16(ref_params, d_ref.ptr, stream.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+        const std::vector<__nv_bfloat16> h_ref = d_ref.download();
+
+        // Multi-batch disjoint expert partitions -> slot accumulation -> single final finalize.
+        DevBuf<const uint8_t*> d_ptrs(static_cast<size_t>(geom.num_experts));
+        std::vector<const uint8_t*> h_ptrs(static_cast<size_t>(geom.num_experts), nullptr);
+        constexpr int kAltSentinelByte = kSentinelByte ^ 0xFF;
+        for (const int32_t num_batches : batch_counts) {
+            d_scratch.fill_sentinel(kAltSentinelByte, stream.handle);
+            d_got.fill_sentinel(kAltSentinelByte, stream.handle);
+            __nv_bfloat16* d_slot_out = nullptr;
+            for (int32_t b = 0; b < num_batches; ++b) {
+                std::fill(h_ptrs.begin(), h_ptrs.end(), nullptr);
+                for (int32_t e = 0; e < geom.num_experts; ++e) {
+                    if ((e % num_batches) == b) {
+                        h_ptrs[static_cast<size_t>(e)] =
+                            d_blobs.ptr + (static_cast<size_t>(e) * blob_layout.blob_stride_bytes);
+                    }
+                }
+                ASSERT_EQ(cudaMemcpyAsync(d_ptrs.ptr, h_ptrs.data(),
+                                          h_ptrs.size() * sizeof(const uint8_t*),
+                                          cudaMemcpyHostToDevice, stream.handle),
+                          cudaSuccess);
+                const MoeNvfp4DispatchParams batch_params{
+                    .x_bf16 = d_x.ptr,
+                    .topk_indices = d_idx.ptr,
+                    .topk_weights = d_w.ptr,
+                    .experts = make_moe_nvfp4_expert_table(blob_layout, nullptr, nullptr,
+                                                           d_scales.ptr, d_ptrs.ptr),
+                    .m = rc.m,
+                    .geom = geom,
+                    .cal = cal,
+                    .scratch = d_scratch.ptr,
+                    .scratch_bytes = d_scratch.bytes(),
+                    .fixed_mid_global_scale = kNvfp4FixedMidGs,
+                };
+                ASSERT_EQ(moe_nvfp4_dispatch_slots_bf16(batch_params, &d_slot_out, stream.handle),
+                          WARP_OK);
+                ASSERT_NE(d_slot_out, nullptr);
+            }
+            ASSERT_EQ(moe_weighted_finalize_bf16(d_slot_out, d_idx.ptr, d_w.ptr, nullptr, nullptr,
+                                                 d_got.ptr, rc.m, geom.hidden_size,
+                                                 geom.num_experts, geom.top_k, stream.handle),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            const std::vector<__nv_bfloat16> h_got = d_got.download();
+            EXPECT_EQ(std::memcmp(h_got.data(), h_ref.data(), h_ref.size() * sizeof(__nv_bfloat16)),
+                      0)
+                << rc.name << " num_batches=" << num_batches;
+        }
+    }
+}
+
+// =========================================================================
 // Test 6: Negative argument & sentinel preservation checks across
 // moe_router_forward, moe_int4_dispatch_*, and moe_nvfp4_dispatch_*.
 // =========================================================================
@@ -3087,6 +3215,23 @@ TEST(MoeE2eVmmGraphGpuTest, Test6NegativeArgsAndSentinelPreservation) {
     bad_nv.experts.d_experts_scales = nullptr;
     EXPECT_EQ(moe_nvfp4_dispatch_layer_bf16(bad_nv, d_out_bf16.ptr, stream.handle),
               WARP_ERR_INVALID_ARG);
+    bad_nv.experts.d_experts_scales = d_nv_scales.ptr;
+
+    // moe_nvfp4_dispatch_slots_bf16 negative controls (null output, cold worklist/event rejected).
+    EXPECT_EQ(moe_nvfp4_dispatch_slots_bf16(bad_nv, nullptr, stream.handle), WARP_ERR_INVALID_ARG);
+    __nv_bfloat16* nv_slot_out = reinterpret_cast<__nv_bfloat16*>(0x1234U);
+    bad_nv.d_pinned_cold_worklist = pinned_wl.ptr;
+    EXPECT_EQ(moe_nvfp4_dispatch_slots_bf16(bad_nv, &nv_slot_out, stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(nv_slot_out, reinterpret_cast<__nv_bfloat16*>(0x1234U));
+    bad_nv.d_pinned_cold_worklist = nullptr;
+
+    ScopedEvent nv_cold_ev;
+    bad_nv.ev_cold_worklist_ready = nv_cold_ev.handle;
+    EXPECT_EQ(moe_nvfp4_dispatch_slots_bf16(bad_nv, &nv_slot_out, stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(nv_slot_out, reinterpret_cast<__nv_bfloat16*>(0x1234U));
+    bad_nv.ev_cold_worklist_ready = nullptr;
 
     expect_all_sentinel(d_nv_scratch, "nvfp4_negative_scratch");
     expect_all_sentinel(d_out_bf16, "nvfp4_negative_out_bf16");

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace warp::speculative::mtp {
@@ -59,8 +60,9 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
                                                      float* d_logits_out,
                                                      cudaStream_t stream) override;
 
-    [[nodiscard]] warp_status_t on_slots_committed(int committed_tokens_total,
-                                                   cudaStream_t stream) noexcept override;
+    [[nodiscard]] warp_status_t
+    on_slots_committed(std::span<const scheduler::SlotCommitDesc> commits,
+                       cudaStream_t stream) noexcept override;
 
     [[nodiscard]] warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
                                                      float* d_logits_f32_out,

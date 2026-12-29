@@ -52,7 +52,7 @@ static_assert(offsetof(warp_request_t, embed_dimensions) == 132U);
 // live in src/core/host/warp_feasibility_c.cpp (always linked via warp_core_host).
 static_assert(sizeof(warp_model_info_t) == 392U);
 static_assert(alignof(warp_model_info_t) == 8U);
-static_assert(sizeof(warp_engine_metrics_t) == 480U);
+static_assert(sizeof(warp_engine_metrics_t) == 520U);
 static_assert(alignof(warp_engine_metrics_t) == 8U);
 static_assert(offsetof(warp_model_info_t, is_mlocked) == 196U);
 static_assert(offsetof(warp_model_info_t, vram_weights_bytes) == 200U);
@@ -98,6 +98,11 @@ static_assert(offsetof(warp_engine_metrics_t, pipe_a_preempt_yields_total) == 44
 static_assert(offsetof(warp_engine_metrics_t, green_ctx_active) == 456U);
 static_assert(offsetof(warp_engine_metrics_t, green_ctx_p0_sms) == 464U);
 static_assert(offsetof(warp_engine_metrics_t, green_ctx_backfill_sms) == 472U);
+static_assert(offsetof(warp_engine_metrics_t, gdn_snapshots_evacuated_total) == 480U);
+static_assert(offsetof(warp_engine_metrics_t, gdn_snapshots_restored_total) == 488U);
+static_assert(offsetof(warp_engine_metrics_t, gdn_snapshots_live) == 496U);
+static_assert(offsetof(warp_engine_metrics_t, gdn_snapshots_evicted_total) == 504U);
+static_assert(offsetof(warp_engine_metrics_t, gdn_snapshots_pinned_bytes) == 512U);
 static_assert(std::is_standard_layout_v<warp_engine_options_t>);
 static_assert(std::is_standard_layout_v<warp_model_info_t>);
 static_assert(std::is_standard_layout_v<warp_staging_lease_t>);
@@ -293,7 +298,7 @@ validate_model_config(const warp_model_config_t* cfg,
     if ((req->flags & ~kValidReqFlags) != 0U) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (req->reasoning_effort > static_cast<uint32_t>(WARP_REASONING_EFFORT_HIGH)) {
+    if (req->reasoning_effort > static_cast<uint32_t>(WARP_REASONING_EFFORT_XHIGH)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (req->model_id == nullptr || req->model_id[0] == '\0') {

@@ -964,6 +964,330 @@ TEST(StagingLeasePoolTest, HostLeasedInFlightLifecycleAndInvalidHandleChecks) {
     EXPECT_EQ(pool.used_bytes(), 0ULL);
 }
 
+TEST(StagingLeasePoolTest, DynamicMultiSlabGrowth192MiBPreservesLiveLeasesAnd3x48MiB) {
+    constexpr uint64_t kInitialBytes = kDefaultStagingPoolBytes; // 64 MiB
+    constexpr uint64_t kMaxBytes = 192ULL * kMiB;
+    constexpr uint64_t kMediaBytes = 48ULL * kMiB;
+    constexpr uint64_t kSmallBytes = 1ULL * kMiB;
+
+    auto tracker = std::make_shared<HostPinnedBudgetTracker>(
+        budget_for_pool_bytes(kInitialBytes) + budget_for_pool_bytes(kMaxBytes - kInitialBytes));
+    std::atomic<uint32_t> factory_calls{0U};
+    StagingBackingFactory factory = [tracker, &factory_calls]() -> std::unique_ptr<StagingBacking> {
+        factory_calls.fetch_add(1U, std::memory_order_relaxed);
+        return std::make_unique<HostStagingBacking>(tracker);
+    };
+
+    StagingLeasePool pool(
+        StagingPoolConfig{
+            .pool_bytes = kInitialBytes,
+            .max_slots = 64U,
+            .pool_id = 4U,
+            .max_pool_bytes = kMaxBytes,
+        },
+        std::make_unique<HostStagingBacking>(tracker), factory);
+    ASSERT_TRUE(pool.valid());
+    EXPECT_EQ(pool.capacity_bytes(), kInitialBytes);
+    EXPECT_EQ(pool.max_capacity_bytes(), kMaxBytes);
+    EXPECT_EQ(pool.slab_count(), 1U);
+    EXPECT_EQ(factory_calls.load(), 0U);
+
+    // Acquire 1x 48 MiB (HostLeased) and 1x 1 MiB (InFlightEngine) on slab 0 before growth.
+    warp_staging_lease_t media0{};
+    ASSERT_EQ(pool.acquire(kMediaBytes, media0), WARP_OK);
+    ASSERT_NE(media0.data, nullptr);
+    EXPECT_EQ(media0.capacity_bytes, kMediaBytes);
+    EXPECT_EQ(std::bit_cast<uintptr_t>(media0.data) % kStagingAlignmentBytes, 0U);
+    auto* const media0_bytes = static_cast<uint8_t*>(media0.data);
+    media0_bytes[0] = 0xA1U;
+    media0_bytes[kMediaBytes - 1ULL] = 0x1AU;
+
+    warp_staging_lease_t inflight{};
+    ASSERT_EQ(pool.acquire(kSmallBytes, inflight), WARP_OK);
+    auto* const inflight_bytes = static_cast<uint8_t*>(inflight.data);
+    inflight_bytes[0] = 0xB2U;
+    inflight_bytes[kSmallBytes - 1ULL] = 0x2BU;
+    ASSERT_EQ(pool.mark_submitted(inflight.handle), WARP_OK);
+
+    // Before growth, a 2nd 48 MiB payload does not fit in the remaining 15 MiB of slab 0.
+    warp_staging_lease_t media1{};
+    EXPECT_EQ(pool.acquire(kMediaBytes, media1), WARP_REFUSED_CAPACITY);
+
+    // Requesting <= current capacity is a no-op with 0 additional backing allocations.
+    EXPECT_EQ(pool.ensure_capacity_bytes(kInitialBytes), WARP_OK);
+    EXPECT_EQ(pool.capacity_bytes(), kInitialBytes);
+    EXPECT_EQ(pool.slab_count(), 1U);
+    EXPECT_EQ(factory_calls.load(), 0U);
+
+    // Grow dynamically to 192 MiB (+128 MiB second slab).
+    ASSERT_EQ(pool.ensure_capacity_bytes(kMaxBytes), WARP_OK);
+    EXPECT_EQ(pool.capacity_bytes(), kMaxBytes);
+    EXPECT_EQ(pool.slab_count(), 2U);
+    EXPECT_EQ(factory_calls.load(), 1U);
+
+    // Existing live leases (HostLeased and InFlightEngine) survive untouched with exact pointers.
+    const auto leased_view = pool.lookup_leased(media0.handle);
+    ASSERT_TRUE(leased_view.has_value());
+    EXPECT_EQ(leased_view->data, media0.data);
+    EXPECT_EQ(leased_view->capacity_bytes, kMediaBytes);
+    EXPECT_EQ(media0_bytes[0], 0xA1U);
+    EXPECT_EQ(media0_bytes[kMediaBytes - 1ULL], 0x1AU);
+
+    const auto inflight_view = pool.lookup_in_flight(inflight.handle);
+    ASSERT_TRUE(inflight_view.has_value());
+    EXPECT_EQ(inflight_view->data, inflight.data);
+    EXPECT_EQ(inflight_bytes[0], 0xB2U);
+    EXPECT_EQ(inflight_bytes[kSmallBytes - 1ULL], 0x2BU);
+
+    // 2 more concurrent 48 MiB leases now fit on slab 1 -> 3x 48 MiB concurrently live!
+    ASSERT_EQ(pool.acquire(kMediaBytes, media1), WARP_OK);
+    warp_staging_lease_t media2{};
+    ASSERT_EQ(pool.acquire(kMediaBytes, media2), WARP_OK);
+    EXPECT_EQ(std::bit_cast<uintptr_t>(media1.data) % kStagingAlignmentBytes, 0U);
+    EXPECT_EQ(std::bit_cast<uintptr_t>(media2.data) % kStagingAlignmentBytes, 0U);
+    EXPECT_NE(media0.data, media1.data);
+    EXPECT_NE(media1.data, media2.data);
+    EXPECT_NE(media0.data, media2.data);
+
+    auto* const media1_bytes = static_cast<uint8_t*>(media1.data);
+    auto* const media2_bytes = static_cast<uint8_t*>(media2.data);
+    media1_bytes[0] = 0xC3U;
+    media1_bytes[kMediaBytes - 1ULL] = 0x3CU;
+    media2_bytes[0] = 0xD4U;
+    media2_bytes[kMediaBytes - 1ULL] = 0x4DU;
+
+    EXPECT_EQ(pool.live_leases(), 4ULL);
+    EXPECT_EQ(pool.used_bytes(), (3ULL * kMediaBytes) + kSmallBytes);
+
+    // Sentinel check proves all 3x 48 MiB + 1 MiB regions are disjoint and intact.
+    EXPECT_EQ(media0_bytes[0], 0xA1U);
+    EXPECT_EQ(media0_bytes[kMediaBytes - 1ULL], 0x1AU);
+    EXPECT_EQ(inflight_bytes[0], 0xB2U);
+    EXPECT_EQ(inflight_bytes[kSmallBytes - 1ULL], 0x2BU);
+    EXPECT_EQ(media1_bytes[0], 0xC3U);
+    EXPECT_EQ(media1_bytes[kMediaBytes - 1ULL], 0x3CU);
+    EXPECT_EQ(media2_bytes[0], 0xD4U);
+    EXPECT_EQ(media2_bytes[kMediaBytes - 1ULL], 0x4DU);
+
+    EXPECT_EQ(pool.release_from_host(media0.handle), WARP_OK);
+    EXPECT_EQ(pool.release_from_engine(inflight.handle), WARP_OK);
+    EXPECT_EQ(pool.release_from_host(media1.handle), WARP_OK);
+    EXPECT_EQ(pool.release_from_host(media2.handle), WARP_OK);
+    EXPECT_EQ(pool.live_leases(), 0ULL);
+    EXPECT_EQ(pool.used_bytes(), 0ULL);
+
+    // Per-slab coalescing: full 64 MiB (slab 0) and full 128 MiB (slab 1) can be leased together.
+    warp_staging_lease_t full_slab0{};
+    warp_staging_lease_t full_slab1{};
+    ASSERT_EQ(pool.acquire(64ULL * kMiB, full_slab0), WARP_OK);
+    ASSERT_EQ(pool.acquire(128ULL * kMiB, full_slab1), WARP_OK);
+    EXPECT_EQ(pool.used_bytes(), kMaxBytes);
+    EXPECT_EQ(pool.release_from_host(full_slab0.handle), WARP_OK);
+    EXPECT_EQ(pool.release_from_host(full_slab1.handle), WARP_OK);
+    EXPECT_EQ(pool.live_leases(), 0ULL);
+    EXPECT_EQ(pool.used_bytes(), 0ULL);
+
+    // Fragmented release/coalescing across dynamically grown slab 1 (pre-reserved free_extents).
+    ASSERT_EQ(pool.acquire(64ULL * kMiB, full_slab0), WARP_OK);
+    std::vector<warp_staging_lease_t> frag_leases(30U);
+    for (auto& lease : frag_leases) {
+        ASSERT_EQ(pool.acquire(1ULL * kMiB, lease), WARP_OK);
+    }
+    for (size_t i = 0U; i < frag_leases.size(); i += 2U) {
+        ASSERT_EQ(pool.release_from_host(frag_leases[i].handle), WARP_OK);
+    }
+    for (size_t i = 1U; i < frag_leases.size(); i += 2U) {
+        ASSERT_EQ(pool.release_from_host(frag_leases[i].handle), WARP_OK);
+    }
+    EXPECT_EQ(pool.release_from_host(full_slab0.handle), WARP_OK);
+    ASSERT_EQ(pool.acquire(128ULL * kMiB, full_slab1), WARP_OK);
+    EXPECT_EQ(pool.release_from_host(full_slab1.handle), WARP_OK);
+    EXPECT_EQ(pool.live_leases(), 0ULL);
+    EXPECT_EQ(pool.used_bytes(), 0ULL);
+}
+
+TEST(StagingLeasePoolTest, DynamicGrowthCapEnforcementAndFailedAllocationRollback) {
+    // 1. Default max_pool_bytes == 0 strictly caps capacity at initial pool_bytes.
+    {
+        constexpr uint64_t kCap = 4ULL * kMiB;
+        std::atomic<uint32_t> calls{0U};
+        StagingLeasePool fixed_pool(
+            StagingPoolConfig{.pool_bytes = kCap, .max_slots = 16U, .pool_id = 5U},
+            std::make_unique<HostStagingBacking>(budget_for_pool_bytes(16ULL * kMiB)),
+            [&calls]() -> std::unique_ptr<StagingBacking> {
+                calls.fetch_add(1U, std::memory_order_relaxed);
+                return std::make_unique<HostStagingBacking>(budget_for_pool_bytes(16ULL * kMiB));
+            });
+        ASSERT_TRUE(fixed_pool.valid());
+        EXPECT_EQ(fixed_pool.max_capacity_bytes(), kCap);
+        EXPECT_EQ(fixed_pool.ensure_capacity_bytes(16ULL * kMiB), WARP_OK);
+        EXPECT_EQ(fixed_pool.capacity_bytes(), kCap);
+        EXPECT_EQ(fixed_pool.slab_count(), 1U);
+        EXPECT_EQ(calls.load(), 0U);
+        warp_staging_lease_t too_big{};
+        EXPECT_EQ(fixed_pool.acquire(8ULL * kMiB, too_big), WARP_REFUSED_CAPACITY);
+    }
+
+    // 2. Explicit max_pool_bytes caps growth cleanly without exceeding max_pool_bytes.
+    {
+        constexpr uint64_t kInit = 4ULL * kMiB;
+        constexpr uint64_t kMax = 12ULL * kMiB;
+        StagingLeasePool capped_pool(
+            StagingPoolConfig{
+                .pool_bytes = kInit,
+                .max_slots = 16U,
+                .pool_id = 6U,
+                .max_pool_bytes = kMax,
+            },
+            std::make_unique<HostStagingBacking>(budget_for_pool_bytes(16ULL * kMiB)));
+        ASSERT_TRUE(capped_pool.valid());
+        EXPECT_EQ(capped_pool.ensure_capacity_bytes(32ULL * kMiB), WARP_OK);
+        EXPECT_EQ(capped_pool.capacity_bytes(), kMax);
+        EXPECT_EQ(capped_pool.slab_count(), 2U);
+        warp_staging_lease_t slab1_lease{};
+        ASSERT_EQ(capped_pool.acquire(8ULL * kMiB, slab1_lease), WARP_OK);
+        EXPECT_EQ(capped_pool.release_from_host(slab1_lease.handle), WARP_OK);
+    }
+
+    // 3. Failed allocation rollback leaves existing slabs and live leases intact, and allows retry.
+    {
+        constexpr uint64_t kInit = 4ULL * kMiB;
+        constexpr uint64_t kMax = 16ULL * kMiB;
+        auto tracker = std::make_shared<HostPinnedBudgetTracker>(
+            budget_for_pool_bytes(kInit) + budget_for_pool_bytes(kMax - kInit));
+        std::atomic<uint32_t> attempt{0U};
+        StagingBackingFactory flaky_factory =
+            [tracker, &attempt]() -> std::unique_ptr<StagingBacking> {
+            const uint32_t n = attempt.fetch_add(1U, std::memory_order_relaxed);
+            if (n == 0U) {
+                return nullptr; // Simulate factory returning null.
+            }
+            if (n == 1U) {
+                // Simulate backing allocation failure via tight budget tracker.
+                return std::make_unique<HostStagingBacking>(64ULL * kKiB);
+            }
+            return std::make_unique<HostStagingBacking>(tracker);
+        };
+
+        StagingLeasePool pool(
+            StagingPoolConfig{
+                .pool_bytes = kInit,
+                .max_slots = 16U,
+                .pool_id = 7U,
+                .max_pool_bytes = kMax,
+            },
+            std::make_unique<HostStagingBacking>(tracker), flaky_factory);
+        ASSERT_TRUE(pool.valid());
+
+        warp_staging_lease_t live{};
+        ASSERT_EQ(pool.acquire(1ULL * kMiB, live), WARP_OK);
+        std::memset(live.data, 0x5AU, static_cast<size_t>(live.capacity_bytes));
+
+        // Attempt 0 (null factory) and attempt 1 (backing OOM) both fail without corrupting state.
+        EXPECT_EQ(pool.ensure_capacity_bytes(12ULL * kMiB), WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(pool.capacity_bytes(), kInit);
+        EXPECT_EQ(pool.slab_count(), 1U);
+        EXPECT_EQ(pool.live_leases(), 1ULL);
+
+        EXPECT_EQ(pool.ensure_capacity_bytes(12ULL * kMiB), WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(pool.capacity_bytes(), kInit);
+        EXPECT_EQ(pool.slab_count(), 1U);
+        EXPECT_EQ(pool.live_leases(), 1ULL);
+        EXPECT_EQ(static_cast<const uint8_t*>(live.data)[0], 0x5AU);
+        EXPECT_EQ(static_cast<const uint8_t*>(live.data)[(1ULL * kMiB) - 1ULL], 0x5AU);
+
+        // Attempt 2 succeeds and expands to 12 MiB.
+        ASSERT_EQ(pool.ensure_capacity_bytes(12ULL * kMiB), WARP_OK);
+        EXPECT_EQ(pool.capacity_bytes(), 12ULL * kMiB);
+        EXPECT_EQ(pool.slab_count(), 2U);
+
+        warp_staging_lease_t big{};
+        ASSERT_EQ(pool.acquire(8ULL * kMiB, big), WARP_OK);
+        EXPECT_EQ(pool.release_from_host(big.handle), WARP_OK);
+        EXPECT_EQ(pool.release_from_host(live.handle), WARP_OK);
+        EXPECT_EQ(pool.live_leases(), 0ULL);
+        EXPECT_EQ(pool.used_bytes(), 0ULL);
+    }
+
+    // 4. Invalid config: non-zero max_pool_bytes smaller than pool_bytes rejected cleanly.
+    {
+        StagingLeasePool bad_pool(
+            StagingPoolConfig{
+                .pool_bytes = 4ULL * kMiB,
+                .max_slots = 16U,
+                .pool_id = 8U,
+                .max_pool_bytes = 2ULL * kMiB,
+            },
+            std::make_unique<HostStagingBacking>(budget_for_pool_bytes(4ULL * kMiB)));
+        EXPECT_FALSE(bad_pool.valid());
+        EXPECT_EQ(bad_pool.init_status(), WARP_ERR_INVALID_ARG);
+    }
+}
+
+TEST(StagingLeasePoolTest, ConcurrentEnsureCapacityAcquireReleaseTsanClean) {
+    constexpr uint64_t kInit = 2ULL * kMiB;
+    constexpr uint64_t kMax = 14ULL * kMiB;
+    auto tracker = std::make_shared<HostPinnedBudgetTracker>(
+        budget_for_pool_bytes(kInit) + (3ULL * budget_for_pool_bytes(4ULL * kMiB)));
+
+    StagingLeasePool pool(
+        StagingPoolConfig{
+            .pool_bytes = kInit,
+            .max_slots = 256U,
+            .pool_id = 9U,
+            .max_pool_bytes = kMax,
+        },
+        std::make_unique<HostStagingBacking>(tracker),
+        [tracker]() -> std::unique_ptr<StagingBacking> {
+            return std::make_unique<HostStagingBacking>(tracker);
+        });
+    ASSERT_TRUE(pool.valid());
+
+    std::atomic<bool> start{false};
+    std::array<std::thread, 4> workers;
+    for (size_t w = 0U; w < workers.size(); ++w) {
+        workers[w] = std::thread([&pool, &start, w, kInit, kMax] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int iter = 0; iter < 500; ++iter) {
+                const uint64_t cap = pool.capacity_bytes();
+                EXPECT_GE(cap, kInit);
+                EXPECT_LE(cap, kMax);
+                EXPECT_GE(pool.slab_count(), 1U);
+
+                warp_staging_lease_t lease{};
+                const uint64_t req = (static_cast<uint64_t>((iter + static_cast<int>(w)) % 4) + 1U) *
+                                     (64ULL * kKiB);
+                if (pool.acquire(req, lease) == WARP_OK) {
+                    auto* const bytes = static_cast<uint8_t*>(lease.data);
+                    const auto tag = static_cast<uint8_t>((w * 37U + static_cast<size_t>(iter)) &
+                                                          0xFFU);
+                    bytes[0] = tag;
+                    bytes[lease.capacity_bytes - 1ULL] = tag;
+                    EXPECT_EQ(bytes[0], tag);
+                    EXPECT_EQ(bytes[lease.capacity_bytes - 1ULL], tag);
+                    EXPECT_EQ(pool.release_from_host(lease.handle), WARP_OK);
+                }
+            }
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+    for (const uint64_t target : std::array<uint64_t, 3>{6ULL * kMiB, 10ULL * kMiB, kMax}) {
+        EXPECT_EQ(pool.ensure_capacity_bytes(target), WARP_OK);
+        std::this_thread::yield();
+    }
+    for (std::thread& t : workers) {
+        t.join();
+    }
+
+    EXPECT_EQ(pool.capacity_bytes(), kMax);
+    EXPECT_EQ(pool.slab_count(), 4U);
+    EXPECT_EQ(pool.live_leases(), 0ULL);
+    EXPECT_EQ(pool.used_bytes(), 0ULL);
+}
+
 // ---- ControlChannel ----
 
 TEST(ControlChannelTest, PriorityControlsDeliveredWhileOutboundRingIsFull) {

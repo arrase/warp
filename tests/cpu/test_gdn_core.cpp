@@ -861,5 +861,280 @@ TEST(GdnCoreTest, StatePoolConcurrentAcquireReleaseResizeAndQuiescerStress) {
     driver.expect_zero_leaks();
 }
 
+TEST(GdnCoreTest, StatePoolParkUnparkResizeAndBusyGuards) {
+    // Default-constructed pool rejects park/unpark cleanly.
+    {
+        GdnStatePool empty;
+        EXPECT_FALSE(empty.is_parked());
+        EXPECT_EQ(empty.park_all(), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(empty.unpark_all(), WARP_ERR_INVALID_ARG);
+    }
+
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x50U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 256ULL);
+        ASSERT_NE(res, nullptr);
+
+        const GdnStatePoolConfig cfg{
+            .layer_cfg = GdnConfig{},
+            .n_layers = 30,
+            .max_slots = 4,
+            .initial_active_slots = 2,
+            .max_spec_steps = 8,
+        };
+        auto out = GdnStatePool::create(*res, quiescer, cfg);
+        ASSERT_TRUE(out.ok()) << out.error;
+        GdnStatePool pool = std::move(*out.value);
+
+        EXPECT_FALSE(pool.is_parked());
+        ASSERT_EQ(pool.metrics().mapped_pages, 123U);
+
+        // Idempotent unpark_all() when already active performs 0 VMM ops.
+        const uint64_t maps_before_noop = driver.map_calls();
+        const uint64_t syncs_before_noop = driver.sync_calls();
+        EXPECT_EQ(pool.unpark_all(), WARP_OK);
+        EXPECT_EQ(driver.map_calls(), maps_before_noop);
+        EXPECT_EQ(driver.sync_calls(), syncs_before_noop);
+
+        // Checked-out slot rejects park_all() with WARP_ERR_BUSY and touches 0 pages.
+        const auto s0 = pool.acquire_slot();
+        ASSERT_TRUE(s0.ok());
+        const uint64_t unmaps_before_busy = driver.unmap_calls();
+        const uint64_t syncs_before_busy = driver.sync_calls();
+        EXPECT_EQ(pool.park_all(), WARP_ERR_BUSY);
+        EXPECT_FALSE(pool.is_parked());
+        EXPECT_EQ(pool.metrics().mapped_pages, 123U);
+        EXPECT_EQ(driver.unmap_calls(), unmaps_before_busy);
+        EXPECT_EQ(driver.sync_calls(), syncs_before_busy);
+        ASSERT_EQ(pool.release_slot(*s0.value), WARP_OK);
+
+        // Park when idle -> single quiesce unmaps deferral + active slots + commit buffer -> 0 B.
+        const uint64_t syncs_before_park = driver.sync_calls();
+        ASSERT_EQ(pool.park_all(), WARP_OK);
+        EXPECT_EQ(driver.sync_calls(), syncs_before_park + 1ULL);
+        EXPECT_TRUE(pool.is_parked());
+        EXPECT_TRUE(pool.valid());
+        EXPECT_FALSE(pool.is_poisoned());
+        EXPECT_EQ(pool.active_slots(), 2);
+        EXPECT_EQ(pool.metrics().mapped_pages, 0U);
+        EXPECT_EQ(pool.metrics().vram_bytes, 0ULL);
+        EXPECT_EQ(res->in_use_pages(), 0U);
+
+        EXPECT_EQ(driver.mapping_prot(pool.deferral_base_va()), VmmAccessProt::Read);
+        EXPECT_EQ(driver.mapping_handle(pool.deferral_base_va()), res->zero_page_handle());
+        EXPECT_EQ(driver.mapping_prot(pool.slot_base_va(0)), VmmAccessProt::Read);
+        EXPECT_EQ(driver.mapping_prot(pool.slot_base_va(1)), VmmAccessProt::Read);
+        EXPECT_EQ(driver.mapping_prot(pool.commit_base_va()), VmmAccessProt::Read);
+        EXPECT_EQ(driver.mapping_handle(pool.commit_base_va()), res->zero_page_handle());
+
+        // Idempotent park_all() while parked performs 0 VMM ops.
+        const uint64_t unmaps_while_parked = driver.unmap_calls();
+        const uint64_t syncs_while_parked = driver.sync_calls();
+        EXPECT_EQ(pool.park_all(), WARP_OK);
+        EXPECT_EQ(driver.unmap_calls(), unmaps_while_parked);
+        EXPECT_EQ(driver.sync_calls(), syncs_while_parked);
+
+        // All slot acquisitions, releases, and VA dereferences are rejected with WARP_ERR_BUSY.
+        EXPECT_EQ(pool.acquire_slot().status, WARP_ERR_BUSY);
+        EXPECT_EQ(pool.release_slot(0), WARP_ERR_BUSY);
+        EXPECT_EQ(pool.slot_state_va(0, 0).status, WARP_ERR_BUSY);
+        EXPECT_EQ(pool.slot_conv_va(0, 0).status, WARP_ERR_BUSY);
+        EXPECT_EQ(pool.deferral_state_va(0).status, WARP_ERR_BUSY);
+        EXPECT_EQ(pool.deferral_conv_va(0).status, WARP_ERR_BUSY);
+        EXPECT_EQ(pool.commit_row_va(0, 0, 0).status, WARP_ERR_BUSY);
+
+        // resize_slots() while parked validates bounds and updates metadata without mapping VRAM.
+        EXPECT_EQ(pool.resize_slots(-1), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(pool.resize_slots(5), WARP_ERR_INVALID_ARG);
+        const uint64_t maps_before_resize = driver.map_calls();
+        const uint64_t syncs_before_resize = driver.sync_calls();
+        ASSERT_EQ(pool.resize_slots(3), WARP_OK);
+        EXPECT_EQ(pool.active_slots(), 3);
+        EXPECT_EQ(pool.metrics().mapped_pages, 0U);
+        EXPECT_EQ(pool.metrics().vram_bytes, 0ULL);
+        EXPECT_EQ(res->in_use_pages(), 0U);
+        ASSERT_EQ(pool.resize_slots(0), WARP_OK);
+        EXPECT_EQ(pool.active_slots(), 0);
+        ASSERT_EQ(pool.resize_slots(3), WARP_OK);
+        EXPECT_EQ(pool.active_slots(), 3);
+        EXPECT_EQ(driver.map_calls(), maps_before_resize);
+        EXPECT_EQ(driver.sync_calls(), syncs_before_resize);
+
+        // Move preserves parked state cleanly; moved-from rejects park/unpark.
+        GdnStatePool moved(steal(pool));
+        EXPECT_FALSE(pool.is_parked());
+        EXPECT_EQ(pool.unpark_all(), WARP_ERR_INVALID_ARG);
+        EXPECT_TRUE(moved.is_parked());
+
+        // unpark_all() restores deferral (32) + 3 active slots (96) + commit (27) = 155 pages.
+        ASSERT_EQ(moved.unpark_all(), WARP_OK);
+        EXPECT_FALSE(moved.is_parked());
+        EXPECT_EQ(moved.active_slots(), 3);
+        EXPECT_EQ(moved.metrics().mapped_pages, 155U);
+        EXPECT_EQ(moved.metrics().vram_bytes, 155ULL * kVmmPageBytes);
+        EXPECT_EQ(res->in_use_pages(), 155U);
+        EXPECT_EQ(driver.mapping_prot(moved.deferral_base_va()), VmmAccessProt::ReadWrite);
+        EXPECT_EQ(driver.mapping_prot(moved.slot_base_va(2)), VmmAccessProt::ReadWrite);
+        EXPECT_EQ(driver.mapping_prot(moved.slot_base_va(3)), VmmAccessProt::Read);
+        EXPECT_EQ(driver.mapping_prot(moved.commit_base_va()), VmmAccessProt::ReadWrite);
+
+        const auto a0 = moved.acquire_slot();
+        const auto a1 = moved.acquire_slot();
+        const auto a2 = moved.acquire_slot();
+        ASSERT_TRUE(a0.ok() && a1.ok() && a2.ok());
+        EXPECT_EQ(*a0.value, 0);
+        EXPECT_EQ(*a1.value, 1);
+        EXPECT_EQ(*a2.value, 2);
+        EXPECT_EQ(moved.acquire_slot().status, WARP_REFUSED_CAPACITY);
+        EXPECT_TRUE(moved.slot_state_va(2, 29).ok());
+        EXPECT_TRUE(moved.commit_row_va(2, 7, 29).ok());
+        ASSERT_EQ(moved.release_slot(*a0.value), WARP_OK);
+        ASSERT_EQ(moved.release_slot(*a1.value), WARP_OK);
+        ASSERT_EQ(moved.release_slot(*a2.value), WARP_OK);
+
+        // Park -> resize to max_slots (contiguous prefix == commit_start) -> unpark.
+        ASSERT_EQ(moved.park_all(), WARP_OK);
+        ASSERT_EQ(moved.resize_slots(4), WARP_OK);
+        ASSERT_EQ(moved.unpark_all(), WARP_OK);
+        EXPECT_EQ(moved.metrics().vram_bytes, gdn_vram_bytes(30, 4, 8, cfg.layer_cfg));
+
+        // Park -> resize to 0 active slots -> unpark (deferral + commit only).
+        ASSERT_EQ(moved.park_all(), WARP_OK);
+        ASSERT_EQ(moved.resize_slots(0), WARP_OK);
+        ASSERT_EQ(moved.unpark_all(), WARP_OK);
+        EXPECT_EQ(moved.active_slots(), 0);
+        EXPECT_EQ(moved.metrics().mapped_pages, 32U + 27U);
+        EXPECT_EQ(moved.acquire_slot().status, WARP_REFUSED_CAPACITY);
+
+        moved.reset();
+        EXPECT_EQ(res->in_use_pages(), 0U);
+
+        // Pool with max_spec_steps == 0 (no commit buffer) parks to 0 B and unparks cleanly.
+        const GdnStatePoolConfig no_spec_cfg{
+            .layer_cfg = GdnConfig{},
+            .n_layers = 2,
+            .max_slots = 2,
+            .initial_active_slots = 1,
+            .max_spec_steps = 0,
+        };
+        auto ns_out = GdnStatePool::create(*res, quiescer, no_spec_cfg);
+        ASSERT_TRUE(ns_out.ok());
+        GdnStatePool ns_pool = std::move(*ns_out.value);
+        ASSERT_EQ(ns_pool.metrics().mapped_pages, 6U);
+        ASSERT_EQ(ns_pool.park_all(), WARP_OK);
+        EXPECT_EQ(ns_pool.metrics().mapped_pages, 0U);
+        EXPECT_EQ(res->in_use_pages(), 0U);
+        ASSERT_EQ(ns_pool.unpark_all(), WARP_OK);
+        EXPECT_EQ(ns_pool.metrics().mapped_pages, 6U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(GdnCoreTest, StatePoolParkUnparkDeterministicFaultInjection) {
+    const GdnStatePoolConfig small_cfg{
+        .layer_cfg = GdnConfig{},
+        .n_layers = 2, // 3 pages/slot
+        .max_slots = 3,
+        .initial_active_slots = 2,
+        .max_spec_steps = 4, // 1 commit page -> 3 + 6 + 1 = 10 initial pages
+    };
+
+    // 1. StreamSynchronize fault during park_all reverts parked=false with 0 pages unmapped;
+    //    unpark_all OOM & mid-map rollback keep parked=true and allow retry after resize_slots.
+    {
+        FakeVmmDriver driver;
+        StreamQuiescer quiescer(driver.make_ops());
+        ASSERT_EQ(quiescer.register_stream(make_stream(0x51U)), WARP_OK);
+        {
+            auto res = create_reservoir_or_fail(driver, 32ULL);
+            ASSERT_NE(res, nullptr);
+            auto out = GdnStatePool::create(*res, quiescer, small_cfg);
+            ASSERT_TRUE(out.ok());
+            GdnStatePool pool = std::move(*out.value);
+            ASSERT_EQ(pool.metrics().mapped_pages, 10U);
+
+            driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(pool.park_all(), WARP_ERR_CUDA);
+            EXPECT_FALSE(pool.is_parked());
+            EXPECT_FALSE(pool.is_poisoned());
+            EXPECT_EQ(pool.metrics().mapped_pages, 10U);
+
+            // Retry park succeeds cleanly.
+            ASSERT_EQ(pool.park_all(), WARP_OK);
+            EXPECT_TRUE(pool.is_parked());
+            EXPECT_EQ(pool.metrics().mapped_pages, 0U);
+
+            // Reservoir OOM during unpark keeps pool cleanly parked.
+            res->set_max_pages(8ULL);
+            EXPECT_EQ(pool.unpark_all(), WARP_REFUSED_CAPACITY);
+            EXPECT_TRUE(pool.is_parked());
+            EXPECT_FALSE(pool.is_poisoned());
+            EXPECT_EQ(pool.metrics().mapped_pages, 0U);
+
+            // Shrinking active_slots while parked (1 slot -> 7 pages <= 8) lets retry succeed,
+            // after first testing a mid-map rollback fault during unpark_all.
+            ASSERT_EQ(pool.resize_slots(1), WARP_OK);
+            driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(pool.unpark_all(), WARP_ERR_CUDA);
+            EXPECT_TRUE(pool.is_parked());
+            EXPECT_FALSE(pool.is_poisoned());
+            EXPECT_EQ(pool.metrics().mapped_pages, 0U);
+
+            ASSERT_EQ(pool.unpark_all(), WARP_OK);
+            EXPECT_FALSE(pool.is_parked());
+            EXPECT_EQ(pool.active_slots(), 1);
+            EXPECT_EQ(pool.metrics().mapped_pages, 7U);
+        }
+        driver.expect_zero_leaks();
+    }
+
+    // 2. Mid-unmap MemUnmap fault during park_all flags pool_fault_status cleanly with 0 leaks.
+    {
+        FakeVmmDriver driver;
+        StreamQuiescer quiescer(driver.make_ops());
+        {
+            auto res = create_reservoir_or_fail(driver, 32ULL);
+            ASSERT_NE(res, nullptr);
+            auto out = GdnStatePool::create(*res, quiescer, small_cfg);
+            ASSERT_TRUE(out.ok());
+            GdnStatePool pool = std::move(*out.value);
+
+            driver.inject_fault(VmmOp::MemUnmap, 2ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(pool.park_all(), WARP_ERR_CUDA);
+            EXPECT_FALSE(pool.is_parked());
+            EXPECT_TRUE(pool.is_poisoned());
+            EXPECT_EQ(pool.poison_status(), WARP_ERR_CUDA);
+            EXPECT_EQ(pool.acquire_slot().status, WARP_ERR_CUDA);
+            EXPECT_EQ(pool.park_all(), WARP_ERR_CUDA);
+            EXPECT_EQ(pool.unpark_all(), WARP_ERR_CUDA);
+            EXPECT_EQ(pool.resize_slots(1), WARP_ERR_CUDA);
+        }
+        driver.expect_zero_leaks();
+    }
+
+    // 3. Zero-Page restore MemMap fault during park_all poisons arena cleanly with 0 leaks.
+    {
+        FakeVmmDriver driver;
+        StreamQuiescer quiescer(driver.make_ops());
+        {
+            auto res = create_reservoir_or_fail(driver, 32ULL);
+            ASSERT_NE(res, nullptr);
+            auto out = GdnStatePool::create(*res, quiescer, small_cfg);
+            ASSERT_TRUE(out.ok());
+            GdnStatePool pool = std::move(*out.value);
+
+            driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(pool.park_all(), WARP_ERR_OUT_OF_MEMORY);
+            EXPECT_FALSE(pool.is_parked());
+            EXPECT_TRUE(pool.is_poisoned());
+            EXPECT_EQ(pool.poison_status(), WARP_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(pool.unpark_all(), WARP_ERR_OUT_OF_MEMORY);
+        }
+        driver.expect_zero_leaks();
+    }
+}
+
 } // namespace
 } // namespace warp::gdn

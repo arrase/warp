@@ -812,7 +812,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
 
         auto media_emb_res = VirtualArena::create(
             rt.reservoir(), rt.quiescer(),
-            VirtualArenaConfig{.virtual_bytes = scheduler::kMediaEmbedArenaVaBytes,
+            VirtualArenaConfig{.virtual_bytes = kMediaEmbedArenaVaBytes,
                                .trailing_guard_pages = 1U,
                                .internal_guard_pages = {}});
         if (!media_emb_res.ok()) {
@@ -947,7 +947,7 @@ warp_status_t Gemma4_12bWeights::load_unified_into_vram(const WarpFile* open_fil
     if (!media_embed_arena_.valid()) {
         auto media_emb_res = VirtualArena::create(
             rt.reservoir(), rt.quiescer(),
-            VirtualArenaConfig{.virtual_bytes = scheduler::kMediaEmbedArenaVaBytes,
+            VirtualArenaConfig{.virtual_bytes = kMediaEmbedArenaVaBytes,
                                .trailing_guard_pages = 1U,
                                .internal_guard_pages = {}});
         if (!media_emb_res.ok()) {

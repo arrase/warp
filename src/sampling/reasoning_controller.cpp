@@ -34,6 +34,7 @@ namespace {
         case High:
             budget = dialect.effort_high_budget;
             break;
+        case XHigh:
         case Default:
             budget = std::numeric_limits<int32_t>::max();
             break;

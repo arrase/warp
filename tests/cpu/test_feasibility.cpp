@@ -169,6 +169,7 @@ TEST(FeasibilityCodecAndSpeculativeTest, MatrixAcrossGemma4Qwen35AndQwen4ExpQsa)
     EXPECT_EQ(bad_codec_f.infeasible_reason,
               static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC));
     EXPECT_EQ(bad_codec_f.recommended_kv_codec, static_cast<uint32_t>(WARP_KV_CODEC_BF16));
+    EXPECT_EQ(bad_codec_f.vram_gdn_slot_bytes, 0ULL);
 
     // GEMMA4 & QWEN3_5 also BF16-only.
     ModelFootprintSpec q35 = gemma;
@@ -194,6 +195,7 @@ TEST(FeasibilityCodecAndSpeculativeTest, MatrixAcrossGemma4Qwen35AndQwen4ExpQsa)
     EXPECT_EQ(q4_bf16_f.feasible, 0U);
     EXPECT_EQ(q4_bf16_f.infeasible_reason,
               static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC));
+    EXPECT_EQ(q4_bf16_f.vram_gdn_slot_bytes, 64ULL * kMiB);
 
     // When AUTO on QWEN4EXP overflows VRAM at INT8 (11.43 GiB @ 1Mi x 10L) on 16 GB GPU but fits
     // at NVFP4_FWHT256 (6.67 GiB @ 1Mi x 10L), AUTO automatically recommends NVFP4!
@@ -289,6 +291,7 @@ TEST(FeasibilityExactLayoutTest, ZeroDriftKvPagesGdnBytesAndPersistentScratchOve
     EXPECT_EQ(swa_pages, 1125ULL);
     EXPECT_EQ(global_pages, 576ULL);
     EXPECT_EQ(f.vram_kv_budget_bytes, (1125ULL + 576ULL) * kVmmPageBytes);
+    EXPECT_EQ(f.vram_gdn_slot_bytes, 0ULL);
 
     // Verify exact GDN VRAM + pinned snapshot bytes and 0 B drift QSA KV geometry on QWEN4EXP.
     const ModelFootprintSpec q4 = make_qwen4exp_qsa_spec();
@@ -307,6 +310,19 @@ TEST(FeasibilityExactLayoutTest, ZeroDriftKvPagesGdnBytesAndPersistentScratchOve
     q4_cfg.max_context_tokens = 16384U;
     const warp_feasibility_t q4_f = MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_cfg);
     EXPECT_EQ(q4_f.vram_gdn_bytes, gdn::gdn_vram_bytes(30, 2, 0, gdn_cfg));
+    const uint64_t expected_gdn_slot_bytes =
+        static_cast<uint64_t>(gdn::gdn_slot_vmm_pages(30, gdn_cfg)) * kVmmPageBytes;
+    EXPECT_EQ(expected_gdn_slot_bytes, 64ULL * kMiB);
+    EXPECT_EQ(q4_f.vram_gdn_slot_bytes, expected_gdn_slot_bytes);
+    warp_model_config_t q4_parked_cfg = q4_cfg;
+    q4_parked_cfg.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+    EXPECT_EQ(MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_parked_cfg).vram_gdn_slot_bytes,
+              expected_gdn_slot_bytes);
+    warp_model_config_t q4_unloaded_cfg = q4_cfg;
+    q4_unloaded_cfg.target_residency = WARP_TARGET_RESIDENCY_UNLOADED;
+    EXPECT_EQ(
+        MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_unloaded_cfg).vram_gdn_slot_bytes,
+        expected_gdn_slot_bytes);
     const uint64_t expected_snap = gdn::gdn_snapshot_pinned_bytes(30, 2, gdn_cfg);
     EXPECT_GE(q4_f.pinned_ram_bytes, expected_snap);
 
@@ -482,6 +498,7 @@ TEST(FeasibilityInspectTest, SafetensorsDirectoryReadoutFastPathAndNonReadout) {
     EXPECT_EQ(f.feasible, 1U);
     EXPECT_EQ(f.vram_kv_budget_bytes, 0ULL);
     EXPECT_EQ(f.vram_gdn_bytes, 0ULL);
+    EXPECT_EQ(f.vram_gdn_slot_bytes, 0ULL);
     EXPECT_EQ(f.pinned_ram_bytes, spec.weights.pinned_embed_bytes + kPageAlign4K);
 
     // Quantized .warp metadata for the same geometry adds (24*3 + 8*4 + 1) * 256 = 26880 B

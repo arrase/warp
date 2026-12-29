@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -57,7 +58,7 @@ TEST(SchedulerCoreTest, StrictP1P2SeparationAndChunkedPrefillQOffset) {
         pc_cfg.swa_window_size = 1024;
         pc_cfg.swa_block_tokens = 8;
         pc_cfg.global_block_tokens = 64;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 4;
@@ -184,7 +185,7 @@ TEST(SchedulerCoreTest, DecodeBucketPaddingDummyRowsAndGraphBudgetExhaustion) {
         PrefixCacheConfig pc_cfg{};
         pc_cfg.swa_layers = 1;
         pc_cfg.global_layers = 1;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 8;
@@ -275,7 +276,7 @@ TEST(SchedulerCoreTest, QueueAdmissionCancellationAndValidation) {
         pc_cfg.swa_layers = 1;
         pc_cfg.global_layers = 1;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -375,7 +376,7 @@ TEST(SchedulerCoreTest, MultiRowDecodeGraphPacksFfTokensAndHandlesOverflow) {
         pc_cfg.swa_layers = 1;
         pc_cfg.global_layers = 1;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -463,7 +464,7 @@ TEST(SchedulerCoreTest, MultiRowDecodeGraphHitsMaxContextWithoutHang) {
         pc_cfg.swa_layers = 1;
         pc_cfg.global_layers = 1;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         // 1. Unconstrained MultiRowDecodeGraph reaching kv_len_after == max_context_tokens.
         SchedulerConfig sc_cfg{};
@@ -539,7 +540,7 @@ TEST(SchedulerCoreTest, MultiRowDecodeGraphRespectsMaxChunkTokensCap) {
         pc_cfg.swa_layers = 1;
         pc_cfg.global_layers = 1;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -592,7 +593,7 @@ TEST(SchedulerCoreTest, KvExhaustionDefersNewArrivalWithoutKillingActive) {
         pc_cfg.swa_block_tokens = 8;
         pc_cfg.global_block_tokens = 64;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -660,7 +661,7 @@ TEST(SchedulerCoreTest, KvExhaustionRejectsOnlyUnadmittableSlotAndPreservesHealt
         pc_cfg.swa_block_tokens = 8;
         pc_cfg.global_block_tokens = 64;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -739,7 +740,7 @@ TEST(SchedulerCoreTest, UnstartedPrefixPinningNewcomerDeferredToProtectStartedPr
         pc_cfg.swa_block_tokens = 8;
         pc_cfg.global_block_tokens = 64;
         pc_cfg.enabled = true;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 3;
@@ -853,7 +854,7 @@ TEST(SchedulerCoreTest, MultipleDeferredUnstartedSlotsPreserveFifoAndExactPrefix
         pc_cfg.swa_block_tokens = 8;
         pc_cfg.global_block_tokens = 64;
         pc_cfg.enabled = true;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 3;
@@ -947,7 +948,7 @@ TEST(SchedulerCoreTest, ReconfigureResizesSlotsTogglesCacheAndRejectsWhenBusy) {
         pc_cfg.swa_block_tokens = 8;
         pc_cfg.global_block_tokens = 64;
         pc_cfg.enabled = true;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig cfg{};
         cfg.max_batch = 2;
@@ -1026,7 +1027,7 @@ TEST(SchedulerCoreTest, CanAdmitRequestNeverCountsPinnedPrefixCacheAndClearsGrap
         pc_cfg.swa_block_tokens = 8;
         pc_cfg.global_block_tokens = 64;
         pc_cfg.enabled = true;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig cfg{};
         cfg.max_batch = 2;
@@ -1136,7 +1137,7 @@ TEST(SchedulerCoreTest, SpeculativeCommitSlotsZeroAndFullAcceptanceStreaksAndPre
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 1600;
         pc_cfg.enabled = true;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -1319,7 +1320,7 @@ TEST(SchedulerCoreTest, SpeculativeCommitSlotsMidWindowTruncationAndReasoningCut
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 1600;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 1;
@@ -1611,7 +1612,7 @@ TEST(SchedulerCoreTest, SpeculativeBatchCap16MidStepCancelAndRedControls) {
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 1600;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 4;
@@ -1746,7 +1747,7 @@ TEST(SchedulerCoreTest, SpeculativeLookaheadKvExhaustionClampsToSingleRowInstead
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 512;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -1868,7 +1869,7 @@ TEST(SchedulerCoreTest, ChunkedPrefillAlignsAroundSingleMediaSpanWithoutBisectio
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 1600;
         pc_cfg.enabled = true;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -2011,7 +2012,7 @@ TEST(SchedulerCoreTest, ChunkedPrefillPreservesMultiImageSpansAcross1024Tokens) 
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 1600;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -2103,7 +2104,7 @@ TEST(SchedulerCoreTest, TeardownInvokesOnMediaConsumedForAdmittedAndWaitingReque
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 1600;
         pc_cfg.enabled = true;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -2170,7 +2171,7 @@ TEST(SchedulerCoreTest, CausalAudioSplitsAcrossChunksWhileVisionStaysAtomicAndBi
         pc_cfg.global_block_tokens = 64;
         pc_cfg.swa_ring_capacity_tokens = 1600;
         pc_cfg.enabled = false;
-        PrefixCache cache(pc_cfg, swa, glob);
+        PrefixCache cache(pc_cfg, &swa, &glob);
 
         SchedulerConfig sc_cfg{};
         sc_cfg.max_batch = 2;
@@ -2383,6 +2384,287 @@ TEST(SchedulerCoreTest, CausalAudioSplitsAcrossChunksWhileVisionStaysAtomicAndBi
         }
 
         EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, ZeroSwaNullableArenaLifecycleAndMetrics) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x35U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 0;
+        pc_cfg.global_layers = 2;
+        pc_cfg.swa_window_size = 0;
+        pc_cfg.swa_block_tokens = 0;
+        pc_cfg.global_block_tokens = 56;
+        pc_cfg.swa_ring_capacity_tokens = 0;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, nullptr, &glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 2048;
+        sc_cfg.max_chunk_tokens = 128;
+        sc_cfg.enable_prefix_cache = true;
+        sc_cfg.enable_cuda_graphs = false;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        const auto [swa_avail, glob_avail] = sched.available_kv_blocks();
+        EXPECT_EQ(swa_avail, 0U);
+        EXPECT_GT(glob_avail, 0U);
+        EXPECT_TRUE(sched.can_admit_request(120U, 4U));
+
+        ASSERT_EQ(sched.submit(make_request(11ULL, 120, 4, 3000)), WARP_OK);
+
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.chunk_len, 120);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+
+        PublishedPrefixInfo prefill_pub{};
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 42, false, &prefill_pub), WARP_OK);
+        EXPECT_TRUE(prefill_pub.valid);
+        EXPECT_EQ(prefill_pub.published_tokens, 112);
+
+        const EngineMetrics live_m = sched.metrics();
+        EXPECT_EQ(live_m.kv_swa_live_blocks, 0ULL);
+        EXPECT_GT(live_m.kv_global_live_blocks, 0ULL);
+
+        for (int step = 0; step < 3; ++step) {
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+            const std::array<int32_t, 1U> tok = {100 + step};
+            const std::array<bool, 1U> fin = {step == 2};
+            std::vector<PublishedPrefixInfo> dec_pub;
+            ASSERT_EQ(sched.complete_decode_step(plan.decode, tok, fin, &dec_pub), WARP_OK);
+            EXPECT_EQ(dec_pub.size(), 1U);
+        }
+
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        sched.clear_cache();
+        const EngineMetrics clear_m = sched.metrics();
+        EXPECT_EQ(clear_m.kv_swa_live_blocks, 0ULL);
+        EXPECT_EQ(clear_m.kv_global_live_blocks, 0ULL);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, CausalVision16384TokenImageChunkingAcross512Boundary) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x36U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 16U);
+
+        PrefixCacheConfig causal_pc{};
+        causal_pc.swa_layers = 0;
+        causal_pc.global_layers = 1;
+        causal_pc.global_block_tokens = 64;
+        causal_pc.enabled = false;
+        causal_pc.vision_is_causal = true;
+        PrefixCache causal_cache(causal_pc, nullptr, &glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 1;
+        sc_cfg.max_context_tokens = 32768;
+        sc_cfg.max_chunk_tokens = 512;
+        sc_cfg.enable_prefix_cache = false;
+        sc_cfg.enable_cuda_graphs = false;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore causal_sched(sc_cfg, causal_cache, graphs_budget);
+
+        // 16,500-token prompt containing a 16,384-token (4096x4096) causal image span [16, 16400).
+        GenerationRequest big_img_req = make_request(21ULL, 16500, 1, 5000);
+        big_img_req.media_spans.push_back(MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 16,
+            .token_count = 16384,
+            .dim0 = 4096U,
+            .dim1 = 4096U,
+            .dim2 = 3U,
+            .content_hash_lo = 0xCAFEBABE12345678ULL,
+            .content_hash_hi = 0xDEADBEEF87654321ULL,
+        });
+        const std::vector<MediaSpanDesc> spans = big_img_req.media_spans;
+        ASSERT_EQ(causal_sched.submit(big_img_req), WARP_OK);
+
+        std::vector<std::pair<int, int>> chunks;
+        StepPlan plan{};
+        while (causal_sched.has_active_or_waiting()) {
+            ASSERT_EQ(causal_sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            chunks.emplace_back(plan.prefill.q_offset, plan.prefill.chunk_len);
+            EXPECT_TRUE(collect_chunk_bidir_spans(spans, plan.prefill.q_offset,
+                                                  plan.prefill.kv_len_after,
+                                                  /*vision_is_causal=*/true)
+                            .empty());
+            const bool fin = plan.prefill.is_final_prompt_chunk;
+            ASSERT_EQ(causal_sched.complete_prefill_chunk(
+                          plan.prefill, fin ? std::optional<int32_t>(99) : std::nullopt, fin),
+                      WARP_OK);
+        }
+
+        // 16500 = 32 * 512 + 116 -> exactly 33 chunks.
+        ASSERT_EQ(chunks.size(), 33U);
+        for (size_t i = 0U; i < 32U; ++i) {
+            EXPECT_EQ(chunks[i].first, static_cast<int>(i * 512U));
+            EXPECT_EQ(chunks[i].second, 512);
+        }
+        EXPECT_EQ(chunks[32].first, 16384);
+        EXPECT_EQ(chunks[32].second, 116);
+
+        const std::vector<ForcedScoreChunkPlan> score_chunks =
+            plan_media_aligned_score_chunks(0, 16500, 512, 64, spans, /*vision_is_causal=*/true);
+        ASSERT_EQ(score_chunks.size(), 33U);
+        EXPECT_EQ(score_chunks.front().chunk_len, 512);
+        EXPECT_EQ(score_chunks.back().q_offset, 16384);
+        EXPECT_EQ(score_chunks.back().chunk_len, 116);
+
+        // Red control: with vision_is_causal = false, the exact same 16,384-token image MUST be
+        // rejected at submit() because bidirectional spans cannot exceed max_chunk_tokens (512).
+        PrefixCacheConfig bidir_pc = causal_pc;
+        bidir_pc.vision_is_causal = false;
+        PrefixCache bidir_cache(bidir_pc, nullptr, &glob);
+        SchedulerCore bidir_sched(sc_cfg, bidir_cache, graphs_budget);
+        EXPECT_EQ(bidir_sched.submit(big_img_req), WARP_ERR_INVALID_ARG);
+
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, RecurrentSnapshotPrefillSnapsToAlignedSuperBlockBoundary) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x37U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 16U);
+
+        std::unordered_set<PrefixHash, PrefixHashHasher> live_snapshots;
+        PrefixCacheConfig rec_pc{};
+        rec_pc.swa_layers = 0;
+        rec_pc.global_layers = 1;
+        rec_pc.global_block_tokens = 64;
+        rec_pc.enabled = true;
+        rec_pc.require_recurrent_snapshot = true;
+        rec_pc.snapshot_ops.has_snapshot = [&live_snapshots](PrefixHash h) noexcept {
+            return live_snapshots.contains(h);
+        };
+        rec_pc.snapshot_ops.on_evicted = [&live_snapshots](PrefixHash h) noexcept {
+            live_snapshots.erase(h);
+        };
+        PrefixCache rec_cache(rec_pc, nullptr, &glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 512;
+        sc_cfg.enable_prefix_cache = true;
+        sc_cfg.enable_cuda_graphs = false;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore rec_sched(sc_cfg, rec_cache, graphs_budget);
+
+        // 1. Arbitrary-length 150-token prompt (not a multiple of align=64) snaps chunk 1 to 128
+        //    so live recurrent state matches pub.published_tokens == plan.kv_len_after == 128.
+        ASSERT_EQ(rec_sched.submit(make_request(1ULL, 150, 1, 700)), WARP_OK);
+
+        StepPlan plan{};
+        ASSERT_EQ(rec_sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        EXPECT_EQ(plan.prefill.chunk_len, 128);
+        EXPECT_EQ(plan.prefill.kv_len_after, 128);
+        EXPECT_FALSE(plan.prefill.is_final_prompt_chunk);
+
+        PublishedPrefixInfo pub{};
+        ASSERT_EQ(rec_sched.complete_prefill_chunk(plan.prefill, std::nullopt, false, &pub),
+                  WARP_OK);
+        ASSERT_TRUE(pub.valid);
+        EXPECT_EQ(pub.published_tokens, plan.prefill.kv_len_after);
+        live_snapshots.insert(pub.hash);
+
+        ASSERT_EQ(rec_sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 128);
+        EXPECT_EQ(plan.prefill.chunk_len, 22);
+        EXPECT_EQ(plan.prefill.kv_len_after, 150);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(rec_sched.complete_prefill_chunk(plan.prefill, 42, true, &pub), WARP_OK);
+
+        // 2. Follow-up 170-token turn sharing the 150-token prefix hits the snapped 128 snapshot.
+        ASSERT_EQ(rec_sched.submit(make_request(2ULL, 170, 1, 700)), WARP_OK);
+        ASSERT_EQ(rec_sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 128);
+        EXPECT_EQ(plan.prefill.chunk_len, 42);
+        EXPECT_EQ(plan.prefill.kv_len_after, 170);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(rec_sched.complete_prefill_chunk(plan.prefill, 43, true, &pub), WARP_OK);
+        EXPECT_EQ(rec_sched.metrics().prefix_cache_hits, 1ULL);
+        EXPECT_EQ(rec_sched.metrics().prefix_cache_hit_tokens, 128ULL);
+
+        // 3. Prompt shorter than align (40 < 64) completes in 1 chunk; multi-chunk 600-token
+        //    prompt splits as [0, 512), [512, 576), [576, 600).
+        ASSERT_EQ(rec_sched.submit(make_request(3ULL, 40, 1, 900)), WARP_OK);
+        ASSERT_EQ(rec_sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        EXPECT_EQ(plan.prefill.chunk_len, 40);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(rec_sched.complete_prefill_chunk(plan.prefill, 44, true), WARP_OK);
+
+        ASSERT_EQ(rec_sched.submit(make_request(4ULL, 600, 1, 1200)), WARP_OK);
+        std::vector<std::pair<int, int>> multi_chunks;
+        while (rec_sched.has_active_or_waiting()) {
+            ASSERT_EQ(rec_sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            multi_chunks.emplace_back(plan.prefill.q_offset, plan.prefill.chunk_len);
+            const bool fin = plan.prefill.is_final_prompt_chunk;
+            ASSERT_EQ(rec_sched.complete_prefill_chunk(
+                          plan.prefill, fin ? std::optional<int32_t>(45) : std::nullopt, fin),
+                      WARP_OK);
+        }
+        ASSERT_EQ(multi_chunks.size(), 3U);
+        EXPECT_EQ(multi_chunks[0], (std::pair<int, int>{0, 512}));
+        EXPECT_EQ(multi_chunks[1], (std::pair<int, int>{512, 64}));
+        EXPECT_EQ(multi_chunks[2], (std::pair<int, int>{576, 24}));
+
+        // 4. Control: non-recurrent cache (require_recurrent_snapshot = false) does NOT split 150.
+        rec_sched.clear_cache();
+        PrefixCacheConfig plain_pc{};
+        plain_pc.swa_layers = 0;
+        plain_pc.global_layers = 1;
+        plain_pc.global_block_tokens = 64;
+        plain_pc.enabled = true;
+        plain_pc.require_recurrent_snapshot = false;
+        PrefixCache plain_cache(plain_pc, nullptr, &glob);
+        SchedulerCore plain_sched(sc_cfg, plain_cache, graphs_budget);
+        ASSERT_EQ(plain_sched.submit(make_request(5ULL, 150, 1, 2000)), WARP_OK);
+        ASSERT_EQ(plain_sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        EXPECT_EQ(plan.prefill.chunk_len, 150);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(plain_sched.complete_prefill_chunk(plan.prefill, 46, true), WARP_OK);
+        plain_sched.clear_cache();
+
         EXPECT_EQ(glob.live_blocks(), 0U);
     }
     driver.expect_zero_leaks();

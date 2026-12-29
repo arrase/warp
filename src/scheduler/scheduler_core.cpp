@@ -194,12 +194,12 @@ void classify_spec_commit_event(StepEvent& ev, warp_finish_reason_t ext_reason, 
 }
 
 [[nodiscard]] bool validate_media_spans(std::span<const MediaSpanDesc> spans, size_t prompt_len,
-                                        int max_chunk_tokens) noexcept {
+                                        int max_chunk_tokens, bool vision_is_causal) noexcept {
     int64_t prev_end = 0;
     const auto prompt_len_i64 = static_cast<int64_t>(prompt_len);
     for (const MediaSpanDesc& span : spans) {
         if (span.token_offset < 0 || span.token_count <= 0 ||
-            (is_bidir_media_span(span) && span.token_count > max_chunk_tokens)) {
+            (is_bidir_media_span(span, vision_is_causal) && span.token_count > max_chunk_tokens)) {
             return false;
         }
         const auto s = static_cast<int64_t>(span.token_offset);
@@ -212,12 +212,12 @@ void classify_spec_commit_event(StepEvent& ev, warp_finish_reason_t ext_reason, 
     return true;
 }
 
-[[nodiscard]] int
-align_prefill_chunk_for_media_spans(int q_offset, int chunk_len,
-                                    std::span<const MediaSpanDesc> spans) noexcept {
+[[nodiscard]] int align_prefill_chunk_for_media_spans(int q_offset, int chunk_len,
+                                                      std::span<const MediaSpanDesc> spans,
+                                                      bool vision_is_causal) noexcept {
     int aligned_len = chunk_len;
     for (const MediaSpanDesc& span : spans) {
-        if (!is_bidir_media_span(span)) {
+        if (!is_bidir_media_span(span, vision_is_causal)) {
             continue;
         }
         const int s = span.token_offset;
@@ -402,10 +402,25 @@ struct SchedulerCoreOps {
         const int remaining = prompt_len - slot.prefilled_tokens;
         const int base_chunk_len = std::min(remaining, std::max(1, core.config_.max_chunk_tokens));
         const int q_offset = slot.prefilled_tokens;
-        const int chunk_len =
-            align_prefill_chunk_for_media_spans(q_offset, base_chunk_len, slot.media.spans);
+        int chunk_len = align_prefill_chunk_for_media_spans(
+            q_offset, base_chunk_len, slot.media.spans, core.prefix_cache_.config().vision_is_causal);
         if (chunk_len <= 0) {
             return WARP_ERR_INVALID_ARG;
+        }
+        if (core.config_.enable_prefix_cache &&
+            core.prefix_cache_.config().require_recurrent_snapshot) {
+            if (const int align = core.prefix_cache_.align_tokens(); align > 0) {
+                const int chunk_end = q_offset + chunk_len;
+                const int snapped_end = (chunk_end / align) * align;
+                if (snapped_end > q_offset && snapped_end < chunk_end) {
+                    const int snapped_len = align_prefill_chunk_for_media_spans(
+                        q_offset, snapped_end - q_offset, slot.media.spans,
+                        core.prefix_cache_.config().vision_is_causal);
+                    if (snapped_len == snapped_end - q_offset) {
+                        chunk_len = snapped_len;
+                    }
+                }
+            }
         }
 
         warp_status_t st =
@@ -800,7 +815,7 @@ struct SchedulerCoreOps {
                 align > 0 && (committed_kv_len / align) > (base_kv / align)) {
                 if (const warp_status_t st = core.prefix_cache_.publish_prefix_blocks(
                         slot.kv_state, slot.committed_kv_tokens, committed_kv_len,
-                        slot.media.spans);
+                        slot.media.spans, &res_out.published_prefix);
                     st != WARP_OK) {
                     return st;
                 }
@@ -866,8 +881,12 @@ struct SchedulerCoreOps {
     // Advances one decoding slot's KV/generation counters and grammar FF queue after a step.
     [[nodiscard]] static warp_status_t
     complete_one_decode_slot(SchedulerCore& core, const DecodeSlotSlice& sl, int32_t sampled_token,
-                             bool is_finished, bool& released_out) {
+                             bool is_finished, bool& released_out,
+                             PublishedPrefixInfo* out_published = nullptr) {
         released_out = false;
+        if (out_published != nullptr) {
+            *out_published = PublishedPrefixInfo{};
+        }
         if (sl.slot_idx >= core.slots_.size() ||
             core.slots_[sl.slot_idx].phase != SlotPhase::Decoding) {
             return WARP_ERR_INVALID_ARG;
@@ -878,6 +897,7 @@ struct SchedulerCoreOps {
             return WARP_ERR_INVALID_ARG;
         }
 
+        const int prev_kv_len = slot.kv_len;
         if (core.config_.enable_prefix_cache && !slot.committed_kv_tokens.empty()) {
             slot.committed_kv_tokens.push_back(slot.last_token_id);
             for (int j = 0; j < sl.ff_token_count; ++j) {
@@ -899,6 +919,18 @@ struct SchedulerCoreOps {
             slot.grammar.pending_ff_tokens.pop_front();
             slot.last_token_id = sampled_token;
             ++slot.generated_tokens;
+        }
+
+        if (core.config_.enable_prefix_cache && !slot.committed_kv_tokens.empty()) {
+            if (const int align = core.prefix_cache_.align_tokens();
+                align > 0 && (slot.kv_len / align) > (prev_kv_len / align)) {
+                if (const warp_status_t st = core.prefix_cache_.publish_prefix_blocks(
+                        slot.kv_state, slot.committed_kv_tokens, slot.kv_len, slot.media.spans,
+                        out_published);
+                    st != WARP_OK) {
+                    return st;
+                }
+            }
         }
 
         if (is_finished || slot.generated_tokens >= slot.max_new_tokens ||
@@ -1048,7 +1080,8 @@ std::vector<ForcedScoreChunkPlan> plan_forced_score_chunks(int total_tokens, int
 
 std::vector<ForcedScoreChunkPlan>
 plan_media_aligned_score_chunks(int hit_tokens, int total_tokens, int chunk_size,
-                                int lm_head_micro_batch, std::span<const MediaSpanDesc> spans) {
+                                int lm_head_micro_batch, std::span<const MediaSpanDesc> spans,
+                                bool vision_is_causal) {
     const int rem_tokens = total_tokens - hit_tokens;
     if (rem_tokens <= 0 || chunk_size <= 0 || lm_head_micro_batch <= 0) {
         return {};
@@ -1062,7 +1095,7 @@ plan_media_aligned_score_chunks(int hit_tokens, int total_tokens, int chunk_size
         const int abs_start = hit_tokens + rel;
         int len = std::min(chunk_size, rem_tokens - rel);
         for (const MediaSpanDesc& span : spans) {
-            if (!is_bidir_media_span(span)) {
+            if (!is_bidir_media_span(span, vision_is_causal)) {
                 continue;
             }
             const int s = span.token_offset;
@@ -1090,15 +1123,15 @@ plan_media_aligned_score_chunks(int hit_tokens, int total_tokens, int chunk_size
 }
 
 std::vector<attn::AttnBidirSpan>
-collect_chunk_bidir_spans(std::span<const MediaSpanDesc> media_spans, int chunk_beg,
-                          int chunk_end) {
+collect_chunk_bidir_spans(std::span<const MediaSpanDesc> media_spans, int chunk_beg, int chunk_end,
+                          bool vision_is_causal) {
     std::vector<attn::AttnBidirSpan> out;
     if (media_spans.empty() || chunk_end <= chunk_beg) {
         return out;
     }
     out.reserve(media_spans.size());
     for (const MediaSpanDesc& span : media_spans) {
-        if (!is_bidir_media_span(span)) {
+        if (!is_bidir_media_span(span, vision_is_causal)) {
             continue;
         }
         const int s = span.token_offset;
@@ -1172,7 +1205,8 @@ warp_status_t SchedulerCore::submit(const GenerationRequest& req) {
     if (const std::span<const int32_t> prompt = req.prompt_span();
         prompt.empty() || req.max_new_tokens < 0 ||
         std::cmp_greater(prompt.size(), config_.max_context_tokens) ||
-        !validate_media_spans(req.media_spans, prompt.size(), config_.max_chunk_tokens) ||
+        !validate_media_spans(req.media_spans, prompt.size(), config_.max_chunk_tokens,
+                              prefix_cache_.config().vision_is_causal) ||
         SchedulerCoreOps::has_request_id(*this, req.request_id)) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -1220,7 +1254,11 @@ warp_status_t SchedulerCore::build_speculative_decode_step(
 
 warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
                                                     std::optional<int32_t> sampled_token,
-                                                    bool is_finished) {
+                                                    bool is_finished,
+                                                    PublishedPrefixInfo* out_published) {
+    if (out_published != nullptr) {
+        *out_published = PublishedPrefixInfo{};
+    }
     if (plan.slot_idx >= slots_.size()) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -1234,7 +1272,7 @@ warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
 
     if (config_.enable_prefix_cache) {
         if (const warp_status_t st = prefix_cache_.publish_prefix_blocks(
-                slot.kv_state, slot.prompt_span(), slot.kv_len, slot.media.spans);
+                slot.kv_state, slot.prompt_span(), slot.kv_len, slot.media.spans, out_published);
             st != WARP_OK) {
             return st;
         }
@@ -1265,7 +1303,11 @@ warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
 
 warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
                                                   std::span<const int32_t> sampled_tokens,
-                                                  std::span<const bool> finished_flags) {
+                                                  std::span<const bool> finished_flags,
+                                                  std::vector<PublishedPrefixInfo>* out_published) {
+    if (out_published != nullptr) {
+        out_published->clear();
+    }
     const size_t slot_count = plan.slot_indices.size();
     if (plan.live_rows <= 0 || slot_count == 0U || sampled_tokens.size() != slot_count ||
         finished_flags.size() != slot_count ||
@@ -1280,12 +1322,18 @@ warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
         ++eager_decode_launches_;
     }
 
+    if (out_published != nullptr) {
+        out_published->resize(slot_count);
+    }
+
     bool any_released = false;
     for (size_t s = 0U; s < slot_count; ++s) {
         const DecodeSlotSlice sl = resolve_decode_slot_slice(plan, s);
         bool released = false;
+        PublishedPrefixInfo* const pub_ptr =
+            (out_published != nullptr) ? &(*out_published)[s] : nullptr;
         if (const warp_status_t st = SchedulerCoreOps::complete_one_decode_slot(
-                *this, sl, sampled_tokens[s], finished_flags[s], released);
+                *this, sl, sampled_tokens[s], finished_flags[s], released, pub_ptr);
             st != WARP_OK) {
             return st;
         }
@@ -1502,12 +1550,12 @@ uint32_t SchedulerCore::available_slots() const noexcept {
 }
 
 std::pair<uint32_t, uint32_t> SchedulerCore::available_kv_blocks() const noexcept {
-    auto arena_avail = [](const KvArena& arena, size_t reclaimable_unpinned) noexcept {
-        if (!arena.valid()) {
+    auto arena_avail = [](const KvArena* arena, size_t reclaimable_unpinned) noexcept {
+        if (arena == nullptr || !arena->valid()) {
             return uint32_t{0U};
         }
-        const size_t cap = arena.capacity_blocks();
-        const size_t free_blk = arena.free_blocks();
+        const size_t cap = arena->capacity_blocks();
+        const size_t free_blk = arena->free_blocks();
         const size_t avail =
             std::min(cap, free_blk + std::min(reclaimable_unpinned, cap - free_blk));
         return static_cast<uint32_t>(
@@ -1574,8 +1622,11 @@ EngineMetrics SchedulerCore::metrics() const noexcept {
     m.prefix_cache_hit_tokens = prefix_cache_hit_tokens_;
     m.prefix_cache_misses = prefix_cache_misses_;
     m.captured_graph_count = captured_buckets_.size();
-    m.kv_swa_live_blocks = prefix_cache_.swa_arena().live_blocks();
-    m.kv_global_live_blocks = prefix_cache_.global_arena().live_blocks();
+    m.kv_swa_live_blocks =
+        (prefix_cache_.swa_arena() != nullptr) ? prefix_cache_.swa_arena()->live_blocks() : 0ULL;
+    m.kv_global_live_blocks = (prefix_cache_.global_arena() != nullptr)
+                                  ? prefix_cache_.global_arena()->live_blocks()
+                                  : 0ULL;
     return m;
 }
 

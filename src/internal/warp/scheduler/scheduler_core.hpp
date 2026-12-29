@@ -154,15 +154,17 @@ struct ForcedScoreChunkPlan {
 plan_forced_score_chunks(int total_tokens, int chunk_size, int lm_head_micro_batch);
 
 // Plans chunked forward ranges for multimodal teacher-forced scoring, keeping bidirectional
-// vision spans atomic inside a single chunk while allowing causal audio spans to split cleanly.
+// vision spans atomic inside a single chunk while allowing causal media spans to split cleanly.
 [[nodiscard]] std::vector<ForcedScoreChunkPlan>
 plan_media_aligned_score_chunks(int hit_tokens, int total_tokens, int chunk_size,
-                                int lm_head_micro_batch, std::span<const MediaSpanDesc> spans);
+                                int lm_head_micro_batch, std::span<const MediaSpanDesc> spans,
+                                bool vision_is_causal = false);
 
 // Filters media spans overlapping [chunk_beg, chunk_end) to strictly bidirectional spans
-// (WARP_MEDIA_IMAGE_RGB8). Causal audio spans are never emitted into SWA bidirectional masks.
+// (WARP_MEDIA_IMAGE_RGB8 when !vision_is_causal). Causal spans are never emitted into bidir masks.
 [[nodiscard]] std::vector<attn::AttnBidirSpan>
-collect_chunk_bidir_spans(std::span<const MediaSpanDesc> media_spans, int chunk_beg, int chunk_end);
+collect_chunk_bidir_spans(std::span<const MediaSpanDesc> media_spans, int chunk_beg, int chunk_end,
+                          bool vision_is_causal = false);
 
 // Consumes fast-forward tokens through `sampler`, appending forced StepEvents to `out_events`.
 // Stops immediately on error, EOS stop token, or max_new_tokens limit, returning true if finished.
@@ -198,6 +200,7 @@ struct SpecSlotCommitResult {
     bool is_finished = false;
     bool slot_released = false;
     warp_finish_reason_t finish_reason = WARP_FINISH_NONE;
+    PublishedPrefixInfo published_prefix{};
 };
 
 // Pure-CPU continuous batching planner enforcing strict P1/P2 separation and graph budgets.
@@ -225,11 +228,12 @@ class SchedulerCore {
     [[nodiscard]] warp_status_t
     complete_prefill_chunk(const PrefillPlan& plan,
                            std::optional<int32_t> sampled_token = std::nullopt,
-                           bool is_finished = false);
+                           bool is_finished = false, PublishedPrefixInfo* out_published = nullptr);
 
-    [[nodiscard]] warp_status_t complete_decode_step(const DecodePlan& plan,
-                                                     std::span<const int32_t> sampled_tokens,
-                                                     std::span<const bool> finished_flags);
+    [[nodiscard]] warp_status_t
+    complete_decode_step(const DecodePlan& plan, std::span<const int32_t> sampled_tokens,
+                         std::span<const bool> finished_flags,
+                         std::vector<PublishedPrefixInfo>* out_published = nullptr);
 
     // Transactionally commits verified speculative tokens across every slot in `plan`:
     // walks tokens sequentially through each slot's PhaseSamplerHost / ReasoningController,

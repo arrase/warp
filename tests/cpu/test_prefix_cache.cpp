@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <numeric>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,7 +56,7 @@ TEST(PrefixCacheTest, ExactHitsReuseRefCountsAndZeroLeaks) {
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
         EXPECT_EQ(cache.align_tokens(), 64);
         EXPECT_EQ(cache.geometry().swa_blocks_per_super, 8);
         EXPECT_EQ(cache.geometry().global_blocks_per_super, 1);
@@ -150,7 +151,7 @@ TEST(PrefixCacheTest, RedControl1MidPrefixSwaHoleNeverAccepted) {
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Request A (len = 4096) executes chunk-by-chunk (C = 512) through the 1536-token SWA
         // ring, leaving only the trailing window resident when published at 4096.
@@ -264,7 +265,7 @@ TEST(PrefixCacheTest, RedControl2ExactHitStarvationClampedToNMinus1) {
         cfg.global_block_tokens = 64;
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         const std::vector<int32_t> prompt_512 = make_token_seq(512, 42);
         SequenceKvState seq_a{};
@@ -313,7 +314,7 @@ TEST(PrefixCacheTest, StaticRingCowProtectsSharedPrefixAndReusesPrivateBlocks) {
         cfg.swa_ring_capacity_tokens = 1536; // 192 ring blocks
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
         EXPECT_EQ(cache.swa_ring_blocks(), 192);
 
         // Request A caches prefix [0..512) (ring slots 0..63).
@@ -380,7 +381,7 @@ TEST(PrefixCacheTest, EvictionPrefersSwaBeforeGlobalAndRollsBackOnCapacityExhaus
         cfg.global_block_tokens = 64;
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Request A fills 1 page of SWA (256 tokens = 32 SWA blocks = 1 full 2 MiB page)
         // and 4 Global blocks (1 mapped page -> total 2/2 reservoir pages used!).
@@ -439,7 +440,7 @@ TEST(PrefixCacheTest, StaticRingRejectsStraddlingChunkWhenTooTightAndAcceptsWith
         tight_cfg.swa_ring_capacity_tokens = 1536;
         tight_cfg.enabled = true;
 
-        PrefixCache tight_cache(tight_cfg, swa_arena, global_arena);
+        PrefixCache tight_cache(tight_cfg, &swa_arena, &global_arena);
         SequenceKvState seq_tight{};
         EXPECT_EQ(tight_cache.allocate_blocks_for_range(seq_tight, 1030, 512),
                   WARP_ERR_INVALID_ARG);
@@ -453,7 +454,7 @@ TEST(PrefixCacheTest, StaticRingRejectsStraddlingChunkWhenTooTightAndAcceptsWith
         safe_cfg.swa_ring_capacity_tokens = ((min_ring + 63) / 64) * 64;
         EXPECT_EQ(safe_cfg.swa_ring_capacity_tokens, 1600);
 
-        PrefixCache safe_cache(safe_cfg, swa_arena, global_arena);
+        PrefixCache safe_cache(safe_cfg, &swa_arena, &global_arena);
         SequenceKvState seq_safe{};
         EXPECT_EQ(safe_cache.allocate_blocks_for_range(seq_safe, 1030, 512), WARP_OK);
         EXPECT_EQ(safe_cache.allocate_blocks_for_range(seq_safe, 1030, 511), WARP_OK);
@@ -494,7 +495,7 @@ TEST(PrefixCacheTest, CrossArenaReclaimsEmptyPeerPagesBeforeEvictionWithEmptyLru
             swa_only.swa_ring_capacity_tokens = 1600;
             swa_only.enabled = false;
 
-            PrefixCache cache(swa_only, swa_arena, global_arena);
+            PrefixCache cache(swa_only, &swa_arena, &global_arena);
             EXPECT_EQ(cache.stats().swa_lru_groups, 0U);
             EXPECT_EQ(cache.stats().global_lru_groups, 0U);
 
@@ -519,7 +520,7 @@ TEST(PrefixCacheTest, CrossArenaReclaimsEmptyPeerPagesBeforeEvictionWithEmptyLru
             global_only.global_block_tokens = 64;
             global_only.enabled = false;
 
-            PrefixCache cache(global_only, swa_arena, global_arena);
+            PrefixCache cache(global_only, &swa_arena, &global_arena);
             EXPECT_EQ(cache.stats().swa_lru_groups, 0U);
             EXPECT_EQ(cache.stats().global_lru_groups, 0U);
 
@@ -556,7 +557,7 @@ TEST(PrefixCacheTest, SetEnabledReconfigureAndPinnedVsUnpinnedAccounting) {
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Prompt A (256 tokens -> 4 super-blocks = 32 SWA blocks = 1 full page, 4 Global blocks).
         // Prompt B (256 tokens, disjoint -> 4 super-blocks = 32 SWA blocks = 2nd full page, 4 Global).
@@ -639,7 +640,7 @@ TEST(PrefixCacheTest, EvictUntilPagesAtMostAndEvictUnpinnedPagesSwaFirst) {
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Publish 4 disjoint 256-token prompts: each fills 1 SWA page (32 blocks) + 1 Global page
         // (32 blocks) -> 4 mapped SWA pages and 4 mapped Global pages.
@@ -720,7 +721,7 @@ TEST(PrefixCacheTest, KvArenaShrinkToMaxPagesAndScratchEncoderBorrowReclaimCallb
         cfg.global_block_tokens = 64;
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Fill the remaining 2 reservoir pages with unpinned SWA PrefixCache entries.
         const std::vector<int32_t> p1 = make_token_seq(256, 100);
@@ -789,7 +790,7 @@ TEST(PrefixCacheTest, ReclaimableUnpinnedBlocksExcludeRefCountGt1AfterWrapAndPar
             cfg.swa_ring_capacity_tokens = 1536; // 192 ring blocks
             cfg.enabled = true;
 
-            PrefixCache cache(cfg, swa_arena, global_arena);
+            PrefixCache cache(cfg, &swa_arena, &global_arena);
 
             // Cache [0..512): 8 super-blocks = 64 SWA blocks, 8 Global blocks.
             const std::vector<int32_t> prompt_a = make_token_seq(512, 3000);
@@ -863,7 +864,7 @@ TEST(PrefixCacheTest, ReclaimableUnpinnedBlocksExcludeRefCountGt1AfterWrapAndPar
             cfg.swa_ring_capacity_tokens = 1536;
             cfg.enabled = true;
 
-            PrefixCache cache(cfg, swa_arena, global_arena);
+            PrefixCache cache(cfg, &swa_arena, &global_arena);
             ASSERT_EQ(cache.align_tokens(), 48);
             ASSERT_EQ(cache.geometry().global_blocks_per_super, 3);
 
@@ -919,7 +920,7 @@ TEST(PrefixCacheTest, SpeculativeRollbackZeroPartialFullCancelAndBoundaries) {
         cfg.swa_ring_capacity_tokens = 1600;
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
         EXPECT_TRUE(cache.supports_speculative_nt(8));
 
         // Base sequence of 63 tokens: 1 Global block/layer (2 live) and 8 SWA blocks/layer (16).
@@ -1029,7 +1030,7 @@ TEST(PrefixCacheTest, SpeculativeRollbackAcrossSwaRingWrapPrivateAndCow) {
         cfg.swa_ring_capacity_tokens = 1600; // 200 ring blocks
         cfg.enabled = true;
 
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Subtest A: SWA ring wrap over private blocks (ref_count == 1) at pos >= 1600.
         {
@@ -1153,7 +1154,7 @@ TEST(PrefixCacheTest, RedControlSpeculativeSwaRingAntiOverwriteInvariant) {
         tight_cfg.swa_ring_capacity_tokens = 1032;
         tight_cfg.enabled = true;
 
-        PrefixCache tight_cache(tight_cfg, swa_arena, global_arena);
+        PrefixCache tight_cache(tight_cfg, &swa_arena, &global_arena);
         EXPECT_TRUE(tight_cache.supports_speculative_nt(1));
         EXPECT_FALSE(tight_cache.supports_speculative_nt(2));
         EXPECT_FALSE(tight_cache.supports_speculative_nt(8));
@@ -1173,7 +1174,7 @@ TEST(PrefixCacheTest, RedControlSpeculativeSwaRingAntiOverwriteInvariant) {
         // Safe ring at exact minimum (1040 == 1024 + 8 + 8) accepts nt == 8 cleanly.
         PrefixCacheConfig min_safe_cfg = tight_cfg;
         min_safe_cfg.swa_ring_capacity_tokens = 1040;
-        PrefixCache safe_cache(min_safe_cfg, swa_arena, global_arena);
+        PrefixCache safe_cache(min_safe_cfg, &swa_arena, &global_arena);
         EXPECT_TRUE(safe_cache.supports_speculative_nt(8));
         ASSERT_EQ(safe_cache.allocate_speculative_range(seq, 1024, 8, snap), WARP_OK);
         EXPECT_TRUE(snap.active);
@@ -1207,7 +1208,7 @@ TEST(PrefixCacheTest, MultimodalContentHashPreventsCrossImageCollisionAndHitsIde
         cfg.global_block_tokens = 64;
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Bit-identical compatibility: empty media_spans or non-overlapping spans produce the
         // exact same super-block hash as the legacy 2-argument overload.
@@ -1334,7 +1335,7 @@ TEST(PrefixCacheTest, MultimodalPartialHitClampsCleanlyToSpanStartAligned64) {
         cfg.global_block_tokens = 64;
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // Case 1: Span [100, 380) published inside a 512-token prompt. A 381-token query has
         // raw max_super = (381 - 1) / 64 = 5 (320 tokens), which lands strictly inside [100, 380)
@@ -1454,7 +1455,7 @@ TEST(PrefixCacheTest, CausalAudio750TokenContentHashNonCollisionReuseAndPartialC
         cfg.global_block_tokens = 64;
         cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
-        PrefixCache cache(cfg, swa_arena, global_arena);
+        PrefixCache cache(cfg, &swa_arena, &global_arena);
 
         // 960-token prompt with a 750-token (30 s) causal audio span [100, 850) crossing 12
         // super-blocks of 64 tokens ([64, 128) .. [832, 896)).
@@ -1528,6 +1529,271 @@ TEST(PrefixCacheTest, CausalAudio750TokenContentHashNonCollisionReuseAndPartialC
 
         cache.clear();
         EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, ZeroSwaNullableArenaAndDynamicGlobalBlockTokensReconfigure) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x22U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 0;
+        cfg.global_layers = 2;
+        cfg.swa_window_size = 0;
+        cfg.swa_block_tokens = 0;
+        cfg.global_block_tokens = 56;
+        cfg.swa_ring_capacity_tokens = 0;
+        cfg.enabled = true;
+
+        PrefixCache cache(cfg, nullptr, &global_arena);
+        EXPECT_EQ(cache.swa_arena(), nullptr);
+        EXPECT_EQ(cache.global_arena(), &global_arena);
+        EXPECT_EQ(cache.align_tokens(), 56);
+        EXPECT_EQ(cache.swa_ring_blocks(), 0);
+        EXPECT_EQ(cache.geometry().swa_blocks_per_super, 0);
+        EXPECT_EQ(cache.geometry().global_blocks_per_super, 1);
+        EXPECT_TRUE(cache.supports_speculative_nt(8));
+        EXPECT_FALSE(cache.evict_one_swa());
+        EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 0U);
+
+        const std::vector<int32_t> prompt = make_token_seq(200, 5000);
+        SequenceKvState seq_a{};
+        EXPECT_EQ(cache.lookup_and_pin(prompt, seq_a), 0);
+        EXPECT_FALSE(seq_a.matched_prefix_hash.has_value());
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 168), WARP_OK);
+
+        PublishedPrefixInfo pub{};
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt, 168, {}, &pub), WARP_OK);
+        EXPECT_TRUE(pub.valid);
+        EXPECT_EQ(pub.published_tokens, 168);
+        EXPECT_EQ(cache.stats().global_cached_groups, 3U);
+        EXPECT_EQ(cache.stats().swa_cached_groups, 0U);
+        cache.release_sequence(seq_a);
+
+        // Warm lookup hits all 168 aligned tokens and records matched_prefix_hash.
+        SequenceKvState seq_b{};
+        EXPECT_EQ(cache.lookup_and_pin(prompt, seq_b), 168);
+        ASSERT_TRUE(seq_b.matched_prefix_hash.has_value());
+        EXPECT_EQ(*seq_b.matched_prefix_hash, pub.hash);
+
+        // Speculative allocate + partial rollback works cleanly with swa_arena == nullptr.
+        SpeculativeKvSnapshot snap{};
+        ASSERT_EQ(cache.allocate_speculative_range(seq_b, 168, 4, snap), WARP_OK);
+        ASSERT_EQ(cache.rollback_range(seq_b, snap, 170), WARP_OK);
+        cache.release_sequence(seq_b);
+        EXPECT_FALSE(seq_b.matched_prefix_hash.has_value());
+
+        EXPECT_TRUE(cache.evict_one_global());
+        EXPECT_EQ(cache.evict_until_pages_at_most(0U, 0U), 1U);
+        EXPECT_EQ(cache.evict_unpinned_pages(1U), 0U);
+        cache.clear();
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+
+        // Dynamic KV codec reconfigure (e.g., 56 -> 96 tokens per global block) succeeds.
+        PrefixCacheConfig reconf = cfg;
+        reconf.global_block_tokens = 96;
+        ASSERT_EQ(cache.reconfigure(reconf), WARP_OK);
+        EXPECT_EQ(cache.align_tokens(), 96);
+
+        // Red control: requesting swa_layers > 0 when swa_arena == nullptr MUST fail cleanly.
+        PrefixCacheConfig bad_reconf = reconf;
+        bad_reconf.swa_layers = 1;
+        bad_reconf.swa_block_tokens = 8;
+        EXPECT_EQ(cache.reconfigure(bad_reconf), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(cache.config().swa_layers, 0);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, CausalVisionAllowsMidSpanPublishAndAspectRatioSeparatesHashes) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x23U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        // 1) Aspect-ratio (dim0, dim1) hash separation on identical tokens & content hashes.
+        const std::vector<int32_t> img_prompt = make_token_seq(192, 7000);
+        const std::array<MediaSpanDesc, 1U> square_span = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 16,
+            .token_count = 64,
+            .dim0 = 256U,
+            .dim1 = 256U,
+            .dim2 = 3U,
+            .content_hash_lo = 0x1122334455667788ULL,
+            .content_hash_hi = 0x8877665544332211ULL,
+        }};
+        std::array<MediaSpanDesc, 1U> wide_span = square_span;
+        wide_span[0].dim0 = 128U;
+        wide_span[0].dim1 = 512U;
+
+        const PrefixHash h_square = hash_prefix_super_block(
+            PrefixHash{}, std::span<const int32_t>(img_prompt.data(), 64U), 0, square_span);
+        const PrefixHash h_wide = hash_prefix_super_block(
+            PrefixHash{}, std::span<const int32_t>(img_prompt.data(), 64U), 0, wide_span);
+        EXPECT_NE(h_square, h_wide);
+
+        PrefixCacheConfig causal_cfg{};
+        causal_cfg.swa_layers = 0;
+        causal_cfg.global_layers = 1;
+        causal_cfg.global_block_tokens = 64;
+        causal_cfg.enabled = true;
+        causal_cfg.vision_is_causal = true;
+
+        PrefixCache causal_cache(causal_cfg, nullptr, &global_arena);
+        SequenceKvState seq_sq{};
+        ASSERT_EQ(causal_cache.allocate_blocks_for_range(seq_sq, 0, 128), WARP_OK);
+        ASSERT_EQ(causal_cache.publish_prefix_blocks(seq_sq, img_prompt, 128, square_span),
+                  WARP_OK);
+        causal_cache.release_sequence(seq_sq);
+
+        // Same prompt & same content hash but different (dim0, dim1) MUST NOT hit!
+        SequenceKvState seq_wide{};
+        EXPECT_EQ(causal_cache.lookup_and_pin(img_prompt, seq_wide, wide_span), 0);
+        causal_cache.release_sequence(seq_wide);
+
+        // Original (dim0, dim1) hits cleanly.
+        SequenceKvState seq_sq_hit{};
+        EXPECT_EQ(causal_cache.lookup_and_pin(img_prompt, seq_sq_hit, square_span), 128);
+        causal_cache.release_sequence(seq_sq_hit);
+        causal_cache.clear();
+
+        // 2) vision_is_causal = true publishes & hits strictly inside an image span without
+        //    clamping back to span.token_offset.
+        const std::vector<int32_t> long_prompt = make_token_seq(512, 9000);
+        const std::array<MediaSpanDesc, 1U> big_img = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 32,
+            .token_count = 384,
+            .dim0 = 512U,
+            .dim1 = 768U,
+            .dim2 = 3U,
+            .content_hash_lo = 0xAABBCCDDULL,
+            .content_hash_hi = 0xEEFF0011ULL,
+        }};
+
+        SequenceKvState seq_c{};
+        ASSERT_EQ(causal_cache.allocate_blocks_for_range(seq_c, 0, 256), WARP_OK);
+        PublishedPrefixInfo mid_pub{};
+        ASSERT_EQ(causal_cache.publish_prefix_blocks(seq_c, long_prompt, 256, big_img, &mid_pub),
+                  WARP_OK);
+        EXPECT_TRUE(mid_pub.valid);
+        EXPECT_EQ(mid_pub.published_tokens, 256);
+        EXPECT_EQ(causal_cache.stats().global_cached_groups, 4U);
+        causal_cache.release_sequence(seq_c);
+
+        const std::vector<int32_t> mid_query(long_prompt.begin(), long_prompt.begin() + 300);
+        SequenceKvState seq_c_hit{};
+        EXPECT_EQ(causal_cache.lookup_and_pin(mid_query, seq_c_hit, big_img), 256);
+        causal_cache.release_sequence(seq_c_hit);
+        causal_cache.clear();
+
+        // Red control: vision_is_causal = false MUST still clamp mid-image publish & lookup to 0.
+        PrefixCacheConfig bidir_cfg = causal_cfg;
+        bidir_cfg.vision_is_causal = false;
+        PrefixCache bidir_cache(bidir_cfg, nullptr, &global_arena);
+
+        SequenceKvState seq_b{};
+        ASSERT_EQ(bidir_cache.allocate_blocks_for_range(seq_b, 0, 256), WARP_OK);
+        PublishedPrefixInfo bidir_mid_pub{};
+        ASSERT_EQ(
+            bidir_cache.publish_prefix_blocks(seq_b, long_prompt, 256, big_img, &bidir_mid_pub),
+            WARP_OK);
+        EXPECT_FALSE(bidir_mid_pub.valid);
+        EXPECT_EQ(bidir_cache.stats().global_cached_groups, 0U);
+        ASSERT_EQ(bidir_cache.allocate_blocks_for_range(seq_b, 256, 256), WARP_OK);
+        ASSERT_EQ(bidir_cache.publish_prefix_blocks(seq_b, long_prompt, 512, big_img), WARP_OK);
+        bidir_cache.release_sequence(seq_b);
+
+        SequenceKvState seq_b_hit{};
+        EXPECT_EQ(bidir_cache.lookup_and_pin(mid_query, seq_b_hit, big_img), 0);
+        bidir_cache.release_sequence(seq_b_hit);
+        bidir_cache.clear();
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, RecurrentSnapshotIntersectionAndEvictionCallbacks) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x24U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        std::unordered_set<PrefixHash, PrefixHashHasher> live_snapshots;
+        std::vector<PrefixHash> evicted_hashes;
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 0;
+        cfg.global_layers = 1;
+        cfg.global_block_tokens = 64;
+        cfg.enabled = true;
+        cfg.require_recurrent_snapshot = true;
+        cfg.snapshot_ops.has_snapshot = [&](PrefixHash h) { return live_snapshots.contains(h); };
+        cfg.snapshot_ops.on_evicted = [&](PrefixHash h) {
+            evicted_hashes.push_back(h);
+            live_snapshots.erase(h);
+        };
+
+        PrefixCache cache(cfg, nullptr, &global_arena);
+
+        const std::vector<int32_t> prompt = make_token_seq(300, 12000);
+        SequenceKvState seq{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq, 0, 256), WARP_OK);
+
+        std::array<PrefixHash, 4U> super_hashes{};
+        for (int i = 0; i < 4; ++i) {
+            const int upto = (i + 1) * 64;
+            PublishedPrefixInfo pub{};
+            ASSERT_EQ(cache.publish_prefix_blocks(seq, prompt, upto, {}, &pub), WARP_OK);
+            ASSERT_TRUE(pub.valid);
+            EXPECT_EQ(pub.published_tokens, upto);
+            super_hashes[static_cast<size_t>(i)] = pub.hash;
+        }
+        cache.release_sequence(seq);
+        EXPECT_EQ(cache.stats().global_cached_groups, 4U);
+
+        // Only snapshots for 64 and 128 tokens are resident -> MUST back off from 256 to 128!
+        live_snapshots.insert(super_hashes[0]);
+        live_snapshots.insert(super_hashes[1]);
+        SequenceKvState seq_partial{};
+        EXPECT_EQ(cache.lookup_and_pin(prompt, seq_partial), 128);
+        ASSERT_TRUE(seq_partial.matched_prefix_hash.has_value());
+        EXPECT_EQ(*seq_partial.matched_prefix_hash, super_hashes[1]);
+        cache.release_sequence(seq_partial);
+
+        // Red control: if ALL recurrent snapshots are missing, KV blocks MUST NOT produce a hit.
+        live_snapshots.clear();
+        SequenceKvState seq_none{};
+        EXPECT_EQ(cache.lookup_and_pin(prompt, seq_none), 0);
+        EXPECT_FALSE(seq_none.matched_prefix_hash.has_value());
+        cache.release_sequence(seq_none);
+
+        // Eviction callbacks fire deterministically on evict_one_global() and clear().
+        for (const PrefixHash& h : super_hashes) {
+            live_snapshots.insert(h);
+        }
+        ASSERT_TRUE(cache.evict_one_global());
+        EXPECT_EQ(evicted_hashes.size(), 1U);
+        EXPECT_EQ(live_snapshots.size(), 3U);
+
+        cache.clear();
+        EXPECT_EQ(evicted_hashes.size(), 4U);
+        EXPECT_TRUE(live_snapshots.empty());
         EXPECT_EQ(global_arena.live_blocks(), 0U);
     }
     driver.expect_zero_leaks();

@@ -50,17 +50,17 @@ constexpr int64_t kMaxI32 = static_cast<int64_t>(std::numeric_limits<int32_t>::m
            ((experts.down_scales_offset & 15ULL) == 0ULL);
 }
 
-template <typename DstT>
-[[nodiscard]] warp_status_t run_nvfp4_dispatch_layer(const MoeNvfp4DispatchParams& params,
-                                                     DstT* out, cudaStream_t stream) noexcept {
+[[nodiscard]] warp_status_t run_nvfp4_dispatch_to_slots(const MoeNvfp4DispatchParams& params,
+                                                        __nv_bfloat16*& slot_out_bf16_out,
+                                                        cudaStream_t stream) noexcept {
     if (params.x_bf16 == nullptr || params.topk_indices == nullptr ||
-        params.topk_weights == nullptr || out == nullptr || params.m <= 0LL || params.m > kMaxI32 ||
+        params.topk_weights == nullptr || params.m <= 0LL || params.m > kMaxI32 ||
         !is_valid_moe_geometry(params.geom) || params.geom.codec != WarpCodec::NVFP4_PLANES ||
         !is_valid_moe_activation(params.geom.activation) || params.geom.hidden_size > kMaxI32 ||
         params.geom.intermediate_size > (kMaxI32 / 2LL) ||
         !valid_nvfp4_expert_table(params.experts) || !is_aligned(params.x_bf16, 16U) ||
         !is_aligned(params.topk_indices, alignof(int32_t)) ||
-        !is_aligned(params.topk_weights, alignof(float)) || !is_aligned(out, alignof(DstT)) ||
+        !is_aligned(params.topk_weights, alignof(float)) ||
         !std::isfinite(params.fixed_mid_global_scale) || params.fixed_mid_global_scale < 0.0F ||
         !std::isfinite(params.fixed_input_global_scale) || params.fixed_input_global_scale < 0.0F) {
         return WARP_ERR_INVALID_ARG;
@@ -132,6 +132,25 @@ template <typename DstT>
         }
     }
 
+    slot_out_bf16_out = slot_out_bf16;
+    return WARP_OK;
+}
+
+template <typename DstT>
+[[nodiscard]] warp_status_t run_nvfp4_dispatch_layer(const MoeNvfp4DispatchParams& params,
+                                                     DstT* out, cudaStream_t stream) noexcept {
+    if (out == nullptr || !is_aligned(out, alignof(DstT))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    __nv_bfloat16* slot_out_bf16 = nullptr;
+    if (const warp_status_t st = run_nvfp4_dispatch_to_slots(params, slot_out_bf16, stream);
+        st != WARP_OK) {
+        return st;
+    }
+
+    const auto* expert_ptrs_void =
+        reinterpret_cast<const void* const*>(params.experts.d_expert_ptrs);
     if constexpr (std::is_same_v<DstT, float>) {
         return moe_weighted_finalize_f32(slot_out_bf16, params.topk_indices, params.topk_weights,
                                          params.experts.d_expert_slot, expert_ptrs_void, out,
@@ -162,6 +181,22 @@ warp_status_t moe_nvfp4_dispatch_layer_f32(const MoeNvfp4DispatchParams& params,
 warp_status_t moe_nvfp4_dispatch_layer_bf16(const MoeNvfp4DispatchParams& params,
                                             __nv_bfloat16* out_bf16, cudaStream_t stream) noexcept {
     return run_nvfp4_dispatch_layer<__nv_bfloat16>(params, out_bf16, stream);
+}
+
+warp_status_t moe_nvfp4_dispatch_slots_bf16(const MoeNvfp4DispatchParams& params,
+                                            __nv_bfloat16** slot_out_bf16_out,
+                                            cudaStream_t stream) noexcept {
+    if (slot_out_bf16_out == nullptr || params.d_pinned_cold_worklist != nullptr ||
+        params.ev_cold_worklist_ready != nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    __nv_bfloat16* slot_out_bf16 = nullptr;
+    if (const warp_status_t st = run_nvfp4_dispatch_to_slots(params, slot_out_bf16, stream);
+        st != WARP_OK) {
+        return st;
+    }
+    *slot_out_bf16_out = slot_out_bf16;
+    return WARP_OK;
 }
 
 } // namespace warp::kernels

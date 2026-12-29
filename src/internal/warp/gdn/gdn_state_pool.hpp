@@ -39,6 +39,7 @@ struct GdnPoolState {
     size_t usable_pages = 0U;
     size_t mapped_pages = 0U;
     bool arena_poisoned = false;
+    bool parked = false;
     warp_status_t arena_poison_status = WARP_OK;
     GdnStatePoolConfig cfg{};
     GdnLayerGeometry geom{};
@@ -81,6 +82,8 @@ class GdnStatePool {
     [[nodiscard]] VmmOutcome<int> acquire_slot();
     [[nodiscard]] warp_status_t release_slot(int slot_id) noexcept;
     [[nodiscard]] warp_status_t resize_slots(int new_active_slots);
+    [[nodiscard]] warp_status_t park_all();
+    [[nodiscard]] warp_status_t unpark_all();
 
     void reset() noexcept;
 
@@ -101,6 +104,7 @@ class GdnStatePool {
     [[nodiscard]] GdnStatePoolMetrics metrics() const noexcept;
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+    [[nodiscard]] bool is_parked() const noexcept;
     [[nodiscard]] bool is_poisoned() const noexcept;
     [[nodiscard]] warp_status_t poison_status() const noexcept;
     [[nodiscard]] GdnConfig config() const noexcept;

@@ -924,7 +924,10 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
                                                      stream),
                   WARP_OK);
         ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-        ASSERT_EQ(pair.backend->on_slots_committed(1, stream), WARP_OK);
+        const std::array<scheduler::SlotCommitDesc, 1U> commit_one = {
+            scheduler::SlotCommitDesc{.committed_tokens = 1},
+        };
+        ASSERT_EQ(pair.backend->on_slots_committed(commit_one, stream), WARP_OK);
         set_moe_trace_hooks(*pair.backend, nullptr);
 
         const std::vector<uint16_t> got_fn_opt = download_device(
@@ -1119,8 +1122,11 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
         }),
                   WARP_OK);
         EXPECT_FALSE(gen_tokens.empty());
-        ASSERT_EQ(pair.backend->on_slots_committed(1, runtime->compute_stream()), WARP_OK);
-        ASSERT_EQ(pair.backend->on_slots_committed(1, runtime->compute_stream()), WARP_OK);
+        const std::array<scheduler::SlotCommitDesc, 1U> commit_one = {
+            scheduler::SlotCommitDesc{.committed_tokens = 1},
+        };
+        ASSERT_EQ(pair.backend->on_slots_committed(commit_one, runtime->compute_stream()), WARP_OK);
+        ASSERT_EQ(pair.backend->on_slots_committed(commit_one, runtime->compute_stream()), WARP_OK);
     }
 
     // 5) Mandatory runtime negative / red-control checks.
@@ -1326,7 +1332,7 @@ TEST(Gemma4_26bRunnerGpuTest, HybridEagerDecodeThroughputAndDeterminism) {
 
     // Fixed-residency EagerOvlE2 decode determinism (--repeat 2 bit-exact with zero promotions).
     ASSERT_EQ(cudaStreamSynchronize(pair.backend->weights().moe().copy_stream), cudaSuccess);
-    ASSERT_EQ(pair.backend->on_slots_committed(0, runtime->compute_stream()), WARP_OK);
+    ASSERT_EQ(pair.backend->on_slots_committed({}, runtime->compute_stream()), WARP_OK);
     const std::vector<int32_t> slot_table_before = pair.backend->moe_arena()->snapshot_slot_table();
     ForcedScoreResult r1{};
     ForcedScoreResult r2{};

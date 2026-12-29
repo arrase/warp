@@ -42,16 +42,17 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(size_of::<sys::warp_event_t>(), 64);
     assert_eq!(align_of::<sys::warp_event_t>(), 64);
     assert_eq!(size_of::<sys::warp_format_header_info_t>(), 64);
-    assert_eq!(size_of::<sys::warp_feasibility_t>(), 208);
+    assert_eq!(size_of::<sys::warp_feasibility_t>(), 216);
     assert_eq!(align_of::<sys::warp_feasibility_t>(), 8);
     assert_eq!(size_of::<sys::warp_model_config_t>(), 80);
     assert_eq!(align_of::<sys::warp_model_config_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 328);
+    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 336);
     assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
     assert_eq!(size_of::<sys::warp_model_info_t>(), 392);
     assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
-    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 480);
+    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 520);
     assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
+    assert_eq!(sys::WARP_REASONING_EFFORT_XHIGH as u32, 4);
     assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 224);
     assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
     assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 168);
@@ -146,6 +147,10 @@ fn c_abi_status_messages_and_event_layout() {
     );
     assert_eq!(offset_of!(sys::warp_feasibility_t, reserved_ple), 196);
     assert_eq!(offset_of!(sys::warp_feasibility_t, host_ple_bytes), 200);
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_t, vram_gdn_slot_bytes),
+        208
+    );
     assert_eq!(offset_of!(sys::warp_model_config_t, target_residency), 40);
     assert_eq!(offset_of!(sys::warp_model_config_t, kv_codec), 44);
     assert_eq!(offset_of!(sys::warp_model_config_t, speculative), 48);
@@ -163,32 +168,32 @@ fn c_abi_status_messages_and_event_layout() {
         40
     );
     assert_eq!(offset_of!(sys::warp_model_load_result_t, feasibility), 64);
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, vision_mode), 272);
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, audio_mode), 276);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, vision_mode), 280);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, audio_mode), 284);
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, vram_vision_bytes),
-        280
-    );
-    assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, pinned_vision_bytes),
         288
     );
     assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, vram_audio_bytes),
+        offset_of!(sys::warp_model_load_result_t, pinned_vision_bytes),
         296
     );
     assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, pinned_audio_bytes),
+        offset_of!(sys::warp_model_load_result_t, vram_audio_bytes),
         304
     );
     assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, ple_placement),
+        offset_of!(sys::warp_model_load_result_t, pinned_audio_bytes),
         312
     );
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, reserved_ple), 316);
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, ple_placement),
+        320
+    );
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, reserved_ple), 324);
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, host_ple_bytes),
-        320
+        328
     );
     assert_eq!(offset_of!(sys::warp_model_info_t, is_mlocked), 196);
     assert_eq!(offset_of!(sys::warp_model_info_t, vram_weights_bytes), 200);
@@ -299,6 +304,26 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(
         offset_of!(sys::warp_engine_metrics_t, green_ctx_backfill_sms),
         472
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, gdn_snapshots_evacuated_total),
+        480
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, gdn_snapshots_restored_total),
+        488
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, gdn_snapshots_live),
+        496
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, gdn_snapshots_evicted_total),
+        504
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, gdn_snapshots_pinned_bytes),
+        512
     );
     assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, vram_weights_bytes),

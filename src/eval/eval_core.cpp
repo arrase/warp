@@ -1096,6 +1096,8 @@ template <typename FloatT, typename BitsT>
         return static_cast<uint32_t>(WARP_REASONING_EFFORT_MEDIUM);
     case High:
         return static_cast<uint32_t>(WARP_REASONING_EFFORT_HIGH);
+    case XHigh:
+        return static_cast<uint32_t>(WARP_REASONING_EFFORT_XHIGH);
     case Default:
         return static_cast<uint32_t>(WARP_REASONING_EFFORT_NONE);
     }
@@ -2553,6 +2555,8 @@ std::string_view reasoning_effort_name(warp::sampling::ReasoningEffort effort) n
         return "medium";
     case High:
         return "high";
+    case XHigh:
+        return "xhigh";
     }
     return "default";
 }
@@ -2571,6 +2575,9 @@ parse_reasoning_effort(std::string_view text) noexcept {
     }
     if (text == "high") {
         return High;
+    }
+    if (text == "xhigh") {
+        return XHigh;
     }
     return std::nullopt;
 }
@@ -2663,7 +2670,7 @@ std::string_view eval_cli_usage() noexcept {
            "  --top-logprobs <N>             Top logprobs per step, 0..20 (default: 0)\n"
            "  --enable-thinking              Enable reasoning channel control (default)\n"
            "  --no-thinking                  Disable reasoning channel\n"
-           "  --reasoning-effort <level>     default | low | medium | high\n"
+           "  --reasoning-effort <level>     default | low | medium | high | xhigh\n"
            "  --reasoning-budget <N>         Explicit reasoning token budget (default: 0)\n"
            "  --answer-room <N>              Reserved tokens for final answer (default: 0)\n"
            "  --soft-stop <N>                Soft-stop window tokens (default: 0)\n"

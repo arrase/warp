@@ -1083,6 +1083,16 @@ struct ModelKvGeometry {
     };
 }
 
+[[nodiscard]] uint64_t compute_gdn_slot_vram_bytes(const ModelFootprintSpec& spec) noexcept {
+    if (!spec.has_gdn_state()) {
+        return 0ULL;
+    }
+    const gdn::GdnConfig gdn_cfg = make_gdn_config(spec);
+    return static_cast<uint64_t>(
+               gdn::gdn_slot_vmm_pages(static_cast<int>(spec.gdn.layers), gdn_cfg)) *
+           kVmmPageBytes;
+}
+
 struct PersistentAndStagingSizes {
     uint64_t persistent_scratch_bytes = 0ULL;
     uint64_t pinned_staging_bytes = 0ULL;
@@ -1794,6 +1804,7 @@ make_policy_infeasible(const ModelFootprintSpec& spec, const BudgetSnapshot& bud
     out.vram_weights_bytes = spec.effective_vram_weights_bytes(req.flags);
     out.vram_runtime_overhead_bytes = budget.vram_reserved_runtime_overhead_bytes;
     out.vram_available_bytes = avail.vram_avail_with_park;
+    out.vram_gdn_slot_bytes = compute_gdn_slot_vram_bytes(spec);
     out.pinned_ram_bytes = spec.effective_pinned_embed_bytes(req.flags);
     out.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(out.pinned_ram_bytes);
     out.pinned_driver_ram_overhead_bytes = pinned_driver_ram_overhead_bytes(out.pinned_ram_bytes);
@@ -2427,6 +2438,7 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     out.recommended_residency = static_cast<uint32_t>(req.target_residency);
     out.vram_runtime_overhead_bytes = budget.vram_reserved_runtime_overhead_bytes;
     out.vram_available_bytes = avail.vram_avail_with_park;
+    out.vram_gdn_slot_bytes = compute_gdn_slot_vram_bytes(spec);
 
     if (req.target_residency == WARP_RESIDENCY_UNLOADED) {
         out.feasible = 1U;

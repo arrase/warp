@@ -46,6 +46,7 @@ enum class ReasoningEffort : uint8_t {
     Low = 1U,
     Medium = 2U,
     High = 3U,
+    XHigh = 4U,
 };
 
 enum class ReasoningPhase : uint8_t {
