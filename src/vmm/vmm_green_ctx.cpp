@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <string>
 #include <utility>
 #include <vector>
@@ -275,9 +276,9 @@ GreenCtxPartition::~GreenCtxPartition() noexcept {
     // (per cuda.h contract: cuGreenCtxDestroy does not destroy user-created streams).
     {
         const NoexceptMutexLock lock(mu_);
-        for (auto it = owned_streams_.rbegin(); it != owned_streams_.rend(); ++it) {
-            if (*it != nullptr) {
-                (void)ops_.stream_destroy(ops_.ctx, *it);
+        for (VmmStreamHandle stream : std::views::reverse(owned_streams_)) {
+            if (stream != nullptr) {
+                (void)ops_.stream_destroy(ops_.ctx, stream);
             }
         }
         owned_streams_.clear();
@@ -325,7 +326,7 @@ warp_status_t GreenCtxPartition::destroy_stream(VmmStreamHandle stream) noexcept
         return WARP_ERR_INVALID_ARG;
     }
     const NoexceptMutexLock lock(mu_);
-    const auto it = std::find(owned_streams_.begin(), owned_streams_.end(), stream);
+    const auto it = std::ranges::find(owned_streams_, stream);
     if (it == owned_streams_.end()) {
         return WARP_ERR_INVALID_ARG;
     }

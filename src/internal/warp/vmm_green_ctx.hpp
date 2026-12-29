@@ -31,6 +31,7 @@ struct GreenCtxResourceDescHandle;
 using GreenCtxHandle = GreenCtxOpaqueHandle*;
 using GreenCtxResourceDesc = GreenCtxResourceDescHandle*;
 
+// NOLINTNEXTLINE(performance-enum-size) -- binary ABI mirror of 4-byte CUDA CUdevResourceType
 enum class GreenCtxResourceType : uint32_t {
     Invalid = 0U,
     Sm = 1U,
@@ -38,6 +39,7 @@ enum class GreenCtxResourceType : uint32_t {
     Workqueue = 10000U,
 };
 
+// NOLINTNEXTLINE(performance-enum-size) -- binary ABI mirror of 4-byte CUDA CUdevWorkqueueConfigScope
 enum class GreenCtxWorkqueueScope : uint32_t {
     DeviceCtx = 0U,
     GreenCtxBalanced = 1U,
@@ -74,7 +76,7 @@ struct GreenCtxDevResource {
         GreenCtxWorkqueueConfigResource wq_config;
         std::array<uint8_t, 40U> raw_bytes;
         constexpr Payload() noexcept : raw_bytes{} {}
-    } payload{};
+    } payload;
     GreenCtxDevResource* next_resource = nullptr;
 };
 

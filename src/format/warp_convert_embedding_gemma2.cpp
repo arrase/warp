@@ -634,12 +634,11 @@ parse_vision_config(const nlohmann::json& hf_config, const nlohmann::json& vis_c
     }
     out.num_kv_heads = out.num_heads;
     if (const auto kv_it = vis_cfg.find("num_key_value_heads");
-        kv_it != vis_cfg.end() && !kv_it->is_null()) {
-        if (!read_pos_u32(vis_cfg, "num_key_value_heads", out.num_kv_heads) ||
-            out.num_kv_heads != out.num_heads) {
-            return Result<EmbeddingGemma2VisionConfig>::failure(
-                "vision_config.num_key_value_heads must equal num_attention_heads");
-        }
+        kv_it != vis_cfg.end() && !kv_it->is_null() &&
+        (!read_pos_u32(vis_cfg, "num_key_value_heads", out.num_kv_heads) ||
+         out.num_kv_heads != out.num_heads)) {
+        return Result<EmbeddingGemma2VisionConfig>::failure(
+            "vision_config.num_key_value_heads must equal num_attention_heads");
     }
     if (const auto pos_it = vis_cfg.find("position_embedding_size");
         pos_it != vis_cfg.end() && !pos_it->is_null() &&
@@ -1467,6 +1466,8 @@ plan_optional_audio(const SafetensorsCheckpoint& ckpt, std::string_view src_root
         max_layer_bytes = std::max(max_layer_bytes, layer_size);
     }
 
+    nlohmann::json subsampling_channels =
+        nlohmann::json::array({acfg.subsampling_c0, acfg.subsampling_c1});
     aud.audio_meta = nlohmann::json{
         {"kind", "mel128"},
         {"num_layers", acfg.num_layers},
@@ -1477,8 +1478,7 @@ plan_optional_audio(const SafetensorsCheckpoint& ckpt, std::string_view src_root
         {"output_proj_dims", acfg.output_proj_dims},
         {"audio_out_dim", acfg.audio_out_dim},
         {"conv_kernel_size", acfg.conv_kernel_size},
-        {"subsampling_conv_channels",
-         nlohmann::json::array({acfg.subsampling_c0, acfg.subsampling_c1})},
+        {"subsampling_conv_channels", std::move(subsampling_channels)},
         {"attention_chunk_size", acfg.attention_chunk_size},
         {"attention_context_left", acfg.attention_context_left},
         {"attention_context_right", acfg.attention_context_right},

@@ -1074,12 +1074,11 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
 
     uint64_t pos_emb_size = 0ULL;
     if (const auto pos_it = vc.find("position_embedding_size");
-        pos_it != vc.end() && !pos_it->is_null()) {
-        if (!parse_u64(*pos_it, pos_emb_size) || pos_emb_size == 0ULL) {
-            errors.emplace_back(
-                "meta section vision_config.position_embedding_size must be a positive integer");
-            return;
-        }
+        pos_it != vc.end() && !pos_it->is_null() &&
+        (!parse_u64(*pos_it, pos_emb_size) || pos_emb_size == 0ULL)) {
+        errors.emplace_back(
+            "meta section vision_config.position_embedding_size must be a positive integer");
+        return;
     }
 
     uint64_t num_layers = 0ULL;

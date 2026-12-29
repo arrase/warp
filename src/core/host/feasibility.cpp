@@ -727,9 +727,13 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprint
     if (spec.stateless_readout && (spec.gdn.layers > 0U || spec.kv.global_layers > 0U)) {
         spec.uses_quantized_scales = true;
     }
-    spec.default_max_batch = (spec.pipeline_kind == WARP_PIPELINE_B)
-                                 ? kDefaultPipeBMaxBatch
-                                 : (spec.stateless_readout ? 1U : 4U);
+    if (spec.pipeline_kind == WARP_PIPELINE_B) {
+        spec.default_max_batch = kDefaultPipeBMaxBatch;
+    } else if (spec.stateless_readout) {
+        spec.default_max_batch = 1U;
+    } else {
+        spec.default_max_batch = 4U;
+    }
 
     std::string_view embed_placement = "pinned_ram";
     if (const auto ep_it = meta.find("embed_placement");
@@ -2376,9 +2380,13 @@ inspect_safetensors_dir(const std::filesystem::path& path) {
         spec.pipeline_kind = WARP_PIPELINE_B;
         spec.default_priority = WARP_MODEL_PRIORITY_P0_ULTRA;
     }
-    spec.default_max_batch = (spec.pipeline_kind == WARP_PIPELINE_B)
-                                 ? kDefaultPipeBMaxBatch
-                                 : (spec.stateless_readout ? 1U : 4U);
+    if (spec.pipeline_kind == WARP_PIPELINE_B) {
+        spec.default_max_batch = kDefaultPipeBMaxBatch;
+    } else if (spec.stateless_readout) {
+        spec.default_max_batch = 1U;
+    } else {
+        spec.default_max_batch = 4U;
+    }
 
     SafetensorsSum sum{};
     if (!sum_safetensors_weights(*ckpt_res.value, spec.stateless_readout, sum)) {

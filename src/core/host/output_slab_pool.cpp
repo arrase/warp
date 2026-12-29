@@ -160,7 +160,8 @@ bool OutputSlabPool::owns_handle(uint64_t handle) const noexcept {
     }
     const DecodedHandle decoded = decode_handle(handle);
     return decoded.class_id >= class_id_base_ &&
-           static_cast<uint32_t>(decoded.class_id - class_id_base_) < class_count_;
+           (static_cast<uint32_t>(decoded.class_id) - static_cast<uint32_t>(class_id_base_)) <
+               class_count_;
 }
 
 warp_status_t OutputSlabPool::release(uint64_t handle) noexcept {

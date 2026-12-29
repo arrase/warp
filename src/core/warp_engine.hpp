@@ -531,7 +531,7 @@ class WarpEngine {
 
         if constexpr (std::is_void_v<Ret>) {
             auto task = std::make_shared<SafePointTask>();
-            task->fn = [&]() { fn(); };
+            task->fn = [&] { fn(); };
             std::future<void> fut = task->done.get_future();
             {
                 const std::scoped_lock lk(safe_point_mu_);
@@ -548,7 +548,7 @@ class WarpEngine {
         } else {
             std::optional<Ret> result;
             auto task = std::make_shared<SafePointTask>();
-            task->fn = [&]() { result.emplace(fn()); };
+            task->fn = [&] { result.emplace(fn()); };
             std::future<void> fut = task->done.get_future();
             {
                 const std::scoped_lock lk(safe_point_mu_);
@@ -618,7 +618,7 @@ class WarpEngine {
     std::deque<std::shared_ptr<SafePointTask>> safe_point_queue_;
     std::atomic<bool> safe_point_pending_{false};
     std::atomic<bool> worker_a_alive_{false};
-    std::thread::id worker_a_thread_id_{};
+    std::thread::id worker_a_thread_id_;
 
     detail::LoadedModelMap models_;
     detail::LoadedModelMap models_b_;

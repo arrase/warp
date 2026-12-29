@@ -288,7 +288,7 @@ class _FakeProcessor:
         self.bad_patch_count = False
 
     def _encode_image(self, images: _FakePilImage, out: dict[str, _Eg2Tensor]) -> int:
-        h, w = images.arr.shape[:2]
+        h, w = int(images.arr.shape[0]), int(images.arr.shape[1])
         ph, pw = h // VISION_PATCH_SIZE, w // VISION_PATCH_SIZE
         n_patches = ph * pw
         img_soft = n_patches // (VISION_POOLING_KERNEL * VISION_POOLING_KERNEL)

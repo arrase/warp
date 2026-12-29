@@ -560,10 +560,12 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.embedding_dim.store(entry.embedding_dim);
     const bool is_gen = (entry.kind == Generate && entry.chat_facade != nullptr);
     const bool is_embed = (entry.kind == Embed && entry.embed_facade != nullptr);
-    const uint32_t hidden_sz =
-        (is_gen && entry.chat_facade->model_info().hidden_size > 0)
-            ? static_cast<uint32_t>(entry.chat_facade->model_info().hidden_size)
-            : (is_embed ? entry.embed_facade->spec().hidden_size : entry.spec.hidden_size);
+    uint32_t hidden_sz = entry.spec.hidden_size;
+    if (is_gen && entry.chat_facade->model_info().hidden_size > 0) {
+        hidden_sz = static_cast<uint32_t>(entry.chat_facade->model_info().hidden_size);
+    } else if (is_embed) {
+        hidden_sz = entry.embed_facade->spec().hidden_size;
+    }
     rec.hidden_size.store(hidden_sz);
     if (is_gen) {
         const scheduler::MediaCapabilities media_caps = entry.chat_facade->media_capabilities();
@@ -2639,7 +2641,7 @@ struct ModelLifecycleOps {
         WarpEngine* const engine = &eng;
         const std::string model_id = stored.model_id;
         auto with_moe = [engine, model_id](auto&& fn, auto fallback) {
-            return engine->run_on_worker_a_safepoint([engine, &model_id, &fn, &fallback]() {
+            return engine->run_on_worker_a_safepoint([engine, &model_id, &fn, &fallback] {
                 const auto it = engine->models_.find(model_id);
                 if (it == engine->models_.end() || it->second.chat_facade == nullptr) {
                     return fallback;
@@ -2688,7 +2690,7 @@ struct ModelLifecycleOps {
         WarpEngine* const engine = &eng;
         const std::string model_id = stored.model_id;
         auto with_chat = [engine, model_id](auto&& fn, auto fallback) {
-            return engine->run_on_worker_a_safepoint([engine, &model_id, &fn, &fallback]() {
+            return engine->run_on_worker_a_safepoint([engine, &model_id, &fn, &fallback] {
                 const auto it = engine->models_.find(model_id);
                 if (it == engine->models_.end() || it->second.chat_facade == nullptr) {
                     return fallback;
@@ -3795,7 +3797,7 @@ struct PipeBModelLifecycleOps {
         const uint32_t prev_active =
             eng.pipe_b_active_models_.exchange(active_models, std::memory_order_acq_rel);
         if ((prev_active == 0U) != (active_models == 0U)) {
-            eng.run_on_worker_a_safepoint([this]() {
+            eng.run_on_worker_a_safepoint([this] {
                 for (auto& [id, entry] : eng.models_) {
                     (void)id;
                     if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
@@ -3913,7 +3915,7 @@ struct PipeBModelLifecycleOps {
         }
         if (!pipe_a_plan.victims_to_unload.empty() || !pipe_a_plan.victims_to_park.empty()) {
             return eng.run_on_worker_a_safepoint(
-                [&]() { return ModelLifecycleOps{eng}.execute_parking_plan_once(pipe_a_plan); });
+                [&] { return ModelLifecycleOps{eng}.execute_parking_plan_once(pipe_a_plan); });
         }
         return true;
     }
@@ -4349,10 +4351,9 @@ struct EngineWorkerB {
     }
 
     void release_pipe_b_pending(bool& counted_flag) noexcept {
-        if (std::exchange(counted_flag, false)) {
-            if (eng.pipe_b_pending_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
-                eng.notify_pipe_b_yield_waiters();
-            }
+        if (std::exchange(counted_flag, false) &&
+            eng.pipe_b_pending_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+            eng.notify_pipe_b_yield_waiters();
         }
     }
 
@@ -4865,9 +4866,8 @@ struct EngineWorker {
             engine->config_.model_loader = [raw_eng](const warp_model_config_t& mcfg,
                                                      const scheduler::SchedulerConfig& sched_cfg,
                                                      const warp_prober_result_t& probe) {
-                return default_model_loader(
-                    mcfg, sched_cfg, probe, *raw_eng->pipe_a_runtime_,
-                    [raw_eng]() { return raw_eng->ensure_pipe_b_runtime(); });
+                return default_model_loader(mcfg, sched_cfg, probe, *raw_eng->pipe_a_runtime_,
+                                            [raw_eng] { return raw_eng->ensure_pipe_b_runtime(); });
             };
         }
 
@@ -6722,10 +6722,8 @@ WarpEngine::commit_submitted_item_locked(const warp_request_t& req, SubmitItem& 
 
     auto rollback_commit = [this, lease, multimodal_holder, req_id = req.request_id,
                             count_pending_now] {
-        if (count_pending_now) {
-            if (pipe_b_pending_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
-                notify_pipe_b_yield_waiters();
-            }
+        if (count_pending_now && pipe_b_pending_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+            notify_pipe_b_yield_waiters();
         }
         if (multimodal_holder != nullptr) {
             multimodal_holder->store(kInvalidHandle);
@@ -7001,7 +6999,7 @@ warp_status_t WarpEngine::cache_clear(const char* model_id) {
     ControlCommand cmd = ControlCommand::make_cache_clear(
         (model_id != nullptr) ? std::string(model_id) : std::string{}, std::move(promise));
 
-    const bool route_to_pipe_b = (model_id != nullptr) && [&]() {
+    const bool route_to_pipe_b = (model_id != nullptr) && [&] {
         const auto rec = lookup_admission_record(model_id);
         return rec != nullptr && rec->kind == ModelKind::Embed;
     }();

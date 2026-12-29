@@ -743,7 +743,7 @@ TEST(AttnCoreTest, NonPagedConfigAndCuSeqlensValidation) {
         cfg.head_dim = bad_hd;
         EXPECT_EQ(validate_attn_nonpaged_config(cfg), WARP_ERR_INVALID_ARG);
     }
-    for (const std::pair<int, int> bad_heads :
+    for (const auto& bad_heads :
          std::array<std::pair<int, int>, 5U>{{{0, 4}, {16, 0}, {16, 3}, {17, 1}, {32, 1}}}) {
         AttnNonPagedConfig cfg = base;
         cfg.n_head = bad_heads.first;
