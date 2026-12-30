@@ -499,8 +499,11 @@ verify_extra_special_tokens(const nlohmann::json& tok_cfg,
         return {*fenced_nl};
     }
     const std::optional<int32_t> nl_tok = vocab.find_token_id("\n");
-    const std::optional<int32_t> fence_tok = vocab.find_token_id("```");
-    if (nl_tok.has_value() && fence_tok.has_value()) {
+    if (!nl_tok.has_value()) {
+        return {};
+    }
+    if (const std::optional<int32_t> fence_tok = vocab.find_token_id("```");
+        fence_tok.has_value()) {
         return {*nl_tok, *fence_tok, *nl_tok};
     }
     return {};

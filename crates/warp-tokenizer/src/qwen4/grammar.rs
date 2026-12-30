@@ -185,11 +185,13 @@ pub fn translate_tools_to_lark_with_ids(
                 r#"<[{tool_call_open_id}]> {fn_open} {body_expr} "</function>\n" <[{tool_call_close_id}]>"#
             )
         };
-        builder.push_rule(rule_name.clone(), rule_rhs);
+        builder.writer.push_rule(rule_name.clone(), rule_rhs);
         call_rules.push(rule_name);
     }
 
-    Ok(builder.finish_tool_calls(&call_rules, parallel_tool_calls))
+    Ok(builder
+        .writer
+        .finish_tool_calls(&call_rules, parallel_tool_calls))
 }
 
 struct ParamExpr {
@@ -214,29 +216,12 @@ impl XmlLarkBuilder {
         }
     }
 
-    fn alloc_id(&mut self) -> usize {
-        self.writer.alloc_id()
-    }
-
-    fn push_rule(&mut self, name: String, rhs: String) {
-        self.writer.push_rule(name, rhs);
-    }
-
-    fn push_terminal(&mut self, name: String, rhs: String) {
-        self.writer.push_terminal(name, rhs);
-    }
-
-    fn finish_tool_calls(self, call_rules: &[String], parallel_tool_calls: bool) -> String {
-        self.writer
-            .finish_tool_calls(call_rules, parallel_tool_calls)
-    }
-
     fn ensure_xml_str_body(&mut self) -> &'static str {
         if !self.has_xml_str_body {
             self.has_xml_str_body = true;
             // Matches any valid UTF-8 text (including empty string, multiline code, and
             // indentation) that does not contain the closing `</parameter>` delimiter.
-            self.push_terminal(
+            self.writer.push_terminal(
                 "XML_STR_BODY".to_owned(),
                 r#"/(?s:.*)/ & ~(/(?s:.*)/ "</parameter>" /(?s:.*)/)"#.to_owned(),
             );
@@ -248,7 +233,7 @@ impl XmlLarkBuilder {
         if !self.has_xml_str_param {
             self.has_xml_str_param = true;
             let base = self.ensure_xml_str_body();
-            self.push_rule(
+            self.writer.push_rule(
                 r#"xml_str_param[suffix="\n</parameter>\n"]"#.to_owned(),
                 base.to_owned(),
             );
@@ -266,7 +251,7 @@ impl XmlLarkBuilder {
     fn ensure_xml_param_name(&mut self) -> &'static str {
         if !self.has_xml_param_name {
             self.has_xml_param_name = true;
-            self.push_terminal(
+            self.writer.push_terminal(
                 "XML_PARAM_NAME".to_owned(),
                 "/[A-Za-z_][A-Za-z0-9_.-]*/".to_owned(),
             );
@@ -302,10 +287,10 @@ impl XmlLarkBuilder {
         if let Some(extra) = resolve_extra_param_schema(obj, no_declared_keys)? {
             let extra_val = self.compile_param_value(&extra, obj)?;
             let name_t = self.ensure_xml_param_name();
-            let extra_rule = format!("extra_param_{}", self.alloc_id());
+            let extra_rule = format!("extra_param_{}", self.writer.alloc_id());
             let open_prefix = format!(r#""<parameter=" {name_t} ">\n""#);
             let extra_rhs = format_xml_param_expr(&open_prefix, &extra_val);
-            self.push_rule(extra_rule.clone(), extra_rhs);
+            self.writer.push_rule(extra_rule.clone(), extra_rhs);
             parts.push(format!("{extra_rule}*"));
         }
 
@@ -398,8 +383,9 @@ impl XmlLarkBuilder {
             }
         }
         let json_spec = canonical_json_string(&serde_json::Value::Object(effective))?;
-        let rule = format!("json_param_{}", self.alloc_id());
-        self.push_rule(rule.clone(), format!("%json {json_spec}"));
+        let rule = format!("json_param_{}", self.writer.alloc_id());
+        self.writer
+            .push_rule(rule.clone(), format!("%json {json_spec}"));
         Ok(ParamExpr {
             expr: rule,
             includes_close_tag: false,
@@ -435,22 +421,25 @@ impl XmlLarkBuilder {
                 includes_close_tag: false,
             }),
             (false, false) => {
-                let id = self.alloc_id();
+                let id = self.writer.alloc_id();
                 let term = format!("XML_ENUM_{id}");
                 let rule = format!("xml_enum_{id}");
-                self.push_terminal(term.clone(), non_empty.join(" | "));
-                self.push_rule(format!(r#"{rule}[suffix="\n</parameter>\n"]"#), term);
+                self.writer
+                    .push_terminal(term.clone(), non_empty.join(" | "));
+                self.writer
+                    .push_rule(format!(r#"{rule}[suffix="\n</parameter>\n"]"#), term);
                 Ok(ParamExpr {
                     expr: rule,
                     includes_close_tag: true,
                 })
             }
             (true, false) => {
-                let id = self.alloc_id();
+                let id = self.writer.alloc_id();
                 let term = format!("XML_ENUM_{id}");
                 let rule = format!("xml_enum_{id}");
-                self.push_terminal(term.clone(), non_empty.join(" | "));
-                self.push_rule(
+                self.writer
+                    .push_terminal(term.clone(), non_empty.join(" | "));
+                self.writer.push_rule(
                     format!(r#"{rule}[suffix="\n</parameter>\n"]"#),
                     format!(r#""" | {term}"#),
                 );
@@ -494,16 +483,17 @@ impl XmlLarkBuilder {
             (None, None) => unreachable!("handled above"),
         };
 
-        let id = self.alloc_id();
+        let id = self.writer.alloc_id();
         let term = format!("XML_STR_{id}");
         let term_rhs = if nullable {
             format!(r#"({conj}) | "null""#)
         } else {
             conj
         };
-        self.push_terminal(term.clone(), term_rhs);
+        self.writer.push_terminal(term.clone(), term_rhs);
         let rule = format!("xml_str_param_{id}");
-        self.push_rule(format!(r#"{rule}[suffix="\n</parameter>\n"]"#), term);
+        self.writer
+            .push_rule(format!(r#"{rule}[suffix="\n</parameter>\n"]"#), term);
         Ok(ParamExpr {
             expr: rule,
             includes_close_tag: true,
