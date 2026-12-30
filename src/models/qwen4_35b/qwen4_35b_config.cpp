@@ -406,19 +406,21 @@ build_added_tokens_map(const nlohmann::json& tok_cfg, int32_t vocab_size,
 [[nodiscard]] Result<bool>
 populate_required_special_tokens(const std::unordered_map<std::string_view, int32_t>& content_to_id,
                                  Qwen4SpecialTokens& specials) {
-    const std::array<std::pair<std::string_view, int32_t*>, 11U> required_tokens{{
-        {"<|endoftext|>", &specials.endoftext},
-        {"<|im_start|>", &specials.im_start},
-        {"<|im_end|>", &specials.im_end},
-        {"<|vision_start|>", &specials.vision_start},
-        {"<|vision_end|>", &specials.vision_end},
-        {"<|image_pad|>", &specials.image_pad},
-        {"<|video_pad|>", &specials.video_pad},
-        {"<tool_call>", &specials.tool_call_open},
-        {"</tool_call>", &specials.tool_call_close},
-        {"<think>", &specials.think_open},
-        {"</think>", &specials.think_close},
-    }};
+    const std::array<std::pair<std::string_view, int32_t*>, 11U> required_tokens{
+        {
+            {"<|endoftext|>", &specials.endoftext},
+            {"<|im_start|>", &specials.im_start},
+            {"<|im_end|>", &specials.im_end},
+            {"<|vision_start|>", &specials.vision_start},
+            {"<|vision_end|>", &specials.vision_end},
+            {"<|image_pad|>", &specials.image_pad},
+            {"<|video_pad|>", &specials.video_pad},
+            {"<tool_call>", &specials.tool_call_open},
+            {"</tool_call>", &specials.tool_call_close},
+            {"<think>", &specials.think_open},
+            {"</think>", &specials.think_close},
+        },
+    };
     for (const auto& [token_str, dst] : required_tokens) {
         const auto it = content_to_id.find(token_str);
         if (it == content_to_id.end()) {
@@ -443,12 +445,14 @@ verify_extra_special_tokens(const nlohmann::json& tok_cfg,
             "qwen4 tokenizer_config.extra_special_tokens must be a JSON object");
     }
 
-    const std::array<std::pair<std::string_view, int32_t>, 4U> expected_extras{{
-        {"vision_bos_token", specials.vision_start},
-        {"vision_eos_token", specials.vision_end},
-        {"image_token", specials.image_pad},
-        {"video_token", specials.video_pad},
-    }};
+    const std::array<std::pair<std::string_view, int32_t>, 4U> expected_extras{
+        {
+            {"vision_bos_token", specials.vision_start},
+            {"vision_eos_token", specials.vision_end},
+            {"image_token", specials.image_pad},
+            {"video_token", specials.video_pad},
+        },
+    };
     for (const auto& [key, expected_id] : expected_extras) {
         const auto it = extra_it->find(key);
         if (it == extra_it->end() || it->is_null()) {
@@ -469,12 +473,14 @@ verify_extra_special_tokens(const nlohmann::json& tok_cfg,
 
 [[nodiscard]] Result<bool> verify_hf_special_token_ids(const nlohmann::json& hf_cfg,
                                                        const Qwen4SpecialTokens& specials) {
-    const std::array<std::pair<std::string_view, int32_t>, 4U> expected_ids{{
-        {"vision_start_token_id", specials.vision_start},
-        {"vision_end_token_id", specials.vision_end},
-        {"image_token_id", specials.image_pad},
-        {"video_token_id", specials.video_pad},
-    }};
+    const std::array<std::pair<std::string_view, int32_t>, 4U> expected_ids{
+        {
+            {"vision_start_token_id", specials.vision_start},
+            {"vision_end_token_id", specials.vision_end},
+            {"image_token_id", specials.image_pad},
+            {"video_token_id", specials.video_pad},
+        },
+    };
     for (const auto& [key, expected_id] : expected_ids) {
         if (!hf_cfg.contains(key) || hf_cfg[key].is_null()) {
             continue;
