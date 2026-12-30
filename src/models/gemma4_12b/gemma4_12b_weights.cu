@@ -810,11 +810,11 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         out->d_bidir_spans_ =
             reinterpret_cast<attn::AttnBidirSpan*>(out->d_bidir_spans_scratch_.va());
 
-        auto media_emb_res = VirtualArena::create(
-            rt.reservoir(), rt.quiescer(),
-            VirtualArenaConfig{.virtual_bytes = scheduler::kMediaEmbedArenaVaBytes,
-                               .trailing_guard_pages = 1U,
-                               .internal_guard_pages = {}});
+        auto media_emb_res =
+            VirtualArena::create(rt.reservoir(), rt.quiescer(),
+                                 VirtualArenaConfig{.virtual_bytes = kMediaEmbedArenaVaBytes,
+                                                    .trailing_guard_pages = 1U,
+                                                    .internal_guard_pages = {}});
         if (!media_emb_res.ok()) {
             return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
                 std::format("failed to reserve media_embed_arena: {}", media_emb_res.error));
@@ -945,11 +945,11 @@ warp_status_t Gemma4_12bWeights::load_unified_into_vram(const WarpFile* open_fil
         d_bidir_spans_ = reinterpret_cast<attn::AttnBidirSpan*>(d_bidir_spans_scratch_.va());
     }
     if (!media_embed_arena_.valid()) {
-        auto media_emb_res = VirtualArena::create(
-            rt.reservoir(), rt.quiescer(),
-            VirtualArenaConfig{.virtual_bytes = scheduler::kMediaEmbedArenaVaBytes,
-                               .trailing_guard_pages = 1U,
-                               .internal_guard_pages = {}});
+        auto media_emb_res =
+            VirtualArena::create(rt.reservoir(), rt.quiescer(),
+                                 VirtualArenaConfig{.virtual_bytes = kMediaEmbedArenaVaBytes,
+                                                    .trailing_guard_pages = 1U,
+                                                    .internal_guard_pages = {}});
         if (!media_emb_res.ok()) {
             return WARP_ERR_OUT_OF_MEMORY;
         }

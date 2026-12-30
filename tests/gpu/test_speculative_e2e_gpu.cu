@@ -630,13 +630,18 @@ class DrafterOverlayBackend final : public PipeAModelBackend {
         }
         return overlay_.get();
     }
-    [[nodiscard]] warp_status_t on_slots_committed(int committed_tokens_total,
+    [[nodiscard]] warp_status_t on_slots_committed(std::span<const SlotCommitDesc> commits,
                                                    cudaStream_t stream) noexcept override {
-        return inner_->on_slots_committed(committed_tokens_total, stream);
+        return inner_->on_slots_committed(commits, stream);
     }
-    [[nodiscard]] warp::MoeArena* moe_arena() noexcept override { return inner_->moe_arena(); }
-    void fill_moe_metrics(EngineMetrics& out) const noexcept override {
-        inner_->fill_moe_metrics(out);
+    [[nodiscard]] RecurrentPrefixHooks* recurrent_prefix_hooks() noexcept override {
+        return inner_->recurrent_prefix_hooks();
+    }
+    [[nodiscard]] EngineArenaHandles arena_handles() noexcept override {
+        return inner_->arena_handles();
+    }
+    void fill_backend_metrics(EngineMetrics& out) const noexcept override {
+        inner_->fill_backend_metrics(out);
     }
 
   private:
@@ -1870,7 +1875,7 @@ TEST(SpeculativeE2eGpu, Gemma4_26bHybridElastic70PctSpeculativeE2e) {
     TestEngineBundle bundle = create_26b_spec_engine(*runtime, cfg);
     ASSERT_NE(bundle.scheduler, nullptr);
     const EngineMemorySnapshot mem_snap = bundle.facade->memory_snapshot();
-    EXPECT_NE(bundle.facade->moe_arena(), nullptr);
+    EXPECT_NE(bundle.facade->arena_handles().moe_arena, nullptr);
     EXPECT_GT(mem_snap.vram_moe_bytes, 0ULL);
     EXPECT_GT(mem_snap.moe_hot_experts, 0U);
     EXPECT_EQ(mem_snap.moe_total_experts, 30U * 128U);

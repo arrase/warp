@@ -6,12 +6,14 @@ use std::time::Instant;
 use serde_json::json;
 use warp_ffi::WarpFormatFile;
 use warp_tokenizer::gemma4::{
-    ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, Gemma4GrammarCompiler,
-    Gemma4Template, Gemma4Tokenizer, ImageUrlPart, InputAudioPart, MessageContent, PromptSegment,
-    RenderOptions, ResponseFormat, TOKEN_BOS, TOKEN_CHANNEL_END, TOKEN_CHANNEL_START,
-    TOKEN_NEWLINE, TOKEN_THOUGHT_WORD, TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START, TOKEN_TURN_END,
-    TOKEN_TURN_START, ToolChoice, ToolDefinition, ToolFunctionDefinition,
-    prompt_tokens_open_thought,
+    Gemma4GrammarCompiler, Gemma4Template, Gemma4Tokenizer, RenderOptions, TOKEN_BOS,
+    TOKEN_CHANNEL_END, TOKEN_CHANNEL_START, TOKEN_NEWLINE, TOKEN_THOUGHT_WORD, TOKEN_TOOL_CALL_END,
+    TOKEN_TOOL_CALL_START, TOKEN_TURN_END, TOKEN_TURN_START, prompt_tokens_open_thought,
+};
+use warp_tokenizer::{
+    ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, ImageUrlPart, InputAudioPart,
+    MessageContent, PromptSegment, ResponseFormat, ToolChoice, ToolDefinition,
+    ToolFunctionDefinition,
 };
 
 use common::MatcherStepper;

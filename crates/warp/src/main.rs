@@ -9,7 +9,10 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
-use warp_ffi::{AudioMode, VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
+use warp_ffi::{
+    AudioMode, PlePlacement, VisionMode, WarpEngine, WarpEngineOptions, inspect_model_spec,
+    prober_run, sys,
+};
 use warp_security::{DEFAULT_BIND_IP, DEFAULT_MAX_BODY_BYTES, DEFAULT_PORT, SecurityConfig};
 use warp_server::{
     AppState, DEFAULT_MAX_CONCURRENCY, ModelLoadSpec, ServerRuntimeConfig, WarpRuntime,
@@ -31,6 +34,71 @@ struct Cli {
 enum Command {
     /// Start the OpenAI-compatible HTTP/SSE inference server
     Serve(ServeArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum KvCodecCliMode {
+    Auto,
+    Bf16,
+    Int8,
+    #[value(name = "nvfp4_fwht256", alias = "nvfp4-fwht256")]
+    Nvfp4Fwht256,
+}
+
+impl KvCodecCliMode {
+    const fn to_ffi(self) -> sys::warp_kv_codec_t {
+        match self {
+            Self::Auto => sys::WARP_KV_CODEC_AUTO,
+            Self::Bf16 => sys::WARP_KV_CODEC_BF16,
+            Self::Int8 => sys::WARP_KV_CODEC_INT8,
+            Self::Nvfp4Fwht256 => sys::WARP_KV_CODEC_NVFP4_FWHT256,
+        }
+    }
+
+    const fn to_mask(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::Bf16 => sys::WARP_KV_CODEC_MASK_BF16,
+            Self::Int8 => sys::WARP_KV_CODEC_MASK_INT8,
+            Self::Nvfp4Fwht256 => sys::WARP_KV_CODEC_MASK_NVFP4_FWHT256,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bf16 => "bf16",
+            Self::Int8 => "int8",
+            Self::Nvfp4Fwht256 => "nvfp4_fwht256",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PlePlacementCliMode {
+    Auto,
+    #[value(name = "nvme_iouring", alias = "nvme-iouring")]
+    NvmeIoUring,
+    #[value(name = "host_ram", alias = "host-ram")]
+    HostRam,
+}
+
+impl PlePlacementCliMode {
+    const fn to_ffi(self) -> PlePlacement {
+        match self {
+            Self::Auto => PlePlacement::Auto,
+            Self::NvmeIoUring => PlePlacement::NvmeIoUring,
+            Self::HostRam => PlePlacement::HostRam,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::NvmeIoUring => "nvme_iouring",
+            Self::HostRam => "host_ram",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -178,6 +246,10 @@ struct ServeArgs {
     #[arg(long)]
     disable_cuda_graphs: bool,
 
+    /// KV cache quantization codec (auto, bf16, int8, nvfp4_fwht256)
+    #[arg(long, value_enum, default_value_t = KvCodecCliMode::Auto)]
+    kv_codec: KvCodecCliMode,
+
     /// Speculative decoding mode (auto, enabled, suffix_only, disabled)
     #[arg(long, value_enum, default_value_t = SpeculativeCliMode::Auto)]
     speculative: SpeculativeCliMode,
@@ -193,6 +265,10 @@ struct ServeArgs {
     /// Audio encoder placement mode (auto, vram, encoder_region, disabled)
     #[arg(long, value_enum, env = "WARP_AUDIO_MODE", default_value_t = AudioCliMode::Auto)]
     audio_mode: AudioCliMode,
+
+    /// PLE embedding table placement mode (auto, nvme_iouring, host_ram)
+    #[arg(long, value_enum, default_value_t = PlePlacementCliMode::Auto)]
+    ple_placement: PlePlacementCliMode,
 
     /// Maximum HTTP request body size in bytes (default: 96MiB; accepts KiB/MiB/GiB)
     #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES, value_parser = parse_usize_byte_size)]
@@ -390,10 +466,12 @@ fn build_explicit_model_spec(
         max_batch: args.max_batch.unwrap_or(0),
         max_context_tokens: args.max_context.unwrap_or(0),
         flags,
+        kv_codec: args.kv_codec.to_ffi(),
         speculative: args.speculative.to_ffi(),
         moe_vram_budget_bytes: args.moe_vram_budget,
         vision_mode: args.vision_mode.to_ffi(),
         audio_mode: args.audio_mode.to_ffi(),
+        ple_placement: args.ple_placement.to_ffi(),
     })
 }
 
@@ -428,11 +506,70 @@ fn build_preload_model_spec(
         max_batch: args.max_batch.unwrap_or(0),
         max_context_tokens: args.max_context.unwrap_or(0),
         flags,
+        kv_codec: args.kv_codec.to_ffi(),
         speculative: args.speculative.to_ffi(),
         moe_vram_budget_bytes: args.moe_vram_budget,
         vision_mode: args.vision_mode.to_ffi(),
         audio_mode: args.audio_mode.to_ffi(),
+        ple_placement: args.ple_placement.to_ffi(),
     })
+}
+
+fn scope_multi_model_flags(
+    specs: &mut [ModelLoadSpec],
+    kv_codec: KvCodecCliMode,
+    ple_placement: PlePlacementCliMode,
+) -> Result<(), String> {
+    if specs.len() <= 1
+        || (kv_codec == KvCodecCliMode::Auto && ple_placement == PlePlacementCliMode::Auto)
+    {
+        return Ok(());
+    }
+
+    let codec_bit = kv_codec.to_mask();
+    let mut codec_supported = 0usize;
+    let mut ple_supported = 0usize;
+
+    for spec in specs.iter_mut() {
+        let inspected = inspect_model_spec(&spec.path).map_err(|err| {
+            format!(
+                "failed to inspect model capabilities for {}: {err}",
+                spec.path.display()
+            )
+        })?;
+
+        if codec_bit != 0 {
+            if (inspected.kv_codec_mask & codec_bit) != 0 {
+                codec_supported += 1;
+            } else {
+                spec.kv_codec = sys::WARP_KV_CODEC_AUTO;
+            }
+        }
+
+        if ple_placement != PlePlacementCliMode::Auto {
+            if inspected.ple_bytes > 0 {
+                ple_supported += 1;
+            } else {
+                spec.ple_placement = PlePlacement::Auto;
+            }
+        }
+    }
+
+    if codec_bit != 0 && codec_supported == 0 {
+        return Err(format!(
+            "--kv-codec {} is not supported by any of the {} configured models",
+            kv_codec.as_str(),
+            specs.len()
+        ));
+    }
+    if ple_placement != PlePlacementCliMode::Auto && ple_supported == 0 {
+        return Err(format!(
+            "--ple-placement {} is not supported by any of the {} configured models (no model has a PLE table)",
+            ple_placement.as_str(),
+            specs.len()
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_model_specs(args: &ServeArgs) -> Result<Vec<ModelLoadSpec>, String> {
@@ -479,6 +616,8 @@ fn resolve_model_specs(args: &ServeArgs) -> Result<Vec<ModelLoadSpec>, String> {
         }
     }
 
+    scope_multi_model_flags(&mut specs, args.kv_codec, args.ple_placement)?;
+
     Ok(specs)
 }
 
@@ -506,6 +645,8 @@ async fn shutdown_signal() {
 mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use warp_ffi::{WarpModelConfig, budget_from_prober, evaluate_feasibility};
 
     use super::*;
 
@@ -744,10 +885,12 @@ mod tests {
                 specs[0].model_id_override.as_deref(),
                 Some("gemma4:12b-it-qat")
             );
+            assert_eq!(specs[0].kv_codec, sys::WARP_KV_CODEC_AUTO);
             assert_eq!(specs[0].speculative, sys::WARP_SPECULATIVE_AUTO);
             assert_eq!(specs[0].moe_vram_budget_bytes, 0);
             assert_eq!(specs[0].vision_mode, VisionMode::Auto);
             assert_eq!(specs[0].audio_mode, AudioMode::Auto);
+            assert_eq!(specs[0].ple_placement, PlePlacement::Auto);
         }
     }
 
@@ -931,5 +1074,252 @@ mod tests {
         let explicit_specs = resolve_model_specs(&explicit_args).expect("explicit specs resolve");
         assert_eq!(explicit_specs[0].max_batch, 16);
         assert_eq!(explicit_specs[0].max_context_tokens, 4096);
+    }
+
+    #[test]
+    fn serve_args_parses_kv_codec_and_ple_placement() {
+        let dir = TempDirGuard::new("kv_ple_cli");
+        let file = dir.0.join("qwen4:35b-a3b.warp");
+        fs::write(&file, b"stub").expect("write model");
+        let file_str = file.to_str().expect("utf8");
+
+        let default_args = parse_serve_args(&["--model", file_str]);
+        assert_eq!(default_args.kv_codec, KvCodecCliMode::Auto);
+        assert_eq!(default_args.ple_placement, PlePlacementCliMode::Auto);
+        let default_specs = resolve_model_specs(&default_args).expect("default specs resolve");
+        assert_eq!(default_specs[0].kv_codec, sys::WARP_KV_CODEC_AUTO);
+        assert_eq!(default_specs[0].ple_placement, PlePlacement::Auto);
+
+        for (raw, expected) in [
+            ("auto", sys::WARP_KV_CODEC_AUTO),
+            ("bf16", sys::WARP_KV_CODEC_BF16),
+            ("int8", sys::WARP_KV_CODEC_INT8),
+            ("nvfp4_fwht256", sys::WARP_KV_CODEC_NVFP4_FWHT256),
+            ("nvfp4-fwht256", sys::WARP_KV_CODEC_NVFP4_FWHT256),
+        ] {
+            let args = parse_serve_args(&["--model", file_str, "--kv-codec", raw]);
+            let specs = resolve_model_specs(&args).expect("kv_codec resolves");
+            assert_eq!(specs[0].kv_codec, expected);
+        }
+
+        assert!(
+            Cli::try_parse_from(["warp", "serve", "--model", file_str, "--kv-codec", "fp4"])
+                .is_err()
+        );
+
+        for (raw, expected) in [
+            ("auto", PlePlacement::Auto),
+            ("nvme_iouring", PlePlacement::NvmeIoUring),
+            ("nvme-iouring", PlePlacement::NvmeIoUring),
+            ("host_ram", PlePlacement::HostRam),
+            ("host-ram", PlePlacement::HostRam),
+        ] {
+            let args = parse_serve_args(&["--model", file_str, "--ple-placement", raw]);
+            let specs = resolve_model_specs(&args).expect("ple_placement resolves");
+            assert_eq!(specs[0].ple_placement, expected);
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "warp",
+                "serve",
+                "--model",
+                file_str,
+                "--ple-placement",
+                "gpu_vram"
+            ])
+            .is_err()
+        );
+    }
+
+    fn crc32c(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn write_synthetic_warp(path: &Path, arch_id: u32, sections: &[(&str, &[u8])]) {
+        const HEADER_SIZE: usize = 65_536;
+        const ALIGN_4K: usize = 4_096;
+
+        let mut header = vec![0u8; HEADER_SIZE];
+        let mut payload = Vec::new();
+        let mut offset = HEADER_SIZE as u64;
+
+        for (idx, (name, data)) in sections.iter().enumerate() {
+            let stored = data.len().div_ceil(ALIGN_4K) * ALIGN_4K;
+            let off = 128 + idx * 128;
+            header[off..off + name.len()].copy_from_slice(name.as_bytes());
+            header[off + 48..off + 56].copy_from_slice(&offset.to_le_bytes());
+            header[off + 56..off + 64].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            header[off + 64..off + 72].copy_from_slice(&(stored as u64).to_le_bytes());
+            header[off + 72..off + 76].copy_from_slice(&(ALIGN_4K as u32).to_le_bytes());
+            payload.extend_from_slice(data);
+            payload.resize(payload.len() + (stored - data.len()), 0u8);
+            offset += stored as u64;
+        }
+
+        header[0..8].copy_from_slice(b"WARPFILE");
+        header[8..12].copy_from_slice(&1u32.to_le_bytes());
+        header[12..16].copy_from_slice(&arch_id.to_le_bytes());
+        header[24..28].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+        header[32..40].copy_from_slice(&offset.to_le_bytes());
+        let crc = crc32c(&header);
+        header[28..32].copy_from_slice(&crc.to_le_bytes());
+
+        let mut full = Vec::with_capacity(offset as usize);
+        full.extend_from_slice(&header);
+        full.extend_from_slice(&payload);
+        fs::write(path, &full).expect("write synthetic .warp");
+    }
+
+    #[test]
+    fn resolve_model_specs_preserves_single_model_rejection_and_scopes_multi_model_flags() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        const ARCH_GEMMA4: u32 = 2;
+        const ARCH_QWEN4EXP: u32 = 4;
+        const ARCH_EMBEDDING_GEMMA2: u32 = 5;
+
+        let dir = TempDirGuard::new("multi_model_kv_ple");
+        let qwen4_path = dir.0.join("qwen4:35b-a3b.warp");
+        let emb_path = dir.0.join("embeddinggemma-2:latest.warp");
+        let gemma_path = dir.0.join("gemma4:12b-it-qat.warp");
+
+        let qwen4_meta =
+            br#"{"model_id":"qwen4:35b-a3b","arch":"qwen4_moe","capabilities":{"ple":true}}"#;
+        let emb_meta = br#"{"model_id":"embeddinggemma-2:latest","pipeline":"B","capabilities":{"embed":true}}"#;
+        let gemma_meta = br#"{"model_id":"gemma4:12b-it-qat","arch":"gemma4"}"#;
+
+        write_synthetic_warp(
+            &qwen4_path,
+            ARCH_QWEN4EXP,
+            &[("meta", qwen4_meta), ("ple", &[1u8; 64])],
+        );
+        write_synthetic_warp(&emb_path, ARCH_EMBEDDING_GEMMA2, &[("meta", emb_meta)]);
+        write_synthetic_warp(&gemma_path, ARCH_GEMMA4, &[("meta", gemma_meta)]);
+
+        let qwen4_str = qwen4_path.to_str().expect("utf8");
+        let emb_str = emb_path.to_str().expect("utf8");
+        let gemma_str = gemma_path.to_str().expect("utf8");
+
+        // 1. Single-model incompatible flags MUST NOT be downgraded and fail feasibility loudly.
+        let single_args = parse_serve_args(&[
+            "--model",
+            emb_str,
+            "--kv-codec",
+            "nvfp4_fwht256",
+            "--ple-placement",
+            "host_ram",
+        ]);
+        let single_specs = resolve_model_specs(&single_args).expect("single-model specs resolve");
+        assert_eq!(single_specs.len(), 1);
+        assert_eq!(single_specs[0].kv_codec, sys::WARP_KV_CODEC_NVFP4_FWHT256);
+        assert_eq!(single_specs[0].ple_placement, PlePlacement::HostRam);
+
+        let prober = sys::warp_prober_result_t {
+            sm_count: 36,
+            tier: sys::WARP_TIER_16G as u32,
+            vram_total_bytes: 16 * GIB,
+            vram_free_bytes: 15 * GIB,
+            vram_usable_bytes: 15 * GIB,
+            effective_host_total_bytes: 64 * GIB,
+            effective_host_avail_bytes: 48 * GIB,
+            max_pinned_ram_budget_bytes: 24 * GIB,
+            rlimit_memlock_remaining_bytes: 16 * GIB,
+            ..Default::default()
+        };
+        let budget = budget_from_prober(&prober).expect("budget_from_prober");
+        let emb_spec = inspect_model_spec(&emb_path).expect("inspect emb");
+
+        let bad_codec_cfg = WarpModelConfig {
+            kv_codec: single_specs[0].kv_codec,
+            ..Default::default()
+        };
+        let codec_feas = evaluate_feasibility(&emb_spec, &budget, Some(&bad_codec_cfg))
+            .expect("evaluate_feasibility");
+        assert_eq!(codec_feas.feasible, 0);
+        assert_eq!(
+            codec_feas.infeasible_reason,
+            sys::WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC as u32
+        );
+
+        let bad_ple_cfg = WarpModelConfig {
+            ple_placement: single_specs[0].ple_placement,
+            ..Default::default()
+        };
+        let ple_feas = evaluate_feasibility(&emb_spec, &budget, Some(&bad_ple_cfg))
+            .expect("evaluate_feasibility");
+        assert_eq!(ple_feas.feasible, 0);
+        assert_eq!(
+            ple_feas.infeasible_reason,
+            sys::WARP_INFEASIBLE_UNSUPPORTED_PLE_PLACEMENT as u32
+        );
+
+        // 2. Multi-model qwen4 + embeddinggemma-2 forwards nvfp4_fwht256 & host_ram only to qwen4.
+        let coexist_args = parse_serve_args(&[
+            "--model",
+            qwen4_str,
+            "--model",
+            emb_str,
+            "--kv-codec",
+            "nvfp4_fwht256",
+            "--ple-placement",
+            "host_ram",
+        ]);
+        let coexist_specs =
+            resolve_model_specs(&coexist_args).expect("multi-model scoping succeeds");
+        assert_eq!(coexist_specs.len(), 2);
+        assert_eq!(coexist_specs[0].kv_codec, sys::WARP_KV_CODEC_NVFP4_FWHT256);
+        assert_eq!(coexist_specs[0].ple_placement, PlePlacement::HostRam);
+        assert_eq!(coexist_specs[1].kv_codec, sys::WARP_KV_CODEC_AUTO);
+        assert_eq!(coexist_specs[1].ple_placement, PlePlacement::Auto);
+
+        // 3. Multi-model --kv-codec bf16 forwards BF16 to embeddinggemma-2 and AUTO to qwen4.
+        let bf16_args = parse_serve_args(&[
+            "--model",
+            qwen4_str,
+            "--model",
+            emb_str,
+            "--kv-codec",
+            "bf16",
+        ]);
+        let bf16_specs = resolve_model_specs(&bf16_args).expect("multi-model bf16 scoping");
+        assert_eq!(bf16_specs[0].kv_codec, sys::WARP_KV_CODEC_AUTO);
+        assert_eq!(bf16_specs[1].kv_codec, sys::WARP_KV_CODEC_BF16);
+
+        // 4. Multi-model where ZERO models support the requested flag MUST fail loudly.
+        let unsupported_codec = parse_serve_args(&[
+            "--model",
+            gemma_str,
+            "--model",
+            emb_str,
+            "--kv-codec",
+            "nvfp4_fwht256",
+        ]);
+        let codec_err = resolve_model_specs(&unsupported_codec)
+            .expect_err("zero-support multi-model --kv-codec must fail");
+        assert!(
+            codec_err.contains("--kv-codec nvfp4_fwht256"),
+            "{codec_err}"
+        );
+
+        let unsupported_ple = parse_serve_args(&[
+            "--model",
+            gemma_str,
+            "--model",
+            emb_str,
+            "--ple-placement",
+            "host_ram",
+        ]);
+        let ple_err = resolve_model_specs(&unsupported_ple)
+            .expect_err("zero-support multi-model --ple-placement must fail");
+        assert!(ple_err.contains("--ple-placement host_ram"), "{ple_err}");
     }
 }

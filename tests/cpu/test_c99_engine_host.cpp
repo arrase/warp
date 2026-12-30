@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
@@ -2732,14 +2733,17 @@ TEST(C99EngineHostTest, FailedParkDuringReconfigRollsBackAndPreservesKvCapacity)
             };
         }
 
-        std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override {
+        scheduler::EngineAvailability availability() const noexcept override {
             if (track_->report_zero_avail_blocks.load(std::memory_order_acquire)) {
-                return {0U, 0U};
+                return scheduler::EngineAvailability{};
             }
             constexpr uint32_t kBlocksPerPage =
                 static_cast<uint32_t>(kVmmPageBytes / kKvSubBlock64KiB);
-            return {static_cast<uint32_t>(swa_pages_) * kBlocksPerPage,
-                    static_cast<uint32_t>(global_pages_) * kBlocksPerPage};
+            return scheduler::EngineAvailability{
+                .available_slots = 1U,
+                .available_swa_kv_blocks = static_cast<uint32_t>(swa_pages_) * kBlocksPerPage,
+                .available_global_kv_blocks = static_cast<uint32_t>(global_pages_) * kBlocksPerPage,
+            };
         }
 
       private:
@@ -3244,7 +3248,9 @@ class MockMoeSpecFacade final : public scheduler::PipeAEngineFacade {
         };
     }
 
-    MoeArena* moe_arena() noexcept override { return moe_arena_.get(); }
+    scheduler::EngineArenaHandles arena_handles() noexcept override {
+        return scheduler::EngineArenaHandles{.moe_arena = moe_arena_.get()};
+    }
     warp_speculative_mode_t active_speculative_mode() const noexcept override { return spec_mode_; }
 
   private:
@@ -3841,7 +3847,7 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
                 return WARP_ERR_UNSUPPORTED;
             }
         }
-        if (has_active_prefill()) {
+        if (availability().has_active_prefill) {
             counters_->score_ran_during_active_prefill.store(true);
         }
         counters_->score_forced_calls.fetch_add(1ULL);
@@ -3904,10 +3910,14 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
                 },
         };
     }
-    bool has_active_prefill() const noexcept override {
-        return std::ranges::any_of(slots_, [](const Slot& s) noexcept {
-            return !s.prefill_done && s.prefill_chunks_done > 0;
-        });
+    scheduler::EngineAvailability availability() const noexcept override {
+        return scheduler::EngineAvailability{
+            .has_active_prefill = std::ranges::any_of(slots_,
+                                                      [](const Slot& s) noexcept {
+                                                          return !s.prefill_done &&
+                                                                 s.prefill_chunks_done > 0;
+                                                      }),
+        };
     }
 
   private:
@@ -6774,6 +6784,420 @@ TEST(C99EngineHostTest, PlePlacementPropagationQueryAndReconfig) {
         EXPECT_EQ(info.ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_NVME_IOURING));
         EXPECT_EQ(info.host_ple_bytes, kIoUringRamBytes);
     }
+}
+
+TEST(C99EngineHostTest, ReasoningEffortXHighAcceptedAndOutOfRangeRejected) {
+    std::shared_ptr<FakeFacadeCounters> counters;
+    UniqueEngine eng = make_fake_engine(counters);
+    ASSERT_NE(eng, nullptr);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("xhigh-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    const std::array<int32_t, 3> prompt = {10, 20, 30};
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 500ULL;
+    req.model_id = "xhigh-model";
+    req.prompt_tokens = prompt.data();
+    req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    req.max_new_tokens = 4U;
+    req.top_p = 1.0F;
+    req.reasoning_effort = static_cast<uint32_t>(WARP_REASONING_EFFORT_XHIGH) + 1U;
+    EXPECT_EQ(warp_submit(eng.get(), &req), WARP_ERR_INVALID_ARG);
+
+    req.reasoning_effort = static_cast<uint32_t>(WARP_REASONING_EFFORT_XHIGH);
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const std::vector<warp_event_t> events = drain_until_finished(eng.get(), efd, 500ULL);
+    ASSERT_EQ(events.size(), 4U);
+    EXPECT_NE(events.back().flags & WARP_EVENT_FLAG_FINISHED, 0U);
+
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    EXPECT_EQ(metrics.gdn_snapshots_evacuated_total, 0ULL);
+    EXPECT_EQ(metrics.gdn_snapshots_restored_total, 0ULL);
+    EXPECT_EQ(metrics.gdn_snapshots_live, 0ULL);
+    EXPECT_EQ(metrics.gdn_snapshots_evicted_total, 0ULL);
+    EXPECT_EQ(metrics.gdn_snapshots_pinned_bytes, 0ULL);
+}
+
+TEST(C99EngineHostTest, ScoreForcedDefersWhenAvailableSlotsZeroAndRunsOnRelease) {
+    struct SlotGateState {
+        std::atomic<bool> block_decode{true};
+        std::atomic<bool> decode_entered{false};
+        std::atomic<uint64_t> score_calls{0ULL};
+        std::atomic<bool> score_ran_with_zero_slots{false};
+    };
+
+    class SingleSlotFacade final : public scheduler::PipeAEngineFacade {
+      public:
+        SingleSlotFacade(std::string model_id, std::shared_ptr<SlotGateState> state)
+            : state_(std::move(state)) {
+            info_.model_id = std::move(model_id);
+            info_.vocab_size = kFakeVocabSize;
+            info_.hidden_size = 2048;
+            info_.num_layers = 16;
+            info_.max_context_tokens = 4096;
+            info_.vram_weights_bytes = 2ULL * kGiB;
+            dialect_.eos_token_ids = {1};
+        }
+
+        warp_status_t submit(const scheduler::GenerationRequest& req) override {
+            if (active_id_.has_value()) {
+                return WARP_REFUSED_CAPACITY;
+            }
+            active_id_ = req.request_id;
+            return WARP_OK;
+        }
+        warp_status_t step(const scheduler::StepCallback& on_event) override {
+            if (!active_id_.has_value()) {
+                return WARP_OK;
+            }
+            state_->decode_entered.store(true, std::memory_order_release);
+            if (state_->block_decode.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return WARP_OK;
+            }
+            const uint64_t finished_id = *active_id_;
+            active_id_.reset();
+            if (on_event) {
+                scheduler::StepEvent ev{};
+                ev.request_id = finished_id;
+                ev.token_id = 42;
+                ev.logprob = -0.1F;
+                ev.is_finished = true;
+                ev.status = WARP_OK;
+                ev.finish_reason = WARP_FINISH_LENGTH;
+                on_event(ev);
+            }
+            return WARP_OK;
+        }
+        warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+            while (active_id_.has_value()) {
+                if (const warp_status_t st = step(on_event); st != WARP_OK) {
+                    return st;
+                }
+            }
+            return WARP_OK;
+        }
+        warp_status_t cancel(uint64_t id) override {
+            if (active_id_ == id) {
+                active_id_.reset();
+            }
+            return WARP_OK;
+        }
+        warp_status_t answer_now(uint64_t) override { return WARP_OK; }
+        warp_status_t clear_cache() override { return WARP_OK; }
+        warp_status_t score_forced(const scheduler::ForcedScoreRequest&,
+                                   scheduler::ForcedScoreResult&) override {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        warp_status_t score_forced_chunks(const scheduler::ForcedScoreRequest& req,
+                                          const scheduler::ScoreChunkCallback& on_chunk) override {
+            if (availability().available_slots == 0U) {
+                state_->score_ran_with_zero_slots.store(true, std::memory_order_release);
+            }
+            state_->score_calls.fetch_add(1ULL, std::memory_order_relaxed);
+            std::vector<warp_score_entry_t> entries(req.token_ids.size() - 1U,
+                                                    warp_score_entry_t{-0.25F, 7});
+            return on_chunk(0U, entries, 0U, true);
+        }
+        scheduler::EngineMetrics metrics() const override {
+            scheduler::EngineMetrics m{};
+            m.vram_weights_bytes = info_.vram_weights_bytes;
+            return m;
+        }
+        const scheduler::EngineModelInfo& model_info() const override { return info_; }
+        const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+        scheduler::EngineAvailability availability() const noexcept override {
+            return scheduler::EngineAvailability{
+                .available_slots = active_id_.has_value() ? 0U : 1U,
+            };
+        }
+
+      private:
+        scheduler::EngineModelInfo info_{};
+        sampling::ReasoningDialect dialect_{};
+        std::shared_ptr<SlotGateState> state_;
+        std::optional<uint64_t> active_id_;
+    };
+
+    auto gate = std::make_shared<SlotGateState>();
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 8ULL * kGiB;
+    hooks.model_loader = [gate](const warp_model_config_t& cfg, const scheduler::SchedulerConfig&,
+                                const warp_prober_result_t&) {
+        return ModelLoadOutcome{
+            .facade = std::make_unique<SingleSlotFacade>(cfg.model_id, gate),
+            .classify_facade = nullptr,
+            .embed_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    warp_model_config_t load_cfg = make_model_cfg("slot-gated-model");
+    load_cfg.max_batch = 2U;
+    ASSERT_EQ(warp_model_load(eng.get(), &load_cfg, nullptr), WARP_OK);
+
+    const std::array<int32_t, 4> prompt = {10, 20, 30, 40};
+    warp_request_t gen_req{};
+    gen_req.struct_size = sizeof(gen_req);
+    gen_req.task_kind = WARP_TASK_GENERATE;
+    gen_req.request_id = 601ULL;
+    gen_req.model_id = "slot-gated-model";
+    gen_req.prompt_tokens = prompt.data();
+    gen_req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    gen_req.max_new_tokens = 1U;
+    gen_req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &gen_req), WARP_OK);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!gate->decode_entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(gate->decode_entered.load(std::memory_order_acquire));
+
+    warp_request_t score_req{};
+    score_req.struct_size = sizeof(score_req);
+    score_req.task_kind = WARP_TASK_SCORE_FORCED;
+    score_req.request_id = 602ULL;
+    score_req.model_id = "slot-gated-model";
+    score_req.prompt_tokens = prompt.data();
+    score_req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    score_req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &score_req), WARP_OK);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(gate->score_calls.load(std::memory_order_relaxed), 0ULL);
+    EXPECT_FALSE(gate->score_ran_with_zero_slots.load(std::memory_order_acquire));
+
+    gate->block_decode.store(false, std::memory_order_release);
+    bool gen_done = false;
+    bool score_done = false;
+    while ((!gen_done || !score_done) && std::chrono::steady_clock::now() < deadline) {
+        std::array<warp_event_t, 16> evs{};
+        uint32_t got = 0U;
+        ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, evs.data(), 16U, &got), WARP_OK);
+        for (uint32_t i = 0U; i < got; ++i) {
+            if (evs[i].output_slab_handle != 0ULL) {
+                EXPECT_EQ(warp_output_release(eng.get(), evs[i].output_slab_handle), WARP_OK);
+            }
+            if (evs[i].request_id == 601ULL && (evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                EXPECT_EQ(evs[i].status, static_cast<uint32_t>(WARP_OK));
+                gen_done = true;
+            }
+            if (evs[i].request_id == 602ULL && (evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                EXPECT_EQ(evs[i].status, static_cast<uint32_t>(WARP_OK));
+                score_done = true;
+            }
+        }
+        if (!gen_done || !score_done) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    ASSERT_TRUE(gen_done);
+    ASSERT_TRUE(score_done);
+    EXPECT_EQ(gate->score_calls.load(std::memory_order_relaxed), 1ULL);
+    EXPECT_FALSE(gate->score_ran_with_zero_slots.load(std::memory_order_acquire));
+}
+
+TEST(C99EngineHostTest, GdnTelemetryPinnedRamDeltaPropagationAndParkZeroesVramGdn) {
+    struct GdnTelemetryState {
+        std::atomic<uint64_t> vram_gdn_bytes{64ULL * kMiB};
+        std::atomic<uint64_t> pinned_gdn_snapshot_bytes{0ULL};
+    };
+
+    constexpr size_t kArenaPages = 2U;
+    constexpr uint64_t kArenaBytes = kArenaPages * kVmmPageBytes;
+    constexpr uint64_t kBasePinnedBytes = 16ULL * kMiB;
+    constexpr uint64_t kSnapBytes = 32ULL * kMiB;
+
+    class GdnTelemetryFacade final : public scheduler::PipeAEngineFacade {
+      public:
+        GdnTelemetryFacade(std::string model_id, HostMockResidencyEnv* env,
+                           std::shared_ptr<FakeFacadeCounters> counters,
+                           std::shared_ptr<GdnTelemetryState> state)
+            : inner_(std::move(model_id), std::move(counters)), state_(std::move(state)) {
+            auto out = VirtualArena::create(*env->reservoir, env->quiescer,
+                                            VirtualArenaConfig{.virtual_bytes = kArenaBytes,
+                                                               .trailing_guard_pages = 1U,
+                                                               .internal_guard_pages = {}});
+            EXPECT_TRUE(out.ok());
+            arena_ = std::move(*out.value);
+            EXPECT_EQ(arena_.map_range(0U, kArenaPages), WARP_OK);
+            env->write_weight_tag(arena_, 0x12345678U);
+        }
+
+        warp_status_t submit(const scheduler::GenerationRequest& req) override {
+            return inner_.submit(req);
+        }
+        warp_status_t step(const scheduler::StepCallback& on_event) override {
+            return inner_.step(on_event);
+        }
+        warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+            return inner_.run_until_idle(on_event);
+        }
+        warp_status_t cancel(uint64_t id) override { return inner_.cancel(id); }
+        warp_status_t answer_now(uint64_t id) override { return inner_.answer_now(id); }
+        warp_status_t clear_cache() override {
+            state_->pinned_gdn_snapshot_bytes.store(0ULL, std::memory_order_release);
+            return inner_.clear_cache();
+        }
+        warp_status_t score_forced(const scheduler::ForcedScoreRequest& r,
+                                   scheduler::ForcedScoreResult& o) override {
+            return inner_.score_forced(r, o);
+        }
+        scheduler::EngineMetrics metrics() const override {
+            scheduler::EngineMetrics m = inner_.metrics();
+            m.gdn_cache.pinned_bytes =
+                state_->pinned_gdn_snapshot_bytes.load(std::memory_order_acquire);
+            return m;
+        }
+        const scheduler::EngineModelInfo& model_info() const override {
+            return inner_.model_info();
+        }
+        const sampling::ReasoningDialect& dialect() const override { return inner_.dialect(); }
+        std::vector<VirtualArena*> weight_arenas() override { return {&arena_}; }
+        warp_status_t on_before_park() override {
+            state_->pinned_gdn_snapshot_bytes.store(0ULL, std::memory_order_release);
+            return WARP_OK;
+        }
+        scheduler::EngineMemorySnapshot memory_snapshot() const noexcept override {
+            return scheduler::EngineMemorySnapshot{
+                .vram_gdn_bytes = state_->vram_gdn_bytes.load(std::memory_order_acquire),
+                .pinned_gdn_snapshot_bytes =
+                    state_->pinned_gdn_snapshot_bytes.load(std::memory_order_acquire),
+            };
+        }
+
+      private:
+        FakePipeAFacade inner_;
+        VirtualArena arena_;
+        std::shared_ptr<GdnTelemetryState> state_;
+    };
+
+    HostMockResidencyEnv res_env;
+    auto counters = std::make_shared<FakeFacadeCounters>();
+    auto state = std::make_shared<GdnTelemetryState>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 256ULL * kMiB;
+    hooks.footprint_inspector = [](const warp_model_config_t&) -> Result<ModelFootprintSpec> {
+        ModelFootprintSpec spec{};
+        spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+        spec.pipeline_kind = WARP_PIPELINE_A;
+        spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+        spec.default_priority = WARP_MODEL_PRIORITY_P1;
+        spec.native_context_tokens = 4096U;
+        spec.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
+        spec.hidden_size = 2048U;
+        spec.default_max_batch = 2U;
+        spec.weights.vram_bytes = kArenaBytes;
+        return Result<ModelFootprintSpec>::success(spec);
+    };
+    hooks.model_loader = [&res_env, counters, state](const warp_model_config_t& cfg,
+                                                     const scheduler::SchedulerConfig&,
+                                                     const warp_prober_result_t&) {
+        return ModelLoadOutcome{
+            .facade = std::make_unique<GdnTelemetryFacade>(cfg.model_id, &res_env, counters, state),
+            .classify_facade = nullptr,
+            .embed_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = kBasePinnedBytes,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t load_cfg = make_model_cfg("gdn-telemetry-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &load_cfg, nullptr), WARP_OK);
+
+    auto query_single = [&]() {
+        warp_model_info_t info{};
+        info.struct_size = sizeof(info);
+        uint32_t cnt = 0U;
+        EXPECT_EQ(warp_models_query(eng.get(), &info, 1U, &cnt), WARP_OK);
+        EXPECT_EQ(cnt, 1U);
+        return info;
+    };
+
+    warp_model_info_t info = query_single();
+    EXPECT_EQ(info.vram_gdn_bytes, 64ULL * kMiB);
+    EXPECT_EQ(info.pinned_ram_bytes, kBasePinnedBytes);
+
+    // Grow live GDN pinned snapshot footprint and run a 1-token request to refresh telemetry.
+    state->pinned_gdn_snapshot_bytes.store(kSnapBytes, std::memory_order_release);
+    const std::array<int32_t, 3> prompt = {5, 6, 7};
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 701ULL;
+    req.model_id = "gdn-telemetry-model";
+    req.prompt_tokens = prompt.data();
+    req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    req.max_new_tokens = 1U;
+    req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+    (void)drain_until_finished(eng.get(), efd, 701ULL);
+
+    info = query_single();
+    EXPECT_EQ(info.pinned_ram_bytes, kBasePinnedBytes + kSnapBytes);
+    EXPECT_EQ(info.vram_mmu_overhead_bytes,
+              pinned_mmu_vram_overhead_bytes(kBasePinnedBytes + kSnapBytes));
+
+    // Cache clear drops live snapshots back to 0 and subtracts exact delta from pinned_ram_bytes.
+    ASSERT_EQ(warp_cache_clear(eng.get(), "gdn-telemetry-model"), WARP_OK);
+    info = query_single();
+    EXPECT_EQ(info.pinned_ram_bytes, kBasePinnedBytes);
+
+    // Park to RAM zeroes vram_gdn_bytes on the parked entry & query snapshot.
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "gdn-telemetry-model", WARP_RESIDENCY_RAM_PARKED),
+              WARP_OK);
+    info = query_single();
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(info.vram_gdn_bytes, 0ULL);
+
+    // Unpark restores vram_gdn_bytes cleanly.
+    ASSERT_EQ(
+        warp_model_set_residency(eng.get(), "gdn-telemetry-model", WARP_RESIDENCY_VRAM_ACTIVE),
+        WARP_OK);
+    info = query_single();
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(info.vram_gdn_bytes, 64ULL * kMiB);
 }
 
 } // namespace

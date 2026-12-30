@@ -26,7 +26,7 @@ pub use server::{NoDelayTcpListener, build_router, serve_with_shutdown};
 pub use state::{
     AppState, CancelHandle, ClassifySubmitParams, EmbedSubmitParams, EventFields, EventSlab,
     EventStreamRx, EventTopLogprobs, InferenceBackend, LoadedChatModel, LoadedClassifyModel,
-    LoadedEmbedModel, LoadedModel, LoadedModelKind, MockEvent, ModelHandle, ModelLoadSpec,
-    ModelLookupError, ModelQueryEntry, PrepareInput, PreparedPrompt, ReceivedEvent,
+    LoadedEmbedModel, LoadedModel, LoadedModelKind, LoadedQwen4Model, MockEvent, ModelHandle,
+    ModelLoadSpec, ModelLookupError, ModelQueryEntry, PrepareInput, PreparedPrompt, ReceivedEvent,
     StagedMediaInput, StagedMediaPayload, SubmitParams, WarpRuntime, resolve_default_model_id,
 };

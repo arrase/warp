@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -30,7 +31,7 @@ using detail::GdnPoolState;
     };
 }
 
-[[nodiscard]] warp_status_t check_ready(const GdnPoolState& s) noexcept {
+[[nodiscard]] warp_status_t check_healthy(const GdnPoolState& s) noexcept {
     if (s.base_va == 0ULL) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -38,6 +39,13 @@ using detail::GdnPoolState;
         return s.arena_poison_status;
     }
     return s.pool_fault_status;
+}
+
+[[nodiscard]] warp_status_t check_ready(const GdnPoolState& s) noexcept {
+    if (const warp_status_t healthy = check_healthy(s); healthy != WARP_OK) {
+        return healthy;
+    }
+    return s.parked ? WARP_ERR_BUSY : WARP_OK;
 }
 
 [[nodiscard]] VmmDevicePtr page_va(const GdnPoolState& s, size_t page_idx) noexcept {
@@ -91,12 +99,16 @@ void sync_arena_snapshot(const VirtualArena& arena, GdnPoolState& s) noexcept {
     return false;
 }
 
+void append_descending_pages(std::vector<size_t>& dst, size_t first_page, size_t last_page) {
+    for (size_t p = last_page; p-- > first_page;) {
+        dst.push_back(p);
+    }
+}
+
 [[nodiscard]] std::vector<size_t> build_descending_pages(size_t first_page, size_t last_page) {
     std::vector<size_t> desc_pages;
     desc_pages.reserve(last_page - first_page);
-    for (size_t p = last_page; p-- > first_page;) {
-        desc_pages.push_back(p);
-    }
+    append_descending_pages(desc_pages, first_page, last_page);
     return desc_pages;
 }
 
@@ -297,13 +309,17 @@ warp_status_t GdnStatePool::resize_slots(int new_active_slots) {
     size_t slot_pages = 0U;
     {
         const NoexceptMutexLock meta_lock(mu_);
-        if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
-            return ready;
+        if (const warp_status_t healthy = check_healthy(state_); healthy != WARP_OK) {
+            return healthy;
         }
         if (new_active_slots < 0 || new_active_slots > state_.cfg.max_slots) {
             return WARP_ERR_INVALID_ARG;
         }
         if (new_active_slots == state_.active_slots) {
+            return WARP_OK;
+        }
+        if (state_.parked) {
+            state_.active_slots = new_active_slots;
             return WARP_OK;
         }
 
@@ -345,6 +361,92 @@ warp_status_t GdnStatePool::resize_slots(int new_active_slots) {
     state_.active_slots = final_active;
     if (fault_status != WARP_OK) {
         state_.pool_fault_status = fault_status;
+    }
+    return st;
+}
+
+warp_status_t GdnStatePool::park_all() {
+    const NoexceptMutexLock resize_lock(resize_mu_);
+
+    size_t prefix_pages = 0U;
+    size_t commit_start = 0U;
+    size_t commit_pages = 0U;
+    {
+        const NoexceptMutexLock meta_lock(mu_);
+        if (const warp_status_t healthy = check_healthy(state_); healthy != WARP_OK) {
+            return healthy;
+        }
+        if (state_.parked) {
+            return WARP_OK;
+        }
+        if (state_.in_use_slots != 0) {
+            return WARP_ERR_BUSY;
+        }
+        prefix_pages = (size_t{1} + static_cast<size_t>(state_.active_slots)) * state_.slot_pages;
+        commit_start = state_.commit_start_page;
+        commit_pages = state_.commit_pages;
+    }
+
+    std::vector<size_t> desc_pages;
+    try {
+        desc_pages.reserve(commit_pages + prefix_pages);
+        if (commit_pages > 0U) {
+            append_descending_pages(desc_pages, commit_start, commit_start + commit_pages);
+        }
+        append_descending_pages(desc_pages, 0U, prefix_pages);
+    } catch (const std::bad_alloc&) {
+        return WARP_ERR_OUT_OF_MEMORY;
+    }
+
+    {
+        const NoexceptMutexLock meta_lock(mu_);
+        if (const warp_status_t healthy = check_healthy(state_); healthy != WARP_OK) {
+            return healthy;
+        }
+        if (state_.in_use_slots != 0) {
+            return WARP_ERR_BUSY;
+        }
+        // Reject concurrent acquire/VA lookups before releasing mu_ to quiesce and unmap.
+        state_.parked = true;
+    }
+
+    const warp_status_t st = arena_.unmap_pages(desc_pages);
+    const NoexceptMutexLock meta_lock(mu_);
+    sync_arena_snapshot(arena_, state_);
+    if (st != WARP_OK) {
+        state_.parked = false;
+        if (!state_.arena_poisoned && state_.mapped_pages != desc_pages.size()) {
+            state_.pool_fault_status = st;
+        }
+    }
+    return st;
+}
+
+warp_status_t GdnStatePool::unpark_all() {
+    const NoexceptMutexLock resize_lock(resize_mu_);
+
+    size_t prefix_pages = 0U;
+    size_t commit_start = 0U;
+    size_t commit_pages = 0U;
+    {
+        const NoexceptMutexLock meta_lock(mu_);
+        if (const warp_status_t healthy = check_healthy(state_); healthy != WARP_OK) {
+            return healthy;
+        }
+        if (!state_.parked) {
+            return WARP_OK;
+        }
+        prefix_pages = (size_t{1} + static_cast<size_t>(state_.active_slots)) * state_.slot_pages;
+        commit_start = state_.commit_start_page;
+        commit_pages = state_.commit_pages;
+    }
+
+    const warp_status_t st =
+        map_initial_pool_pages(arena_, prefix_pages, commit_start, commit_pages);
+    const NoexceptMutexLock meta_lock(mu_);
+    sync_arena_snapshot(arena_, state_);
+    if (st == WARP_OK) {
+        state_.parked = false;
     }
     return st;
 }
@@ -472,6 +574,11 @@ GdnStatePoolMetrics GdnStatePool::metrics() const noexcept {
 bool GdnStatePool::valid() const noexcept {
     const NoexceptMutexLock lock(mu_);
     return state_.base_va != 0ULL;
+}
+
+bool GdnStatePool::is_parked() const noexcept {
+    const NoexceptMutexLock lock(mu_);
+    return state_.parked;
 }
 
 bool GdnStatePool::is_poisoned() const noexcept {

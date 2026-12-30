@@ -1642,5 +1642,159 @@ TEST(GdnDecodeReplayGpu, GdnStatePoolAsyncD2hH2dDeferralSnapshotRoundTrip) {
               WARP_OK);
 }
 
+TEST(GdnDecodeReplayGpu, GdnStatePoolParkUnparkResizeOnSilicon) {
+    const GoldenPackage pkg = open_gdn_golden();
+    ASSERT_FALSE(HasFailure());
+
+    ScopedStream stream;
+    ASSERT_NO_FATAL_FAILURE(stream.init());
+
+    GdnConfig cfg{};
+    GdnLayerGeometry geom{};
+    ASSERT_EQ(compute_gdn_layer_geometry(cfg, geom), WARP_OK);
+    ASSERT_EQ(gdn_prepare(cfg), WARP_OK);
+
+    auto ops_out = make_cuda_vmm_driver_ops(0);
+    ASSERT_TRUE(ops_out.ok()) << ops_out.error;
+    PhysicalPageReservoirConfig res_cfg{};
+    res_cfg.max_pages = 32U;
+    res_cfg.init_stream = reinterpret_cast<VmmStreamHandle>(stream.handle);
+    auto res_out = PhysicalPageReservoir::create(*ops_out.value, res_cfg);
+    ASSERT_TRUE(res_out.ok()) << res_out.error;
+    auto reservoir = std::move(*res_out.value);
+
+    StreamQuiescer quiescer(*ops_out.value);
+    ASSERT_EQ(quiescer.register_stream(reinterpret_cast<VmmStreamHandle>(stream.handle)), WARP_OK);
+
+    GdnStatePoolConfig pcfg{};
+    pcfg.layer_cfg = cfg;
+    pcfg.n_layers = 2;
+    pcfg.max_slots = 3;
+    pcfg.initial_active_slots = 2;
+    pcfg.max_spec_steps = 4;
+
+    const auto init_state = transpose_state_f32(read_f32(pkg, "gdn_decode_replay.init_state"),
+                                                cfg.n_v_heads, cfg.head_k_dim);
+    const auto init_conv = read_f32(pkg, "gdn_decode_replay.init_conv");
+    const DevBuf<__nv_bfloat16> d_qkv(read_bf16(pkg, "gdn_decode_replay.cand_qkv"));
+    const DevBuf<__nv_bfloat16> d_z(read_bf16(pkg, "gdn_decode_replay.cand_z"));
+    const DevBuf<__nv_bfloat16> d_a(read_bf16(pkg, "gdn_decode_replay.cand_a"));
+    const DevBuf<__nv_bfloat16> d_b(read_bf16(pkg, "gdn_decode_replay.cand_b"));
+    const DevBuf<__nv_bfloat16> d_cw(read_bf16(pkg, "gdn_decode_replay.conv_w"));
+    const DevBuf<float> d_al(read_f32(pkg, "gdn_decode_replay.a_log"));
+    const DevBuf<float> d_dt(read_f32(pkg, "gdn_decode_replay.dt_bias"));
+    const DevBuf<__nv_bfloat16> d_nw(read_bf16(pkg, "gdn_decode_replay.norm_w"));
+    DevBuf<__nv_bfloat16> d_out_before(geom.value_dim);
+    DevBuf<__nv_bfloat16> d_out_after(geom.value_dim);
+
+    {
+        auto pool_out = GdnStatePool::create(*reservoir, quiescer, pcfg);
+        ASSERT_TRUE(pool_out.ok()) << pool_out.error;
+        GdnStatePool pool = std::move(*pool_out.value);
+
+        const GdnStatePoolMetrics init_m = pool.metrics();
+        ASSERT_EQ(init_m.slot_pages, 3U);
+        ASSERT_EQ(init_m.commit_pages, 1U);
+        ASSERT_EQ(init_m.mapped_pages, 10U);
+        ASSERT_EQ(reservoir->in_use_pages(), 10U);
+
+        // Checked-out slot blocks parking.
+        const auto s0 = pool.acquire_slot();
+        ASSERT_TRUE(s0.ok());
+        EXPECT_EQ(pool.park_all(), WARP_ERR_BUSY);
+        EXPECT_FALSE(pool.is_parked());
+
+        const auto run_step_on_slot = [&](int slot_id, DevBuf<__nv_bfloat16>& dst_out,
+                                          bool alt_sentinel) {
+            auto va_s = pool.slot_state_va(slot_id, 0);
+            auto va_c = pool.slot_conv_va(slot_id, 0);
+            ASSERT_TRUE(va_s.ok() && va_c.ok());
+            auto* const p_state = reinterpret_cast<float*>(static_cast<uintptr_t>(*va_s.value));
+            auto* const p_conv = reinterpret_cast<float*>(static_cast<uintptr_t>(*va_c.value));
+            ASSERT_EQ(cudaMemcpyAsync(p_state, init_state.data(), geom.state_bytes_per_layer,
+                                      cudaMemcpyHostToDevice, stream.handle),
+                      cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(p_conv, init_conv.data(), geom.conv_history_bytes_per_layer,
+                                      cudaMemcpyHostToDevice, stream.handle),
+                      cudaSuccess);
+            if (alt_sentinel) {
+                ASSERT_EQ(cudaMemsetAsync(dst_out.ptr, 0xA5, dst_out.count * sizeof(__nv_bfloat16),
+                                          stream.handle),
+                          cudaSuccess);
+            } else {
+                fill_bf16_sentinel(dst_out.ptr, dst_out.count, stream.handle);
+            }
+            const DevBuf<float*> d_sp(std::vector<float*>{p_state});
+            const DevBuf<float*> d_cp(std::vector<float*>{p_conv});
+
+            GdnStepDecodeParams sp{};
+            sp.qkv_in = d_qkv.ptr;
+            sp.z = d_z.ptr;
+            sp.a = d_a.ptr;
+            sp.b = d_b.ptr;
+            sp.conv_w = d_cw.ptr;
+            sp.a_log = d_al.ptr;
+            sp.dt_bias = d_dt.ptr;
+            sp.norm_w = d_nw.ptr;
+            sp.out = dst_out.ptr;
+            sp.d_state_ptrs = d_sp.ptr;
+            sp.d_conv_ptrs = d_cp.ptr;
+            sp.batch_size = 1;
+            sp.cfg = cfg;
+            ASSERT_EQ(gdn_step_decode(sp, stream.handle), WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+        };
+
+        ASSERT_NO_FATAL_FAILURE(run_step_on_slot(*s0.value, d_out_before, false));
+        ASSERT_EQ(pool.release_slot(*s0.value), WARP_OK);
+
+        // Park releases 100% of VMM pages back to the reservoir (0 B VRAM).
+        ASSERT_EQ(pool.park_all(), WARP_OK);
+        EXPECT_TRUE(pool.is_parked());
+        EXPECT_EQ(pool.metrics().mapped_pages, 0U);
+        EXPECT_EQ(pool.metrics().vram_bytes, 0ULL);
+        EXPECT_EQ(reservoir->in_use_pages(), 0U);
+        EXPECT_EQ(pool.acquire_slot().status, WARP_ERR_BUSY);
+        EXPECT_EQ(pool.slot_state_va(0, 0).status, WARP_ERR_BUSY);
+
+        // Reconfigure active_slots while parked without mapping VRAM.
+        ASSERT_EQ(pool.resize_slots(3), WARP_OK);
+        EXPECT_EQ(pool.active_slots(), 3);
+        EXPECT_EQ(pool.metrics().mapped_pages, 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 0U);
+
+        // Unpark restores deferral (3) + 3 active slots (9) + commit (1) = 13 pages.
+        ASSERT_EQ(pool.unpark_all(), WARP_OK);
+        EXPECT_FALSE(pool.is_parked());
+        EXPECT_EQ(pool.metrics().mapped_pages, 13U);
+        EXPECT_EQ(pool.metrics().vram_bytes, 13ULL * kVmmPageBytes);
+        EXPECT_EQ(reservoir->in_use_pages(), 13U);
+
+        const auto a0 = pool.acquire_slot();
+        const auto a1 = pool.acquire_slot();
+        const auto a2 = pool.acquire_slot();
+        ASSERT_TRUE(a0.ok() && a1.ok() && a2.ok());
+        EXPECT_EQ(*a2.value, 2);
+        EXPECT_EQ(pool.acquire_slot().status, WARP_REFUSED_CAPACITY);
+
+        // Newly active slot 2 after park -> resize -> unpark matches pre-park decode bit-for-bit.
+        ASSERT_NO_FATAL_FAILURE(run_step_on_slot(*a2.value, d_out_after, true));
+        const auto before_h = d_out_before.download(stream.handle);
+        const auto after_h = d_out_after.download(stream.handle);
+        EXPECT_EQ(std::memcmp(before_h.data(), after_h.data(),
+                              static_cast<size_t>(geom.value_dim) * sizeof(__nv_bfloat16)),
+                  0);
+
+        ASSERT_EQ(pool.release_slot(*a0.value), WARP_OK);
+        ASSERT_EQ(pool.release_slot(*a1.value), WARP_OK);
+        ASSERT_EQ(pool.release_slot(*a2.value), WARP_OK);
+        pool.reset();
+    }
+
+    EXPECT_EQ(reservoir->in_use_pages(), 0U);
+    ASSERT_EQ(quiescer.unregister_stream(reinterpret_cast<VmmStreamHandle>(stream.handle)),
+              WARP_OK);
+}
+
 } // namespace
 } // namespace warp::gdn

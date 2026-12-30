@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::json;
-use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{
-    Gemma4GrammarCompiler, Gemma4Tokenizer, ResponseFormat, TOKEN_TOOL_CALL_START, ToolChoice,
-    ToolDefinition, ToolFunctionDefinition, translate_tools_to_lark,
+    Gemma4GrammarCompiler, Gemma4Tokenizer, TOKEN_TOOL_CALL_START, translate_tools_to_lark,
+};
+use warp_tokenizer::{
+    ResponseFormat, TokenizerError, ToolChoice, ToolDefinition, ToolFunctionDefinition,
 };
 
 use common::MatcherStepper;

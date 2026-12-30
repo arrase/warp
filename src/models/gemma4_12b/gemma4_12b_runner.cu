@@ -1094,6 +1094,10 @@ scheduler::BackendMediaInfo Gemma4_12bBackend::media_info() const noexcept {
         .supported = weights_->unified_enabled(),
         .has_weights = weights_->has_unified_weights(),
         .active_mode = weights_->unified_mode(),
+        .side_multiple = kVisionSideMultiple,
+        .max_tokens_per_image = kMaxVisionSoftTokensPerImage,
+        .media_embed_va_bytes = kMediaEmbedArenaVaBytes,
+        .vision_is_causal = false,
     };
     info.capabilities.audio = scheduler::AudioCapabilities{
         .supported = weights_->unified_enabled(),
@@ -1226,7 +1230,7 @@ warp_status_t Gemma4_12bBackend::encode_request_media(
         static_cast<size_t>(total_vis_tokens) + static_cast<size_t>(total_aud_tokens);
     const size_t hidden = static_cast<size_t>(weights_->config().dims.hidden_size);
     const size_t embed_bytes = total_media_tokens * hidden * sizeof(__nv_bfloat16);
-    if (embed_bytes == 0U || embed_bytes > scheduler::kMediaEmbedArenaVaBytes) {
+    if (embed_bytes == 0U || embed_bytes > kMediaEmbedArenaVaBytes) {
         return WARP_ERR_OUT_OF_MEMORY;
     }
 

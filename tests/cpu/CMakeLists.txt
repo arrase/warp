@@ -339,6 +339,29 @@ warp_add_cpu_test(
   LIBS warp_pipe_b_embgemma2_config nlohmann_json::nlohmann_json
 )
 
+warp_add_cpu_test(
+  NAME test_qwen4_35b_host
+  SOURCES
+    test_qwen4_35b_host.cpp
+    ${CMAKE_SOURCE_DIR}/src/models/qwen4_35b/qwen4_35b_config.cpp
+    ${CMAKE_SOURCE_DIR}/src/models/qwen4_35b/qwen4_35b_mrope.cpp
+  LIBS
+    warp_format
+    warp_gdn_host
+    warp_qsa_host
+    warp_4hc_host
+    warp_ple_host
+    warp_scheduler_core
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_include_directories(test_qwen4_35b_host PRIVATE
+  "${CMAKE_SOURCE_DIR}/src/models"
+  "${CMAKE_SOURCE_DIR}/src/models/qwen4_35b"
+  "${CMAKE_SOURCE_DIR}/src/internal"
+)
+
 add_executable(tsan_red_control
   tsan_red_control.cpp
 )
@@ -368,4 +391,5 @@ add_custom_target(warp_tsan_tests
     test_speculative_core
     test_prefix_cache
     test_scheduler_core
+    test_qwen4_35b_host
 )

@@ -25,8 +25,11 @@ BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
 DEFAULT_IMAGE_DSP_BIN = REPO_ROOT / "target" / "release" / "bench_image_dsp"
 DEFAULT_AUDIO_DSP_BIN = REPO_ROOT / "target" / "release" / "bench_audio_dsp"
+DEFAULT_QWEN4_TOKENIZER_BIN = REPO_ROOT / "target" / "release" / "bench_qwen4_tokenizer"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "qwen4_prims")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
+QWEN4_MODEL_ID = "qwen4:35b-a3b"
+EMBEDDING_GEMMA2_MODEL_ID = "embeddinggemma-2:latest"
 
 
 @dataclass(frozen=True)
@@ -69,7 +72,7 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         l2_baseline="l2_pplx_decider_4b.json",
         l3_baseline="l3_pplx_decider_4b.json",
     ),
-    "embeddinggemma-2:latest": ModelBenchSpec(
+    EMBEDDING_GEMMA2_MODEL_ID: ModelBenchSpec(
         slug="embeddinggemma_2",
         vision_suite="embgemma2_encoders",
         vision_section="vision",
@@ -79,11 +82,18 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
     ),
     "qwen4:35b-a3b": ModelBenchSpec(
         slug="qwen4_35b_a3b",
+        vision_suite="qwen_vit",
+        vision_section="vision",
+        l2_baseline="l2_qwen4_35b_a3b.json",
+        l3_baseline="l3_qwen4_35b_a3b.json",
+        # Keep Phase 22 baseline non-speculative (Phase 23 measures DFlash 2 net speedup against it)
+        # while keeping prefix caching enabled for l3_qwen4_prefix_cached_ttft_ms.
+        l3_server_args=("--speculative", "disabled"),
         include_gemm_ref=True,
     ),
 }
 _MODEL_ID_ALIASES: dict[str, str] = {
-    "embeddinggemma-2": "embeddinggemma-2:latest",
+    "embeddinggemma-2": EMBEDDING_GEMMA2_MODEL_ID,
 }
 
 
@@ -112,6 +122,7 @@ VALID_SUITES = frozenset(
         *MODEL_INDEPENDENT_SUITES,
         "image_dsp",
         "audio_dsp",
+        "qwen4_tokenizer",
         "io",
         "gemm_ref",
         *MODEL_GEMM_SUITES,
@@ -169,10 +180,27 @@ class _WarpModelInput:
 
 
 @dataclass(frozen=True)
+class SuiteRunConfig:
+    build_dir: Path
+    benchmarks_dir: Path
+    warp_files: Sequence[Path] = ()
+    model_id: str | None = None
+    suites: set[str] | None = None
+    skip_l2: bool = False
+    l3_options: L3SuiteOptions | None = None
+    image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN
+    audio_dsp_bin: Path = DEFAULT_AUDIO_DSP_BIN
+    qwen4_tokenizer_bin: Path = DEFAULT_QWEN4_TOKENIZER_BIN
+    embed_file: Path | None = None
+
+
+@dataclass(frozen=True)
 class _SuiteContext:
     build_dir: Path
     image_dsp_bin: Path
     audio_dsp_bin: Path
+    qwen4_tokenizer_bin: Path
+    embed_file: Path | None
     baselines_dir: Path
     reference_dir: Path
     tmp_dir: Path
@@ -209,30 +237,37 @@ def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tup
     return tuple(resolved)
 
 
+def _resolve_embed_file(
+    explicit_embed_file: Path | None,
+    warp_inputs: Sequence[_WarpModelInput],
+) -> Path | None:
+    if explicit_embed_file is not None:
+        return explicit_embed_file
+    return next(
+        (inp.warp_file for inp in warp_inputs if _normalize_model_id(inp.model_id) == EMBEDDING_GEMMA2_MODEL_ID),
+        None,
+    )
+
+
 @contextlib.contextmanager
-def _open_suite_run(  # noqa: PLR0913
-    build_dir: Path,
-    benchmarks_dir: Path,
-    warp_files: Sequence[Path],
-    l3_options: L3SuiteOptions | None,
-    *,
-    image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
-    audio_dsp_bin: Path = DEFAULT_AUDIO_DSP_BIN,
-) -> Iterator[_SuiteRunSetup]:
-    env = probe_environment(build_dir)
-    baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_dir = benchmarks_dir / "reference" / env.gpu_slug
-    warp_inputs = _resolve_warp_inputs(warp_files, reference_dir)
-    resolved_l3 = l3_options or L3SuiteOptions()
+def _open_suite_run(config: SuiteRunConfig) -> Iterator[_SuiteRunSetup]:
+    env = probe_environment(config.build_dir)
+    baselines_dir = config.benchmarks_dir / "baselines" / env.gpu_slug
+    reference_dir = config.benchmarks_dir / "reference" / env.gpu_slug
+    warp_inputs = _resolve_warp_inputs(config.warp_files, reference_dir)
+    resolved_embed_file = _resolve_embed_file(config.embed_file, warp_inputs)
+    resolved_l3 = config.l3_options or L3SuiteOptions()
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
         ctx = _SuiteContext(
-            build_dir=build_dir,
-            image_dsp_bin=image_dsp_bin,
-            audio_dsp_bin=audio_dsp_bin,
+            build_dir=config.build_dir,
+            image_dsp_bin=config.image_dsp_bin,
+            audio_dsp_bin=config.audio_dsp_bin,
+            qwen4_tokenizer_bin=config.qwen4_tokenizer_bin,
+            embed_file=resolved_embed_file,
             baselines_dir=baselines_dir,
             reference_dir=reference_dir,
             tmp_dir=Path(tmp_name),
-            warp_files=tuple(warp_files),
+            warp_files=tuple(config.warp_files),
         )
         yield _SuiteRunSetup(env=env, ctx=ctx, warp_inputs=warp_inputs, l3_options=resolved_l3)
 
@@ -516,6 +551,7 @@ def run_warp_bench(  # noqa: PLR0913
     *,
     level: str = "l1",
     model_id: str | None = None,
+    embed_file: Path | None = None,
 ) -> dict[str, Any]:
     resolved_output = _resolve_cli_path(output_path, "output_path")
     if level == "l2":
@@ -547,6 +583,8 @@ def run_warp_bench(  # noqa: PLR0913
         ]
         if warp_file is not None:
             cmd.extend(["--file", _resolve_cli_path(warp_file, "warp_file")])
+        if embed_file is not None and safe_suite == "qwen_vit":
+            cmd.extend(["--embed-file", _resolve_cli_path(embed_file, "embed_file")])
         if reference_path is not None:
             cmd.extend(["--reference", _resolve_cli_path(reference_path, "reference_path")])
         label = safe_suite
@@ -576,7 +614,7 @@ def _run_dsp_bench(
         "--output",
         resolved_output,
     ]
-    # Invoking the local Rust DSP benchmark binary with explicit argument list (no shell).
+    # Invoking the local Rust benchmark binary with explicit argument list (no shell).
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
@@ -592,6 +630,10 @@ def run_audio_dsp_bench(audio_dsp_bin: Path, gpu_slug: str, output_path: Path) -
     return _run_dsp_bench(audio_dsp_bin, "audio_dsp", gpu_slug, output_path)
 
 
+def run_qwen4_tokenizer_bench(qwen4_tokenizer_bin: Path, gpu_slug: str, output_path: Path) -> dict[str, Any]:
+    return _run_dsp_bench(qwen4_tokenizer_bin, "qwen4_tokenizer", gpu_slug, output_path)
+
+
 def run_bench_serve(  # noqa: PLR0913
     build_dir: Path,
     output_path: Path,
@@ -600,6 +642,7 @@ def run_bench_serve(  # noqa: PLR0913
     model_id: str,
     l3_options: L3SuiteOptions,
     l2_baseline_path: Path | None = None,
+    extra_model_path: Path | None = None,
 ) -> dict[str, Any]:
     safe_model_id = _validate_cli_token(model_id, "model_id")
     resolved_output = _resolve_cli_path(output_path, "output_path")
@@ -630,6 +673,8 @@ def run_bench_serve(  # noqa: PLR0913
                 str(l3_options.port),
             ]
         )
+        if extra_model_path is not None:
+            cmd.extend(["--extra-model-path", _resolve_cli_path(extra_model_path, "extra_model_path")])
         spec = _lookup_model_spec(model_id)
         if spec is not None:
             cmd.extend(f"--server-arg={server_arg}" for server_arg in spec.l3_server_args)
@@ -685,7 +730,8 @@ def _check_baseline_suite(
 
     current_path = ctx.tmp_dir / filename
     print(f"[bench_suite] RUN l1_{suite}")
-    run_warp_bench(ctx.build_dir, suite, current_path, warp_file, reference_path)
+    embed_arg = ctx.embed_file if suite == "qwen_vit" else None
+    run_warp_bench(ctx.build_dir, suite, current_path, warp_file, reference_path, embed_file=embed_arg)
     return run_bench_diff(baseline_path, current_path)
 
 
@@ -815,6 +861,7 @@ def _check_l3_baseline(
 
     spec = _lookup_model_spec(model_id)
     l2_path = ctx.baselines_dir / spec.l2_baseline if spec is not None and spec.l2_baseline is not None else None
+    extra_model_path = ctx.embed_file if _normalize_model_id(model_id) == QWEN4_MODEL_ID else None
     current_path = ctx.tmp_dir / filename
     print(f"[bench_suite] RUN {baseline_path.stem}")
     run_bench_serve(
@@ -824,6 +871,7 @@ def _check_l3_baseline(
         model_id=model_id,
         l3_options=l3_options,
         l2_baseline_path=l2_path,
+        extra_model_path=extra_model_path,
     )
     return run_bench_diff(baseline_path, current_path)
 
@@ -854,7 +902,11 @@ def _run_check_targets(
         for suite in MODEL_INDEPENDENT_SUITES
         if suites is None or suite in suites
     ]
-    for suite, dsp_bin in (("image_dsp", run.ctx.image_dsp_bin), ("audio_dsp", run.ctx.audio_dsp_bin)):
+    for suite, dsp_bin in (
+        ("image_dsp", run.ctx.image_dsp_bin),
+        ("audio_dsp", run.ctx.audio_dsp_bin),
+        ("qwen4_tokenizer", run.ctx.qwen4_tokenizer_bin),
+    ):
         if suites is None or suite in suites:
             results.append(_check_dsp_baseline(run.ctx, run.env, suite, dsp_bin))
     if run.warp_inputs and (suites is None or "io" in suites):
@@ -867,27 +919,9 @@ def _run_check_targets(
     return all(results)
 
 
-def run_check(  # noqa: PLR0913
-    build_dir: Path,
-    benchmarks_dir: Path,
-    warp_files: Sequence[Path] = (),
-    model_id: str | None = None,
-    *,
-    suites: set[str] | None = None,
-    skip_l2: bool = False,
-    l3_options: L3SuiteOptions | None = None,
-    image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
-    audio_dsp_bin: Path = DEFAULT_AUDIO_DSP_BIN,
-) -> int:
-    with _open_suite_run(
-        build_dir,
-        benchmarks_dir,
-        warp_files,
-        l3_options,
-        image_dsp_bin=image_dsp_bin,
-        audio_dsp_bin=audio_dsp_bin,
-    ) as run:
-        return 0 if _run_check_targets(run, model_id, skip_l2=skip_l2, suites=suites) else 1
+def run_check(config: SuiteRunConfig) -> int:
+    with _open_suite_run(config) as run:
+        return 0 if _run_check_targets(run, config.model_id, skip_l2=config.skip_l2, suites=config.suites) else 1
 
 
 def _validate_update_doc(label: str, doc: dict[str, Any]) -> str | None:
@@ -913,7 +947,8 @@ def _run_for_update(
     tmp_out = ctx.tmp_dir / target_path.name
     label = target_path.stem
     print(f"[bench_suite] RUN {label}")
-    doc = run_warp_bench(ctx.build_dir, suite, tmp_out, warp_file, reference_path)
+    embed_arg = ctx.embed_file if suite == "qwen_vit" else None
+    doc = run_warp_bench(ctx.build_dir, suite, tmp_out, warp_file, reference_path, embed_file=embed_arg)
     if (reason := _validate_update_doc(label, doc)) is not None:
         print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
         return None
@@ -948,6 +983,7 @@ def _run_l3_for_update(  # noqa: PLR0913
     tmp_out = ctx.tmp_dir / target_path.name
     label = target_path.stem
     print(f"[bench_suite] RUN {label}")
+    extra_model_path = ctx.embed_file if _normalize_model_id(model_id) == QWEN4_MODEL_ID else None
     doc = run_bench_serve(
         ctx.build_dir,
         tmp_out,
@@ -955,6 +991,7 @@ def _run_l3_for_update(  # noqa: PLR0913
         model_id=model_id,
         l3_options=l3_options,
         l2_baseline_path=l2_baseline_path,
+        extra_model_path=extra_model_path,
     )
     if (reason := _validate_update_doc(label, doc)) is not None:
         print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
@@ -1007,7 +1044,11 @@ def _stage_independent_updates(
         if tmp_out is None:
             return None
         staged.append((tmp_out, dst))
-    for suite, dsp_bin in (("image_dsp", ctx.image_dsp_bin), ("audio_dsp", ctx.audio_dsp_bin)):
+    for suite, dsp_bin in (
+        ("image_dsp", ctx.image_dsp_bin),
+        ("audio_dsp", ctx.audio_dsp_bin),
+        ("qwen4_tokenizer", ctx.qwen4_tokenizer_bin),
+    ):
         if suites is not None and suite not in suites:
             continue
         dst = ctx.baselines_dir / f"l1_{suite}.json"
@@ -1136,33 +1177,17 @@ def _stage_l3_updates(
     return True
 
 
-def run_update(  # noqa: PLR0913
-    build_dir: Path,
-    benchmarks_dir: Path,
-    warp_files: Sequence[Path] = (),
-    model_id: str | None = None,
-    *,
-    suites: set[str] | None = None,
-    skip_l2: bool = False,
-    l3_options: L3SuiteOptions | None = None,
-    image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
-    audio_dsp_bin: Path = DEFAULT_AUDIO_DSP_BIN,
-) -> int:
-    with _open_suite_run(
-        build_dir,
-        benchmarks_dir,
-        warp_files,
-        l3_options,
-        image_dsp_bin=image_dsp_bin,
-        audio_dsp_bin=audio_dsp_bin,
-    ) as run:
-        l2_targets, l3_targets = _resolve_suite_targets(run, model_id, skip_l2=skip_l2, suites=suites)
+def run_update(config: SuiteRunConfig) -> int:
+    with _open_suite_run(config) as run:
+        l2_targets, l3_targets = _resolve_suite_targets(
+            run, config.model_id, skip_l2=config.skip_l2, suites=config.suites
+        )
 
-        staged = _stage_independent_updates(run.ctx, run.env, suites)
+        staged = _stage_independent_updates(run.ctx, run.env, config.suites)
         if staged is None:
             return 1
 
-        if not _stage_io_and_models_update(run, suites, staged):
+        if not _stage_io_and_models_update(run, config.suites, staged):
             return 1
 
         staged_l2_by_model = _stage_l2_updates(run.ctx, l2_targets, staged)
@@ -1257,6 +1282,21 @@ def build_parser() -> argparse.ArgumentParser:
             help="Path to Rust bench_audio_dsp release binary (default: target/release/bench_audio_dsp).",
         )
         sub.add_argument(
+            "--qwen4-tokenizer-bin",
+            type=Path,
+            default=DEFAULT_QWEN4_TOKENIZER_BIN,
+            help=("Path to Rust bench_qwen4_tokenizer release binary (default: target/release/bench_qwen4_tokenizer)."),
+        )
+        sub.add_argument(
+            "--embed-file",
+            type=Path,
+            default=None,
+            help=(
+                "Optional embeddinggemma-2 .warp file forwarded to L1 qwen_vit (--embed-file) "
+                "and Qwen4 L3 coexistence (--extra-model-path)."
+            ),
+        )
+        sub.add_argument(
             "--benchmarks-dir",
             type=Path,
             default=REPO_ROOT / "benchmarks",
@@ -1274,30 +1314,20 @@ def main(argv: list[str] | None = None) -> int:
         skip_l3=args.skip_l3,
     )
     try:
-        suites = parse_suites_filter(args.suites)
-        if args.command == "check":
-            return run_check(
-                args.build,
-                args.benchmarks_dir,
-                args.warp_files,
-                args.model_id,
-                suites=suites,
-                skip_l2=args.skip_l2,
-                l3_options=l3_options,
-                image_dsp_bin=args.image_dsp_bin,
-                audio_dsp_bin=args.audio_dsp_bin,
-            )
-        return run_update(
-            args.build,
-            args.benchmarks_dir,
-            args.warp_files,
-            args.model_id,
-            suites=suites,
+        config = SuiteRunConfig(
+            build_dir=args.build,
+            benchmarks_dir=args.benchmarks_dir,
+            warp_files=args.warp_files,
+            model_id=args.model_id,
+            suites=parse_suites_filter(args.suites),
             skip_l2=args.skip_l2,
             l3_options=l3_options,
             image_dsp_bin=args.image_dsp_bin,
             audio_dsp_bin=args.audio_dsp_bin,
+            qwen4_tokenizer_bin=args.qwen4_tokenizer_bin,
+            embed_file=args.embed_file,
         )
+        return run_check(config) if args.command == "check" else run_update(config)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

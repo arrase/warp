@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 import zlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -38,6 +38,7 @@ from warp_bench.bench_suite import (
 )
 from warp_bench.nvml_helper import (
     HostRamPeakPoller,
+    HostRamPollSummary,
     NvmlMonitor,
     PollSummary,
     VramPeakPoller,
@@ -47,7 +48,10 @@ from warp_bench.nvml_helper import (
 from warp_bench.sse_client import HttpStatusError, KeepAliveHttpClient, StreamMetrics
 
 GEMMA4_26B_MODEL_ID = "gemma4:26b-a4b-it-qat"
+QWEN4_35B_MODEL_ID = "qwen4:35b-a3b"
 SPECULATIVE_MODES = ("auto", "enabled", "suffix_only", "disabled")
+KV_CODEC_MODES = ("auto", "bf16", "int8", "nvfp4_fwht256")
+PLE_PLACEMENT_MODES = ("auto", "nvme_iouring", "host_ram")
 
 L3_VALID_CASES = (
     "pp512",
@@ -131,6 +135,16 @@ L3_EMBGEMMA2_EXTRA_CASES = (
 )
 L3_EMBGEMMA2_ALL_CASES = (*L3_EMBGEMMA2_VALID_CASES, *L3_EMBGEMMA2_EXTRA_CASES)
 
+L3_QWEN4_TEXT_CASES = (
+    "ttft",
+    "tg_b1",
+    "prefix_cached",
+    "tools_xml_sse",
+)
+L3_QWEN4_VISION_CASES = ("vision_4096",)
+L3_QWEN4_COEXIST_65K_CASE = "coexist_qwen4_65k_vit_embgemma2"
+L3_QWEN4_ALL_CASES = (*L3_QWEN4_TEXT_CASES, *L3_QWEN4_VISION_CASES, L3_QWEN4_COEXIST_65K_CASE)
+
 L3_DECODE_OVERHEAD_LIMIT_PCT = 2.0
 L3_TTFT_OVERHEAD_LIMIT_MS = 1.5
 
@@ -145,6 +159,12 @@ GEMMA4_26B_GLOBAL_KV_BYTES_PER_TOKEN = 10_240
 GEMMA4_SWA_WINDOW = 1024
 # Derived from pplx-decider:4b.warp dense + readout VirtualArena weights (2.408 GiB).
 PPLX_DECIDER_ACTIVE_WEIGHT_BYTES = 2_585_356_288
+# Derived from src/models/qwen4_35b/qwen4_35b_weights.cu & qwen4_35b_config.cpp:
+# 40L dense FP8/BF16 + FP8 lm_head + top-8/256 NVFP4 experts + shared expert + 10L QSA INT8/Indexer K.
+QWEN4_35B_ACTIVE_WEIGHT_BYTES = 2_912_043_008
+QWEN4_35B_QSA_KV_BYTES_PER_TOKEN = 10_880
+QWEN4_35B_QSA_INDEXER_K_BYTES_PER_TOKEN = 640
+QWEN4_35B_QSA_INDEXER_BUDGET = 2048
 
 _BYTES_PER_MIB = 1024.0 * 1024.0
 _MIN_OVERHEAD_BASE = 1e-12
@@ -184,6 +204,19 @@ _UNIT_REQ_S = "req/s"
 _UNIT_Q_S = "q/s"
 _UNIT_EMB_S = "emb/s"
 _EMBGEMMA2_P0_ULTRA_SLA_MS = 2.5
+# L3 Python HTTP /v1/embeddings envelope matches Phase 20 (2.0 ms C-ABI P0-Ultra SLA is enforced
+# directly by l1_qwen_vit.json; solo L3 Python HTTP itself runs ~1.81 ms p50 / ~2.13 ms p95).
+_QWEN4_COEXIST_P0_ULTRA_SLA_MS = _EMBGEMMA2_P0_ULTRA_SLA_MS
+_QWEN4_4K_IMAGE_SIZE = 1024
+_QWEN4_65K_IMAGE_SIZE = 4096
+_QWEN4_4K_PATCHES = 4096
+_QWEN4_65K_PATCHES = 65536
+_QWEN4_TTFT_TARGET_TOKENS = 512
+_QWEN4_PREFIX_CACHE_WORDS = 3968
+_QWEN4_COEXIST_MIN_PROBES = 20
+_QWEN4_COEXIST_ENTRY_TIMEOUT_S = 0.5
+_QWEN4_COEXIST_ENTRY_POLL_S = 0.05
+_QWEN4_COEXIST_PROBE_INTERVAL_S = 0.2
 _EMBGEMMA2_DEFAULT_DIM = 768
 _EMBGEMMA2_RERANK_DIM = 256
 _EMBGEMMA2_B64_BATCH = 64
@@ -652,6 +685,28 @@ class PipeBCaseMetrics:
 
 
 @dataclass(frozen=True)
+class GdnCacheMetricsSnapshot:
+    evacuated_total: float = 0.0
+    restored_total: float = 0.0
+    live: int = 0
+    evicted_total: float = 0.0
+    pinned_bytes: float = 0.0
+    vram_gdn_bytes: float = 0.0
+    host_ple_bytes: float = 0.0
+
+
+@dataclass(frozen=True)
+class GdnCacheCaseMetrics:
+    evacuated: int = 0
+    restored: int = 0
+    live: int = 0
+    evicted: int = 0
+    pinned_bytes: int = 0
+    vram_gdn_mib: float | None = None
+    host_ple_mib: float | None = None
+
+
+@dataclass(frozen=True)
 class ServeBenchConfig:
     url: str | None = None
     warp_bin: Path | None = None
@@ -664,6 +719,8 @@ class ServeBenchConfig:
     server_pid: int | None = None
     server_args: tuple[str, ...] = ()
     speculative: str | None = None
+    kv_codec: str | None = None
+    ple_placement: str | None = None
     moe_vram_budget: str | None = None
     startup_timeout_s: float = 180.0
     model_id: str | None = None
@@ -767,6 +824,25 @@ def _default_embgemma2_cases(
     return tuple(cases)
 
 
+def _default_qwen4_cases(
+    *,
+    has_extra_models: bool,
+    coexist_models: tuple[str, ...],
+    include_vision: bool,
+) -> tuple[str, ...]:
+    cases = list(L3_QWEN4_TEXT_CASES)
+    if include_vision:
+        cases.extend(L3_QWEN4_VISION_CASES)
+    if has_extra_models or any(is_embedding_gemma2_model(mid) for mid in coexist_models):
+        cases.append(L3_QWEN4_COEXIST_65K_CASE)
+    return tuple(cases)
+
+
+def _default_gemma4_26b_cases(*, speculative: str | None, include_vision: bool) -> tuple[str, ...]:
+    text_cases = L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_TEXT_CASES
+    return (*text_cases, *L3_GEMMA4_26B_VISION_CASES) if include_vision else text_cases
+
+
 def default_l3_cases(
     model_id: str | None,
     *,
@@ -780,11 +856,14 @@ def default_l3_cases(
         return _default_embgemma2_cases(has_extra_models=has_extra_models, coexist_models=coexist_models)
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES if has_extra_models else L3_PPLX_VALID_CASES
-    if model_id == GEMMA4_26B_MODEL_ID:
-        text_cases: tuple[str, ...] = (
-            L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_TEXT_CASES
+    if model_id == QWEN4_35B_MODEL_ID:
+        return _default_qwen4_cases(
+            has_extra_models=has_extra_models,
+            coexist_models=coexist_models,
+            include_vision=include_vision,
         )
-        return (*text_cases, *L3_GEMMA4_26B_VISION_CASES) if include_vision else text_cases
+    if model_id == GEMMA4_26B_MODEL_ID:
+        return _default_gemma4_26b_cases(speculative=speculative, include_vision=include_vision)
     gemma12b_text: tuple[str, ...] = (
         L3_GEMMA4_12B_TEXT_ALL_CASES if speculative in ("enabled", "suffix_only") else L3_VALID_CASES
     )
@@ -798,6 +877,8 @@ def _valid_cases_for_model(model_id: str | None) -> tuple[str, ...]:
         return L3_EMBGEMMA2_ALL_CASES
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES
+    if model_id == QWEN4_35B_MODEL_ID:
+        return L3_QWEN4_ALL_CASES
     if model_id == GEMMA4_26B_MODEL_ID:
         return L3_GEMMA4_26B_ALL_CASES
     return L3_GEMMA4_12B_ALL_CASES
@@ -1521,6 +1602,70 @@ def build_pipe_b_case_extras(
     return extras
 
 
+def parse_gdn_cache_metrics(prom_text: str, *, model_id: str | None = None) -> GdnCacheMetricsSnapshot:
+    """Parse the 5 GDN/PLE Prefix Cache snapshot Prometheus metrics plus GDN/PLE gauges."""
+    if not prom_text:
+        return GdnCacheMetricsSnapshot()
+    prom = parse_prometheus_metrics(prom_text)
+    vram_gdn_bytes = _pick_model_or_engine_metric(
+        prom_text,
+        prom,
+        model_metric="warp_model_vram_gdn_bytes",
+        engine_metric="warp_engine_vram_gdn_bytes",
+        model_id=model_id,
+    )
+    host_ple_bytes = _pick_model_or_engine_metric(
+        prom_text,
+        prom,
+        model_metric="warp_model_host_ple_bytes",
+        engine_metric="warp_engine_host_ple_bytes",
+        model_id=model_id,
+    )
+    return GdnCacheMetricsSnapshot(
+        evacuated_total=_extract_metric_by_suffix(prom, "gdn_snapshots_evacuated_total"),
+        restored_total=_extract_metric_by_suffix(prom, "gdn_snapshots_restored_total"),
+        live=round(_extract_metric_by_suffix(prom, "gdn_snapshots_live")),
+        evicted_total=_extract_metric_by_suffix(prom, "gdn_snapshots_evicted_total"),
+        pinned_bytes=_extract_metric_by_suffix(prom, "gdn_snapshots_pinned_bytes"),
+        vram_gdn_bytes=vram_gdn_bytes,
+        host_ple_bytes=host_ple_bytes,
+    )
+
+
+def compute_gdn_cache_metrics_delta(
+    before: GdnCacheMetricsSnapshot,
+    after: GdnCacheMetricsSnapshot,
+) -> GdnCacheCaseMetrics:
+    """Compute per-case GDN/PLE Prefix Cache counter deltas and gauge snapshots."""
+    return GdnCacheCaseMetrics(
+        evacuated=max(0, round(after.evacuated_total - before.evacuated_total)),
+        restored=max(0, round(after.restored_total - before.restored_total)),
+        live=after.live,
+        evicted=max(0, round(after.evicted_total - before.evicted_total)),
+        pinned_bytes=max(0, round(after.pinned_bytes)),
+        vram_gdn_mib=(after.vram_gdn_bytes / _BYTES_PER_MIB) if after.vram_gdn_bytes > 0.0 else None,
+        host_ple_mib=(after.host_ple_bytes / _BYTES_PER_MIB) if after.host_ple_bytes > 0.0 else None,
+    )
+
+
+def merge_gdn_cache_extras(
+    extras: dict[str, int | float] | None,
+    delta: GdnCacheCaseMetrics,
+) -> dict[str, int | float]:
+    """Attach the 5 GDN/PLE Prefix Cache counters and optional memory gauges to case extras."""
+    merged: dict[str, int | float] = dict(extras) if extras is not None else {}
+    merged["gdn_snapshots_evacuated"] = delta.evacuated
+    merged["gdn_snapshots_restored"] = delta.restored
+    merged["gdn_snapshots_live"] = delta.live
+    merged["gdn_snapshots_evicted"] = delta.evicted
+    merged["gdn_snapshots_pinned_bytes"] = delta.pinned_bytes
+    if delta.vram_gdn_mib is not None:
+        merged["vram_gdn_mib"] = delta.vram_gdn_mib
+    if delta.host_ple_mib is not None:
+        merged["host_ple_mib"] = delta.host_ple_mib
+    return merged
+
+
 def read_warp_header_sha256(warp_path: Path) -> str | None:
     """Read the 32-byte header SHA-256 hex digest from a .warp v1 file."""
     with warp_path.open("rb") as handle:
@@ -1796,6 +1941,10 @@ def _launch_warp_server(
         cmd.extend(["--api-key", config.api_key])
     if config.speculative is not None:
         cmd.extend(["--speculative", config.speculative])
+    if config.kv_codec is not None:
+        cmd.extend(["--kv-codec", config.kv_codec])
+    if config.ple_placement is not None:
+        cmd.extend(["--ple-placement", config.ple_placement])
     if config.moe_vram_budget is not None:
         cmd.extend(["--moe-vram-budget", config.moe_vram_budget])
     cmd.extend(config.server_args)
@@ -2022,6 +2171,7 @@ _CHAT_MULTIMODAL_CASES: dict[str, _MultimodalCaseSpec] = {
 _KNOWN_ACTIVE_WEIGHT_BYTES: dict[str, int] = {
     GEMMA4_26B_MODEL_ID: GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
     DEFAULT_L2_MODEL_ID: GEMMA4_12B_ACTIVE_WEIGHT_BYTES,
+    QWEN4_35B_MODEL_ID: QWEN4_35B_ACTIVE_WEIGHT_BYTES,
 }
 
 
@@ -2045,6 +2195,9 @@ def _resolve_kv_bytes_per_seq(model_id: str, avg_ctx: int) -> int:
     if model_id == GEMMA4_26B_MODEL_ID:
         swa_tokens = min(avg_ctx, GEMMA4_SWA_WINDOW)
         return swa_tokens * GEMMA4_26B_SWA_KV_BYTES_PER_TOKEN + avg_ctx * GEMMA4_26B_GLOBAL_KV_BYTES_PER_TOKEN
+    if model_id == QWEN4_35B_MODEL_ID:
+        qsa_tokens = min(avg_ctx, QWEN4_35B_QSA_INDEXER_BUDGET)
+        return qsa_tokens * QWEN4_35B_QSA_KV_BYTES_PER_TOKEN + avg_ctx * QWEN4_35B_QSA_INDEXER_K_BYTES_PER_TOKEN
     return 0
 
 
@@ -2561,6 +2714,21 @@ def _merge_multimodal_telemetry_extras(
     return merged or None
 
 
+async def _measure_payload_ttfts(
+    ctx: _RunContext,
+    pass_payloads: Sequence[dict[str, Any]],
+) -> tuple[list[float], PollSummary, HostRamPollSummary]:
+    ttft_samples: list[float] = []
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for payload in pass_payloads:
+            metrics = await ctx.client.stream_chat_completion(payload)
+            ttft_samples.append(metrics.ttft_ms)
+        return ttft_samples, poller.stop(), ram_poller.stop()
+
+
 async def _run_multimodal_case(ctx: _RunContext, spec: _MultimodalCaseSpec) -> list[dict[str, Any]]:
     await ctx.client.prewarm(1)
     gen_tokens = spec.default_gen_tokens if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
@@ -2572,17 +2740,7 @@ async def _run_multimodal_case(ctx: _RunContext, spec: _MultimodalCaseSpec) -> l
     pass_payloads = [_build_multimodal_payload(ctx, spec, ctx.next_nonce(), gen_tokens) for _ in range(ctx.passes)]
     prom_before_text = await scrape_prometheus_text(ctx.client)
     p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
-
-    ttft_samples: list[float] = []
-    with (
-        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
-        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
-    ):
-        for payload in pass_payloads:
-            metrics = await ctx.client.stream_chat_completion(payload)
-            ttft_samples.append(metrics.ttft_ms)
-        poll = poller.stop()
-        ram_poll = ram_poller.stop()
+    ttft_samples, poll, ram_poll = await _measure_payload_ttfts(ctx, pass_payloads)
 
     prom_after_text = await scrape_prometheus_text(ctx.client)
     p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
@@ -2661,7 +2819,7 @@ def _evaluate_overhead_row(
     status = "INFO"
     violation: str | None = None
 
-    if suffix in ("tg128_b1_tok_s", "tg128_b2_tok_s", "tg128_b4_tok_s"):
+    if suffix in ("tg128_b1_tok_s", "tg128_b2_tok_s", "tg128_b4_tok_s", "qwen4_tg_b1_tok_s"):
         pct_change = ((l3_p50 - l2_p50) / max(l2_p50, _MIN_OVERHEAD_BASE)) * 100.0
         delta_str = f"{pct_change:+.2f}%"
         gate = f"> -{L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}%"
@@ -2700,6 +2858,9 @@ _L3_TO_L2_OVERHEAD_ALIASES: dict[str, str] = {
     "l3_embed_text_b1_s32_b64_ms": "l2_embed_text_b1_s32_ms",
     "l3_embed_image_single_ms": "l2_embed_image_1img_ms",
     "l3_embed_trimodal_ms": "l2_embed_trimodal_e2e_ms",
+    "l3_qwen4_tg_b1_tok_s": "l2_tg128_b1_prose_tok_s",
+    "l3_qwen4_prefix_cached_ttft_ms": "l2_pp4096_cached_ttft_ms",
+    "l3_qwen4_vision_4096_ttft_ms": "l2_vision_4096_ttft_ms",
 }
 
 
@@ -2744,7 +2905,7 @@ def _validate_serve_cases(config: ServeBenchConfig) -> None:
         raise ValueError("--cases must not contain empty entries")
     if config.warp_bin is None or config.extra_model_paths:
         return
-    coexist_requiring_extra = (L3_PPLX_COEXIST_CASE, *L3_EMBGEMMA2_EXTRA_CASES)
+    coexist_requiring_extra = (L3_PPLX_COEXIST_CASE, *L3_EMBGEMMA2_EXTRA_CASES, L3_QWEN4_COEXIST_65K_CASE)
     for case_name in config.cases:
         if case_name in coexist_requiring_extra:
             raise ValueError(f"--cases {case_name!r} with --warp-bin requires --extra-model-path")
@@ -2754,6 +2915,12 @@ def _validate_serve_flags(config: ServeBenchConfig) -> None:
     if config.speculative is not None and config.speculative not in SPECULATIVE_MODES:
         valid = ", ".join(SPECULATIVE_MODES)
         raise ValueError(f"unsupported --speculative {config.speculative!r} (expected one of: {valid})")
+    if config.kv_codec is not None and config.kv_codec not in KV_CODEC_MODES:
+        valid = ", ".join(KV_CODEC_MODES)
+        raise ValueError(f"unsupported --kv-codec {config.kv_codec!r} (expected one of: {valid})")
+    if config.ple_placement is not None and config.ple_placement not in PLE_PLACEMENT_MODES:
+        valid = ", ".join(PLE_PLACEMENT_MODES)
+        raise ValueError(f"unsupported --ple-placement {config.ple_placement!r} (expected one of: {valid})")
     if config.moe_vram_budget is not None and not _BYTE_SIZE_RE.fullmatch(config.moe_vram_budget.strip()):
         raise ValueError(
             f"invalid --moe-vram-budget {config.moe_vram_budget!r} (expected integer bytes or KiB/MiB/GiB)"
@@ -3835,11 +4002,547 @@ async def _execute_embgemma2_l3_cases(ctx: _RunContext, case_keys: tuple[str, ..
     return cases_out
 
 
+def _make_qwen4_shared_prefix() -> str:
+    n_words = len(_PROMPT_WORDS)
+    body = " ".join(_PROMPT_WORDS[(i * 11 + 5) % n_words] for i in range(_QWEN4_PREFIX_CACHE_WORDS))
+    return f"Shared Qwen4 engineering context dossier: {body}."
+
+
+def _build_qwen4_image_payload(
+    ctx: _RunContext,
+    *,
+    image_size: int,
+    seed: int,
+    nonce: int,
+    max_tokens: int,
+) -> dict[str, Any]:
+    return _base_chat_payload(
+        ctx,
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": make_deterministic_png_data_uri(image_size, image_size, seed=seed)},
+                    },
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Qwen4 visual query #{nonce:06d}. "
+                            "Describe the main colors and geometric pattern in one concise sentence."
+                        ),
+                    },
+                ],
+            }
+        ],
+        max_tokens=max_tokens,
+    )
+
+
+def _resolve_qwen4_coexist_embed_id(ctx: _RunContext) -> str:
+    if ctx.coexist_model_override and is_embedding_gemma2_model(ctx.coexist_model_override):
+        return ctx.coexist_model_override
+    for mid in ctx.coexist_models:
+        if is_embedding_gemma2_model(mid):
+            return mid
+    return EMBEDDING_GEMMA2_MODEL_ID
+
+
+async def _collect_qwen4_case_extras(
+    ctx: _RunContext,
+    prom_before_text: str,
+    poll: PollSummary,
+    ram_poll: HostRamPollSummary,
+    *,
+    multimodal_passes: int | None = None,
+) -> tuple[str, float, dict[str, int | float]]:
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
+    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
+    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
+    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
+    p16_delta = compute_phase16_metrics_delta(p16_before, p16_after)
+    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
+    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    base_extras = build_phase16_case_extras(
+        p16_delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        force_include=True,
+    )
+    if multimodal_passes is not None:
+        base_extras = _merge_multimodal_telemetry_extras(
+            base_extras,
+            prom_before_text,
+            prom_after_text,
+            model_id=ctx.model_id,
+            passes=multimodal_passes,
+        )
+    extras = merge_gdn_cache_extras(base_extras, gdn_delta)
+    return prom_after_text, pinned_mib, extras
+
+
+async def _run_qwen4_ttft_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+
+    async def send_prefill(prompt: str) -> StreamMetrics:
+        return await ctx.client.stream_chat_completion(
+            _base_chat_payload(ctx, [{"role": "user", "content": prompt}], max_tokens=1)
+        )
+
+    word_budget = await calibrate_cold_word_budget(
+        send_prefill,
+        target_tokens=_QWEN4_TTFT_TARGET_TOKENS,
+        warmup=ctx.warmup,
+        next_nonce=ctx.next_nonce,
+    )
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+
+    ttft_samples: list[float] = []
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for _ in range(ctx.passes):
+            prompt = make_cold_prompt(_QWEN4_TTFT_TARGET_TOKENS, nonce=ctx.next_nonce(), word_budget=word_budget)
+            metrics = await send_prefill(prompt)
+            ttft_samples.append(metrics.ttft_ms)
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    return [
+        _make_l3_case(
+            case_id="l3_qwen4_ttft_p50_ms",
+            metric="ttft",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(ttft_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
+        )
+    ]
+
+
+async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    gen_tokens = ctx.max_tokens
+
+    async def run_once() -> StreamMetrics:
+        payload = _base_chat_payload(
+            ctx,
+            [{"role": "user", "content": make_decode_prompt(nonce=ctx.next_nonce(), slot=0)}],
+            max_tokens=gen_tokens,
+        )
+        return await ctx.client.stream_chat_completion(payload)
+
+    for _ in range(ctx.warmup):
+        await run_once()
+
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+
+    tok_s_samples: list[float] = []
+    itl_samples: list[float] = []
+    prompt_tokens_observed = 128
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for _ in range(ctx.passes):
+            metrics = await run_once()
+            tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
+            if metrics.prompt_tokens > 0:
+                prompt_tokens_observed = metrics.prompt_tokens
+            itl_samples.extend(metrics.itl_ms_list)
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    prom_after_text, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    tok_s_stats = compute_stats(tok_s_samples)
+    mbu_pct = _resolve_case_mbu(
+        ctx,
+        _MbuQuery(
+            l2_case_id="l2_tg512_b1_tok_s",
+            tok_s_p50=tok_s_stats.p50,
+            batch_size=1,
+            prompt_tokens=prompt_tokens_observed,
+            gen_tokens=gen_tokens,
+        ),
+        prom_after_text,
+    )
+    if itl_samples:
+        extras["itl_p50_ms"] = compute_stats(itl_samples).p50
+    return [
+        _make_l3_case(
+            case_id="l3_qwen4_tg_b1_tok_s",
+            metric="decode_throughput",
+            unit=_UNIT_TOK_S,
+            direction="higher_is_better",
+            stats=tok_s_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            mbu_pct=mbu_pct,
+            extras=extras,
+        )
+    ]
+
+
+async def _run_qwen4_prefix_cached_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    shared_prefix = _make_qwen4_shared_prefix()
+
+    async def send_turn(turn_idx: int) -> StreamMetrics:
+        prompt = f"{shared_prefix} Turn {turn_idx:06d}: state the main subsystem name in one word."
+        return await ctx.client.stream_chat_completion(
+            _base_chat_payload(ctx, [{"role": "user", "content": prompt}], max_tokens=1)
+        )
+
+    # Prime the hybrid 4-plane (KV + GDN + QSA + PLE) Prefix Cache once.
+    await send_turn(0)
+    for _ in range(ctx.warmup):
+        await send_turn(ctx.next_nonce())
+
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+
+    ttft_samples: list[float] = []
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for _ in range(ctx.passes):
+            metrics = await send_turn(ctx.next_nonce())
+            ttft_samples.append(metrics.ttft_ms)
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    return [
+        _make_l3_case(
+            case_id="l3_qwen4_prefix_cached_ttft_ms",
+            metric="ttft_cached",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(ttft_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
+        )
+    ]
+
+
+async def _run_qwen4_tools_xml_sse_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    for _ in range(ctx.warmup):
+        await ctx.client.stream_chat_completion(_build_llg_payload(ctx, "tg128_b1_llg_tools", ctx.next_nonce()))
+
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+
+    e2e_samples: list[float] = []
+    ttft_samples: list[float] = []
+    tok_s_samples: list[float] = []
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for _ in range(ctx.passes):
+            metrics = await ctx.client.stream_chat_completion(
+                _build_llg_payload(ctx, "tg128_b1_llg_tools", ctx.next_nonce())
+            )
+            e2e_samples.append(metrics.e2e_ms)
+            ttft_samples.append(metrics.ttft_ms)
+            tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    extras["ttft_p50_ms"] = compute_stats(ttft_samples).p50
+    extras["decode_tok_s_p50"] = compute_stats(tok_s_samples).p50
+    return [
+        _make_l3_case(
+            case_id="l3_qwen4_tools_xml_sse_ms",
+            metric="tools_xml_sse_latency",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(e2e_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
+        )
+    ]
+
+
+async def _run_qwen4_vision_4096_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    gen_tokens = _VISION_GEN_TOKENS if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
+    for _ in range(ctx.warmup):
+        nonce = ctx.next_nonce()
+        payload = _build_qwen4_image_payload(
+            ctx, image_size=_QWEN4_4K_IMAGE_SIZE, seed=nonce, nonce=nonce, max_tokens=gen_tokens
+        )
+        await ctx.client.stream_chat_completion(payload)
+
+    pass_nonces = [ctx.next_nonce() for _ in range(ctx.passes)]
+    pass_payloads = [
+        _build_qwen4_image_payload(
+            ctx,
+            image_size=_QWEN4_4K_IMAGE_SIZE,
+            seed=nonce,
+            nonce=nonce,
+            max_tokens=gen_tokens,
+        )
+        for nonce in pass_nonces
+    ]
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    ttft_samples, poll, ram_poll = await _measure_payload_ttfts(ctx, pass_payloads)
+    _, pinned_mib, merged = await _collect_qwen4_case_extras(
+        ctx,
+        prom_before_text,
+        poll,
+        ram_poll,
+        multimodal_passes=ctx.passes,
+    )
+    merged["patches"] = _QWEN4_4K_PATCHES
+    merged["image_size"] = _QWEN4_4K_IMAGE_SIZE
+    return [
+        _make_l3_case(
+            case_id="l3_qwen4_vision_4096_ttft_ms",
+            metric="vision_ttft",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(ttft_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=merged,
+        )
+    ]
+
+
+async def _run_background_qwen4_65k_vit(
+    ctx: _RunContext,
+    *,
+    image_data_uri: str,
+    started_event: asyncio.Event,
+) -> StreamMetrics:
+    try:
+        nonce = ctx.next_nonce()
+        payload = _base_chat_payload(
+            ctx,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": image_data_uri}},
+                        {
+                            "type": "text",
+                            "text": f"Ultra-high-res visual query #{nonce:06d}. Name the dominant color.",
+                        },
+                    ],
+                }
+            ],
+            max_tokens=1,
+        )
+    finally:
+        started_event.set()
+    return await ctx.client.stream_chat_completion(payload)
+
+
+async def _wait_for_qwen4_vit_gpu_entry(
+    ctx: _RunContext,
+    *,
+    embed_model_id: str,
+    vit_task: asyncio.Task[StreamMetrics],
+    yields_baseline: float,
+) -> None:
+    deadline = time.monotonic() + _QWEN4_COEXIST_ENTRY_TIMEOUT_S
+    while not vit_task.done():
+        probe_payload = build_embed_short_text_payload(embed_model_id, encoding_format="base64", nonce=ctx.next_nonce())
+        await _send_embeddings(ctx.client, probe_payload, expected_count=1)
+        if vit_task.done():
+            break
+        poll_pb = parse_pipe_b_metrics(await scrape_prometheus_text(ctx.client))
+        if poll_pb.pipe_a_preempt_yields_total > yields_baseline:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
+        await asyncio.sleep(min(_QWEN4_COEXIST_ENTRY_POLL_S, remaining))
+    if vit_task.done():
+        await vit_task
+
+
+async def _probe_qwen4_coexist_window(
+    ctx: _RunContext,
+    *,
+    pass_payloads: list[dict[str, Any]],
+    vit_task: asyncio.Task[StreamMetrics],
+) -> list[float]:
+    lat_samples: list[float] = []
+    for idx, payload in enumerate(pass_payloads):
+        if vit_task.done():
+            await vit_task
+            break
+        lat_samples.append(await _send_embeddings(ctx.client, payload, expected_count=1))
+        if idx + 1 < len(pass_payloads) and _QWEN4_COEXIST_PROBE_INTERVAL_S > 0.0 and not vit_task.done():
+            await asyncio.sleep(_QWEN4_COEXIST_PROBE_INTERVAL_S)
+    return lat_samples
+
+
+async def _run_coexist_qwen4_65k_vit_embgemma2_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(2)
+    embed_model_id = _resolve_qwen4_coexist_embed_id(ctx)
+    effective_passes = (
+        max(ctx.passes, _QWEN4_COEXIST_MIN_PROBES) if ctx.passes >= _PPLX_DEFAULT_PASSES_THRESHOLD else ctx.passes
+    )
+    for _ in range(ctx.warmup):
+        warmup_payload = build_embed_short_text_payload(
+            embed_model_id, encoding_format="base64", nonce=ctx.next_nonce()
+        )
+        await _send_embeddings(ctx.client, warmup_payload, expected_count=1)
+
+    # Pre-encode the real 4096x4096 (65,536-patch) RGB PNG and embed probes before polling.
+    image_65k_uri = make_deterministic_png_data_uri(_QWEN4_65K_IMAGE_SIZE, _QWEN4_65K_IMAGE_SIZE, seed=65536)
+    pass_payloads = [
+        build_embed_short_text_payload(embed_model_id, encoding_format="base64", nonce=ctx.next_nonce())
+        for _ in range(effective_passes)
+    ]
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    vision_images_before = parse_prometheus_metrics(prom_before_text).get("warp_engine_vision_images_total", 0.0)
+    yields_baseline = parse_pipe_b_metrics(prom_before_text).pipe_a_preempt_yields_total
+    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
+
+    started_event = asyncio.Event()
+    vit_task = asyncio.create_task(
+        _run_background_qwen4_65k_vit(
+            ctx,
+            image_data_uri=image_65k_uri,
+            started_event=started_event,
+        )
+    )
+
+    try:
+        await started_event.wait()
+        await asyncio.sleep(0)
+        await _wait_for_qwen4_vit_gpu_entry(
+            ctx,
+            embed_model_id=embed_model_id,
+            vit_task=vit_task,
+            yields_baseline=yields_baseline,
+        )
+        pb_before = parse_pipe_b_metrics(await scrape_prometheus_text(ctx.client))
+        with (
+            VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+            HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+        ):
+            lat_samples = await _probe_qwen4_coexist_window(
+                ctx,
+                pass_payloads=pass_payloads,
+                vit_task=vit_task,
+            )
+            poll = poller.stop()
+            ram_poll = ram_poller.stop()
+        await vit_task
+    except BaseException:
+        vit_task.cancel()
+        with contextlib.suppress(BaseException):
+            await vit_task
+        raise
+
+    if not lat_samples:
+        raise RuntimeError(
+            "coexist_qwen4_65k_vit_embgemma2: zero /v1/embeddings probes overlapped while QwenViT was actively running"
+        )
+
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    vision_images_after = parse_prometheus_metrics(prom_after_text).get("warp_engine_vision_images_total", 0.0)
+    vision_images_delta = round(vision_images_after - vision_images_before)
+    if vision_images_delta < 1:
+        raise RuntimeError(
+            "coexist_qwen4_65k_vit_embgemma2: warp_engine_vision_images_total did not increment "
+            f"(before={vision_images_before:.0f}, after={vision_images_after:.0f})"
+        )
+
+    pb_after = parse_pipe_b_metrics(prom_after_text)
+    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
+    pb_delta = compute_pipe_b_metrics_delta(pb_before, pb_after)
+    if pb_after.green_ctx_active == 0 and pb_delta.pipe_a_preempt_yields <= 0:
+        raise RuntimeError(
+            "coexist_qwen4_65k_vit_embgemma2: zero Pipeline A preemption yields observed during measured probes "
+            "(QwenViT did not overlap on GPU)"
+        )
+    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
+    pinned_mib = pb_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    base_extras = build_pipe_b_case_extras(
+        pb_delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+    )
+    mm_extras = _merge_multimodal_telemetry_extras(
+        base_extras,
+        prom_before_text,
+        prom_after_text,
+        model_id=ctx.model_id,
+        passes=1,
+    )
+    merged = merge_gdn_cache_extras(mm_extras, gdn_delta)
+    merged["patches"] = _QWEN4_65K_PATCHES
+    merged["image_size"] = _QWEN4_65K_IMAGE_SIZE
+    merged["qwen4_vit_requests_completed"] = 1
+    merged["qwen4_vit_overlapping_probes"] = len(lat_samples)
+    merged["qwen4_vit_vision_images"] = vision_images_delta
+    return [
+        _make_l3_case(
+            case_id="l3_coexist_qwen4_65k_vit_embgemma2_ms",
+            metric="embed_coexist_qwen4_65k_vit_latency",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(lat_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            sla_limit=_QWEN4_COEXIST_P0_ULTRA_SLA_MS,
+            extras=merged,
+        )
+    ]
+
+
+async def _execute_qwen4_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    handlers: dict[str, Callable[[_RunContext], Awaitable[list[dict[str, Any]]]]] = {
+        "ttft": _run_qwen4_ttft_case,
+        "tg_b1": _run_qwen4_tg_b1_case,
+        "prefix_cached": _run_qwen4_prefix_cached_case,
+        "tools_xml_sse": _run_qwen4_tools_xml_sse_case,
+        "vision_4096": _run_qwen4_vision_4096_case,
+        L3_QWEN4_COEXIST_65K_CASE: _run_coexist_qwen4_65k_vit_embgemma2_case,
+    }
+    cases_out: list[dict[str, Any]] = []
+    for case_key in case_keys:
+        if case_key in handlers:
+            cases_out.extend(await handlers[case_key](ctx))
+    return cases_out
+
+
 async def _execute_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
     if ctx.model_id == PPLX_DECIDER_MODEL_ID:
         return await _execute_pplx_l3_cases(ctx, case_keys)
     if is_embedding_gemma2_model(ctx.model_id):
         return await _execute_embgemma2_l3_cases(ctx, case_keys)
+    if ctx.model_id == QWEN4_35B_MODEL_ID:
+        return await _execute_qwen4_l3_cases(ctx, case_keys)
     cases_out: list[dict[str, Any]] = []
     for case_key in case_keys:
         if case_key in _CHAT_PREFILL_CASES:
@@ -3983,7 +4686,7 @@ async def _resolve_effective_l3_cases(
 
     if config.include_vision is not None:
         include_vision = config.include_vision
-    elif resolved_model == GEMMA4_26B_MODEL_ID:
+    elif resolved_model in (GEMMA4_26B_MODEL_ID, QWEN4_35B_MODEL_ID):
         include_vision = await _server_supports_vision(client, resolved_model)
     elif resolved_model == DEFAULT_L2_MODEL_ID:
         include_vision = await _server_supports_multimodal(client, resolved_model)
@@ -4127,6 +4830,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Speculative mode forwarded to 'warp serve' (auto, enabled, suffix_only, disabled).",
     )
     parser.add_argument(
+        "--kv-codec",
+        type=str,
+        choices=KV_CODEC_MODES,
+        default=None,
+        help="KV cache codec forwarded to 'warp serve' (auto, bf16, int8, nvfp4_fwht256).",
+    )
+    parser.add_argument(
+        "--ple-placement",
+        type=str,
+        choices=PLE_PLACEMENT_MODES,
+        default=None,
+        help="PLE Engram placement forwarded to 'warp serve' (auto, nvme_iouring, host_ram).",
+    )
+    parser.add_argument(
         "--moe-vram-budget",
         type=str,
         default=None,
@@ -4142,6 +4859,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"Comma-separated subset of cases (gemma4:12b: {', '.join(L3_GEMMA4_12B_ALL_CASES)}; "
             f"gemma4:26b: {', '.join(L3_GEMMA4_26B_VALID_CASES)}; "
             f"pplx-decider:4b: {', '.join(L3_PPLX_ALL_CASES)}; "
+            f"qwen4:35b-a3b: {', '.join(L3_QWEN4_ALL_CASES)}; "
             f"embeddinggemma-2:latest: {', '.join(L3_EMBGEMMA2_ALL_CASES)})."
         ),
     )
@@ -4201,6 +4919,8 @@ def main(argv: list[str] | None = None) -> int:
             server_pid=args.server_pid,
             server_args=tuple(args.server_arg),
             speculative=args.speculative,
+            kv_codec=args.kv_codec,
+            ple_placement=args.ple_placement,
             moe_vram_budget=args.moe_vram_budget,
             startup_timeout_s=args.startup_timeout,
             model_id=args.model,

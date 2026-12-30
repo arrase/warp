@@ -1,4 +1,8 @@
 use crate::ParsedDelta;
+use crate::common::{
+    StreamParserCommon, impl_stream_parser_common_accessors, push_json_escaped,
+    push_json_escaped_ascii,
+};
 use crate::utf8::Utf8StreamDecoder;
 
 pub const TOKEN_EOS: i32 = 1;
@@ -137,12 +141,10 @@ enum ParserState {
 pub struct Gemma4StreamParser {
     cfg: Gemma4ParserConfig,
     state: ParserState,
-    utf8: Utf8StreamDecoder,
-    next_call_index: u32,
-    completed_tool_calls: u32,
-    incomplete_tool_call: bool,
-    last_token_was_framing: bool,
+    common: StreamParserCommon,
 }
+
+impl_stream_parser_common_accessors!(Gemma4StreamParser);
 
 impl Gemma4StreamParser {
     pub fn new(cfg: Gemma4ParserConfig) -> Self {
@@ -154,34 +156,16 @@ impl Gemma4StreamParser {
         Self {
             cfg,
             state,
-            utf8: Utf8StreamDecoder::new(),
-            next_call_index: 0,
-            completed_tool_calls: 0,
-            incomplete_tool_call: false,
-            last_token_was_framing: false,
+            common: StreamParserCommon::default(),
         }
-    }
-
-    pub fn completed_tool_calls(&self) -> u32 {
-        self.completed_tool_calls
-    }
-
-    pub fn has_incomplete_tool_call(&self) -> bool {
-        self.incomplete_tool_call
     }
 
     pub fn in_thought(&self) -> bool {
         matches!(self.state, ParserState::InThought)
     }
 
-    pub fn was_control_or_framing(&self) -> bool {
-        self.last_token_was_framing
-    }
-
     pub fn push_token(&mut self, token_id: i32, raw_bytes: &[u8], out: &mut Vec<ParsedDelta>) {
-        self.last_token_was_framing = false;
-        if is_stop_token(token_id) {
-            self.last_token_was_framing = true;
+        if self.common.begin_token(is_stop_token(token_id)) {
             return;
         }
 
@@ -205,7 +189,7 @@ impl Gemma4StreamParser {
                 self.handle_tool_after_close_token(token_id, raw_bytes, out);
             }
             ParserState::ToolDiscard => {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
                 if token_id == TOKEN_TOOL_CALL_END {
                     self.state = ParserState::Answer;
                 }
@@ -216,24 +200,24 @@ impl Gemma4StreamParser {
     pub fn finish(&mut self, out: &mut Vec<ParsedDelta>) {
         match std::mem::replace(&mut self.state, ParserState::Answer) {
             ParserState::Initial | ParserState::Answer => {
-                self.flush_utf8_content(out);
+                self.common.flush_utf8_content(out);
             }
             ParserState::InThought => {
-                self.flush_utf8_reasoning(out);
+                self.common.flush_utf8_reasoning(out);
                 self.state = ParserState::InThought;
             }
             ParserState::ChannelHeader { buf, .. } => {
                 if !THOUGHT_HEADER.starts_with(&buf) {
                     self.emit_channel_fallback(&buf, out);
-                    self.flush_utf8_content(out);
+                    self.common.flush_utf8_content(out);
                 }
             }
             ParserState::ToolHeader { .. } => {
-                self.incomplete_tool_call = true;
+                self.common.incomplete_tool_call = true;
             }
             ParserState::ToolBody(body) => {
                 flush_pending_json_escape(&body, out);
-                self.incomplete_tool_call = true;
+                self.common.incomplete_tool_call = true;
             }
             ParserState::ToolAfterClose | ParserState::ToolDiscard => {}
         }
@@ -242,31 +226,31 @@ impl Gemma4StreamParser {
     fn handle_answer_token(&mut self, token_id: i32, raw_bytes: &[u8], out: &mut Vec<ParsedDelta>) {
         match token_id {
             TOKEN_CHANNEL_START => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::ChannelHeader {
                     buf: Vec::new(),
                     tokens: 0,
                 };
             }
             TOKEN_CHANNEL_END => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::Answer;
             }
             TOKEN_TOOL_CALL_START if self.cfg.tools_enabled => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::ToolHeader { buf: Vec::new() };
             }
             TOKEN_TOOL_CALL_END if self.cfg.tools_enabled => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::Answer;
             }
             _ => {
                 self.state = ParserState::Answer;
-                self.push_content_bytes(raw_bytes, out);
+                self.common.push_content_bytes(raw_bytes, out);
             }
         }
     }
@@ -278,12 +262,12 @@ impl Gemma4StreamParser {
         out: &mut Vec<ParsedDelta>,
     ) {
         if token_id == TOKEN_CHANNEL_END {
-            self.last_token_was_framing = true;
-            self.flush_utf8_reasoning(out);
+            self.common.last_token_was_framing = true;
+            self.common.flush_utf8_reasoning(out);
             self.state = ParserState::Answer;
             return;
         }
-        self.push_reasoning_bytes(raw_bytes, out);
+        self.common.push_reasoning_bytes(raw_bytes, out);
     }
 
     fn handle_channel_header_token(
@@ -297,7 +281,7 @@ impl Gemma4StreamParser {
         };
 
         if token_id == TOKEN_CHANNEL_END {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             let buffered = std::mem::take(buf);
             self.state = ParserState::Answer;
             if !buffered.is_empty() && buffered != b"thought" {
@@ -307,20 +291,20 @@ impl Gemma4StreamParser {
         }
 
         if token_id == TOKEN_CHANNEL_START {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             let buffered = std::mem::take(buf);
             *tokens = 0;
             self.emit_channel_fallback(&buffered, out);
-            self.flush_utf8_content(out);
+            self.common.flush_utf8_content(out);
             return;
         }
 
         if token_id == TOKEN_TOOL_CALL_START && self.cfg.tools_enabled {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             let buffered = std::mem::take(buf);
             self.state = ParserState::Answer;
             self.emit_channel_fallback(&buffered, out);
-            self.flush_utf8_content(out);
+            self.common.flush_utf8_content(out);
             self.state = ParserState::ToolHeader { buf: Vec::new() };
             return;
         }
@@ -332,15 +316,15 @@ impl Gemma4StreamParser {
             let trailing = buf[THOUGHT_HEADER.len()..].to_vec();
             self.state = ParserState::InThought;
             if trailing.is_empty() {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
             } else {
-                self.push_reasoning_bytes(&trailing, out);
+                self.common.push_reasoning_bytes(&trailing, out);
             }
             return;
         }
 
         if THOUGHT_HEADER.starts_with(buf) && *tokens < MAX_CHANNEL_HEADER_TOKENS {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             return;
         }
 
@@ -360,13 +344,13 @@ impl Gemma4StreamParser {
         };
 
         if token_id == TOKEN_TOOL_CALL_END {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             let buffered = std::mem::take(buf);
             self.state = ParserState::Answer;
             if let Some(rest) = buffered.strip_prefix(CALL_PREFIX) {
                 let name = String::from_utf8_lossy(rest).trim().to_string();
                 if !name.is_empty() {
-                    let index = self.alloc_call_index();
+                    let index = self.common.alloc_call_index();
                     out.push(ParsedDelta::ToolCallStart {
                         index,
                         id: format!("call_{index}"),
@@ -376,7 +360,7 @@ impl Gemma4StreamParser {
                         index,
                         arguments: "{}".to_string(),
                     });
-                    self.completed_tool_calls += 1;
+                    self.common.completed_tool_calls += 1;
                 }
             } else {
                 self.emit_tool_header_fallback(&buffered, out);
@@ -385,18 +369,18 @@ impl Gemma4StreamParser {
         }
 
         if token_id == TOKEN_TOOL_CALL_START {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             let buffered = std::mem::take(buf);
             self.emit_tool_header_fallback(&buffered, out);
-            self.flush_utf8_content(out);
+            self.common.flush_utf8_content(out);
             return;
         }
 
         if token_id == TOKEN_CHANNEL_START {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             let buffered = std::mem::take(buf);
             self.emit_tool_header_fallback(&buffered, out);
-            self.flush_utf8_content(out);
+            self.common.flush_utf8_content(out);
             self.state = ParserState::ChannelHeader {
                 buf: Vec::new(),
                 tokens: 0,
@@ -405,7 +389,7 @@ impl Gemma4StreamParser {
         }
 
         if token_id == TOKEN_ESCAPE_QUOTE || token_id == TOKEN_CHANNEL_END {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             let buffered = std::mem::take(buf);
             if buffered.starts_with(CALL_PREFIX) {
                 self.state = ParserState::ToolDiscard;
@@ -427,7 +411,7 @@ impl Gemma4StreamParser {
         }
 
         if buf.len() < CALL_PREFIX.len() {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             return;
         }
 
@@ -438,14 +422,14 @@ impl Gemma4StreamParser {
         if header_end > MAX_TOOL_HEADER_BYTES
             || name_bytes.iter().copied().any(is_invalid_tool_name_byte)
         {
-            self.last_token_was_framing = true;
-            self.incomplete_tool_call = true;
+            self.common.last_token_was_framing = true;
+            self.common.incomplete_tool_call = true;
             self.state = ParserState::ToolDiscard;
             return;
         }
 
         let Some(brace_rel) = brace_rel else {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             return;
         };
 
@@ -456,12 +440,12 @@ impl Gemma4StreamParser {
         let trailing = buf[brace_pos + 1..].to_vec();
 
         if name.is_empty() {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             self.state = ParserState::ToolDiscard;
             return;
         }
 
-        let index = self.alloc_call_index();
+        let index = self.common.alloc_call_index();
         out.push(ParsedDelta::ToolCallStart {
             index,
             id: format!("call_{index}"),
@@ -495,9 +479,9 @@ impl Gemma4StreamParser {
         };
 
         if token_id == TOKEN_TOOL_CALL_END {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             flush_pending_json_escape(&body, out);
-            self.incomplete_tool_call = true;
+            self.common.incomplete_tool_call = true;
             self.state = ParserState::Answer;
             return;
         }
@@ -505,8 +489,8 @@ impl Gemma4StreamParser {
         if token_id == TOKEN_TOOL_CALL_START
             && !matches!(body.mode, BodyMode::RawString | BodyMode::RawKey)
         {
-            self.last_token_was_framing = true;
-            self.incomplete_tool_call = true;
+            self.common.last_token_was_framing = true;
+            self.common.incomplete_tool_call = true;
             self.state = ParserState::ToolHeader { buf: Vec::new() };
             return;
         }
@@ -514,14 +498,14 @@ impl Gemma4StreamParser {
         let index = body.index;
         let mut args_out = String::new();
         let outcome = if token_id == TOKEN_ESCAPE_QUOTE {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             process_escape_quote(&mut body, &mut args_out)
         } else {
             process_body_bytes(&mut body, raw_bytes, &mut args_out)
         };
 
         if outcome == BodyStep::Malformed {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
         } else {
             emit_args(index, args_out, out);
         }
@@ -534,7 +518,7 @@ impl Gemma4StreamParser {
         raw_bytes: &[u8],
         out: &mut Vec<ParsedDelta>,
     ) {
-        self.last_token_was_framing = true;
+        self.common.last_token_was_framing = true;
         match token_id {
             TOKEN_TOOL_CALL_END => {
                 self.state = ParserState::Answer;
@@ -560,63 +544,25 @@ impl Gemma4StreamParser {
                 self.state = ParserState::ToolBody(body);
             }
             BodyStep::Complete => {
-                self.completed_tool_calls += 1;
+                self.common.completed_tool_calls += 1;
                 self.state = ParserState::ToolAfterClose;
             }
             BodyStep::Malformed => {
-                self.incomplete_tool_call = true;
+                self.common.incomplete_tool_call = true;
                 self.state = ParserState::ToolDiscard;
             }
         }
     }
 
-    fn alloc_call_index(&mut self) -> u32 {
-        let index = self.next_call_index;
-        self.next_call_index += 1;
-        index
-    }
-
-    fn push_content_bytes(&mut self, bytes: &[u8], out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.push_bytes(bytes, &mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Content(text));
-        }
-    }
-
-    fn flush_utf8_content(&mut self, out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.finish(&mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Content(text));
-        }
-    }
-
-    fn push_reasoning_bytes(&mut self, bytes: &[u8], out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.push_bytes(bytes, &mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Reasoning(text));
-        }
-    }
-
-    fn flush_utf8_reasoning(&mut self, out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.finish(&mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Reasoning(text));
-        }
-    }
-
     fn emit_channel_fallback(&mut self, buffered: &[u8], out: &mut Vec<ParsedDelta>) {
         let mut text = String::from("<|channel>");
-        self.utf8.push_bytes(buffered, &mut text);
+        self.common.utf8.push_bytes(buffered, &mut text);
         out.push(ParsedDelta::Content(text));
     }
 
     fn emit_tool_header_fallback(&mut self, buffered: &[u8], out: &mut Vec<ParsedDelta>) {
         let mut text = String::from("<|tool_call>");
-        self.utf8.push_bytes(buffered, &mut text);
+        self.common.utf8.push_bytes(buffered, &mut text);
         out.push(ParsedDelta::Content(text));
     }
 }
@@ -1134,33 +1080,4 @@ fn is_valid_json_number(bytes: &[u8]) -> bool {
         }
     }
     i == len
-}
-
-fn push_json_escaped(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        if ch.is_ascii() {
-            push_json_escaped_ascii(out, ch as u8);
-        } else {
-            out.push(ch);
-        }
-    }
-}
-
-fn push_json_escaped_ascii(out: &mut String, b: u8) {
-    match b {
-        b'"' => out.push_str("\\\""),
-        b'\\' => out.push_str("\\\\"),
-        0x08 => out.push_str("\\b"),
-        0x0c => out.push_str("\\f"),
-        b'\n' => out.push_str("\\n"),
-        b'\r' => out.push_str("\\r"),
-        b'\t' => out.push_str("\\t"),
-        0x00..=0x1f => {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.push_str("\\u00");
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        _ => out.push(b as char),
-    }
 }

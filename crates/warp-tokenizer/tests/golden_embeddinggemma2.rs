@@ -5,9 +5,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use warp_ffi::WarpFormatFile;
-use warp_tokenizer::gemma4::{
-    EmbedContentPart, EmbeddingGemma2Encoder, Gemma4Tokenizer, MediaTokenSpan,
-};
+use warp_tokenizer::MediaTokenSpan;
+use warp_tokenizer::gemma4::{EmbedContentPart, EmbeddingGemma2Encoder, Gemma4Tokenizer};
 
 fn read_safetensors_i32(path: &Path, tensor_name: &str) -> Vec<i32> {
     let bytes = fs::read(path).expect("read safetensors file");

@@ -186,7 +186,8 @@ typedef enum warp_reasoning_effort_t {
     WARP_REASONING_EFFORT_NONE = 0,
     WARP_REASONING_EFFORT_LOW = 1,
     WARP_REASONING_EFFORT_MEDIUM = 2,
-    WARP_REASONING_EFFORT_HIGH = 3
+    WARP_REASONING_EFFORT_HIGH = 3,
+    WARP_REASONING_EFFORT_XHIGH = 4
 } warp_reasoning_effort_t;
 
 typedef enum warp_reasoning_phase_t {
@@ -360,6 +361,7 @@ typedef struct warp_feasibility_t {
     uint32_t recommended_ple_placement; /* warp_ple_placement_t */
     uint32_t reserved_ple;
     uint64_t host_ple_bytes;
+    uint64_t vram_gdn_slot_bytes;
 } warp_feasibility_t;
 
 typedef struct warp_model_config_t {
@@ -646,6 +648,11 @@ typedef struct warp_engine_metrics_t {
     uint64_t green_ctx_active;
     uint64_t green_ctx_p0_sms;
     uint64_t green_ctx_backfill_sms;
+    uint64_t gdn_snapshots_evacuated_total;
+    uint64_t gdn_snapshots_restored_total;
+    uint64_t gdn_snapshots_live;
+    uint64_t gdn_snapshots_evicted_total;
+    uint64_t gdn_snapshots_pinned_bytes;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,

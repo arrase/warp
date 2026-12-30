@@ -20,6 +20,7 @@ license = "Apache-2.0"
 rust-version = "1.88"
 
 [workspace.dependencies]
+ahash = "0.8"
 aho-corasick = "1.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "original-uri", "query", "tokio"] }
 base64 = "0.22"

@@ -26,6 +26,17 @@ using vmm_test::VmmOp;
 // ============================================================================
 
 TEST(VmmCoreScratchPartitionTest, Default224MiBSlabPartitions8MiBPersistentAnd216MiBTransient) {
+    EXPECT_EQ(kDefaultPersistentScratchBytes, 8ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(kHighVramPersistentScratchBytes, 24ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(default_persistent_scratch_bytes_for_vram(32ULL * 1024ULL * 1024ULL * 1024ULL),
+              kDefaultPersistentScratchBytes);
+    EXPECT_EQ(default_persistent_scratch_bytes_for_vram(kHighVramPersistentThresholdBytes - 1ULL),
+              kDefaultPersistentScratchBytes);
+    EXPECT_EQ(default_persistent_scratch_bytes_for_vram(kHighVramPersistentThresholdBytes),
+              kHighVramPersistentScratchBytes);
+    EXPECT_EQ(default_persistent_scratch_bytes_for_vram(96ULL * 1024ULL * 1024ULL * 1024ULL),
+              kHighVramPersistentScratchBytes);
+
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
     {
@@ -45,6 +56,17 @@ TEST(VmmCoreScratchPartitionTest, Default224MiBSlabPartitions8MiBPersistentAnd21
         EXPECT_EQ(scratch.transient_bytes(), kVaScratchBytes - kDefaultPersistentScratchBytes);
         EXPECT_EQ(scratch.used_bytes(), 0ULL);
         EXPECT_EQ(scratch.remaining_bytes(), kVaScratchBytes - kDefaultPersistentScratchBytes);
+        scratch.reset_arena();
+
+        auto high_out = ScratchArena::create(
+            *res, quiescer,
+            ScratchArenaConfig{.slab_bytes = kVaScratchBytes,
+                               .encoder_region_bytes = kVmmDefaultEncoderRegionBytes,
+                               .persistent_bytes = kHighVramPersistentScratchBytes});
+        ASSERT_TRUE(high_out.ok()) << high_out.error;
+        EXPECT_EQ(high_out.value->persistent_free_bytes(), kHighVramPersistentScratchBytes);
+        EXPECT_EQ(high_out.value->transient_bytes(),
+                  kVaScratchBytes - kHighVramPersistentScratchBytes);
 
         // Invalid persistent_bytes configs rejected cleanly.
         EXPECT_EQ(ScratchArena::create(*res, quiescer,

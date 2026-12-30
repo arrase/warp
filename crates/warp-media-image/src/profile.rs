@@ -13,6 +13,12 @@ pub enum ResizePolicy {
         pooling_kernel_size: u32,
         max_soft_tokens: u32,
     },
+    Qwen4SmartResize {
+        factor: u32,
+        min_pixels: u64,
+        max_pixels: u64,
+        max_aspect_ratio: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +54,28 @@ impl Gemma4Profile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4Profile;
+
+impl Qwen4Profile {
+    pub const FACTOR: u32 = 32;
+    pub const MIN_PIXELS: u64 = 65_536;
+    pub const MAX_PIXELS: u64 = 16_777_216;
+    pub const MAX_ASPECT_RATIO: u32 = 200;
+
+    pub fn profile() -> ImageProfile {
+        ImageProfile {
+            alpha_policy: AlphaPolicy::DiscardRgb8,
+            resize_policy: ResizePolicy::Qwen4SmartResize {
+                factor: Self::FACTOR,
+                min_pixels: Self::MIN_PIXELS,
+                max_pixels: Self::MAX_PIXELS,
+                max_aspect_ratio: Self::MAX_ASPECT_RATIO,
+            },
+        }
+    }
+}
+
 impl Default for ImageProfile {
     fn default() -> Self {
         Gemma4Profile::profile()
@@ -57,6 +85,10 @@ impl Default for ImageProfile {
 impl ImageProfile {
     pub fn gemma4_default() -> Self {
         Gemma4Profile::profile()
+    }
+
+    pub fn qwen4_default() -> Self {
+        Qwen4Profile::profile()
     }
 
     pub fn compute_target_size(
@@ -81,6 +113,19 @@ impl ImageProfile {
                 patch_size,
                 pooling_kernel_size,
                 max_soft_tokens,
+            ),
+            ResizePolicy::Qwen4SmartResize {
+                factor,
+                min_pixels,
+                max_pixels,
+                max_aspect_ratio,
+            } => compute_qwen4_target_size(
+                width,
+                height,
+                factor,
+                min_pixels,
+                max_pixels,
+                max_aspect_ratio,
             ),
         }
     }
@@ -160,6 +205,92 @@ fn compute_gemma4_target_size(
     })
 }
 
+fn compute_qwen4_target_size(
+    width: u32,
+    height: u32,
+    factor: u32,
+    min_pixels: u64,
+    max_pixels: u64,
+    max_aspect_ratio: u32,
+) -> Result<TargetGeometry, ImageDspError> {
+    if factor == 0 || min_pixels == 0 || max_pixels < min_pixels || max_aspect_ratio == 0 {
+        return Err(ImageDspError::InvalidProfile(format!(
+            "invalid smart_resize bounds: factor={factor}, min_pixels={min_pixels}, \
+             max_pixels={max_pixels}, max_aspect_ratio={max_aspect_ratio}"
+        )));
+    }
+
+    let min_side = u64::from(width.min(height));
+    let max_side = u64::from(width.max(height));
+    if max_side > min_side.saturating_mul(u64::from(max_aspect_ratio)) {
+        return Err(ImageDspError::InvalidProfile(format!(
+            "aspect ratio {:.4} for {width}x{height} exceeds max_aspect_ratio={max_aspect_ratio}",
+            max_side as f64 / min_side as f64
+        )));
+    }
+
+    let factor_u64 = u64::from(factor);
+    let factor_f = f64::from(factor);
+    let h_f = f64::from(height);
+    let w_f = f64::from(width);
+    let area_f = (u64::from(height) * u64::from(width)) as f64;
+
+    let mut h_bar = ((h_f / factor_f).round_ties_even() as u64)
+        .checked_mul(factor_u64)
+        .ok_or_else(|| ImageDspError::InvalidProfile("target height overflow".to_owned()))?;
+    let mut w_bar = ((w_f / factor_f).round_ties_even() as u64)
+        .checked_mul(factor_u64)
+        .ok_or_else(|| ImageDspError::InvalidProfile("target width overflow".to_owned()))?;
+
+    let bar_pixels = h_bar
+        .checked_mul(w_bar)
+        .ok_or_else(|| ImageDspError::InvalidProfile("target pixel count overflow".to_owned()))?;
+    if bar_pixels > max_pixels {
+        let beta = (area_f / max_pixels as f64).sqrt();
+        h_bar = (((h_f / beta) / factor_f).floor() as u64)
+            .checked_mul(factor_u64)
+            .ok_or_else(|| ImageDspError::InvalidProfile("target height overflow".to_owned()))?
+            .max(factor_u64);
+        w_bar = (((w_f / beta) / factor_f).floor() as u64)
+            .checked_mul(factor_u64)
+            .ok_or_else(|| ImageDspError::InvalidProfile("target width overflow".to_owned()))?
+            .max(factor_u64);
+    } else if bar_pixels < min_pixels {
+        let beta = (min_pixels as f64 / area_f).sqrt();
+        h_bar = (((h_f * beta) / factor_f).ceil() as u64)
+            .checked_mul(factor_u64)
+            .ok_or_else(|| ImageDspError::InvalidProfile("target height overflow".to_owned()))?
+            .max(factor_u64);
+        w_bar = (((w_f * beta) / factor_f).ceil() as u64)
+            .checked_mul(factor_u64)
+            .ok_or_else(|| ImageDspError::InvalidProfile("target width overflow".to_owned()))?
+            .max(factor_u64);
+    }
+    h_bar = h_bar.max(factor_u64);
+    w_bar = w_bar.max(factor_u64);
+
+    let target_w = u32::try_from(w_bar).map_err(|_| {
+        ImageDspError::InvalidProfile(format!("computed target width {w_bar} exceeds u32::MAX"))
+    })?;
+    let target_h = u32::try_from(h_bar).map_err(|_| {
+        ImageDspError::InvalidProfile(format!("computed target height {h_bar} exceeds u32::MAX"))
+    })?;
+    let soft_tokens_u64 = (h_bar / factor_u64)
+        .checked_mul(w_bar / factor_u64)
+        .ok_or_else(|| ImageDspError::InvalidProfile("soft_tokens overflow".to_owned()))?;
+    let soft_tokens = u32::try_from(soft_tokens_u64).map_err(|_| {
+        ImageDspError::InvalidProfile(format!(
+            "computed soft_tokens {soft_tokens_u64} exceeds u32::MAX"
+        ))
+    })?;
+
+    Ok(TargetGeometry {
+        width: target_w,
+        height: target_h,
+        soft_tokens,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +306,23 @@ mod tests {
                 patch_size,
                 pooling_kernel_size,
                 max_soft_tokens,
+            },
+        }
+    }
+
+    fn custom_qwen4_profile(
+        factor: u32,
+        min_pixels: u64,
+        max_pixels: u64,
+        max_aspect_ratio: u32,
+    ) -> ImageProfile {
+        ImageProfile {
+            alpha_policy: AlphaPolicy::DiscardRgb8,
+            resize_policy: ResizePolicy::Qwen4SmartResize {
+                factor,
+                min_pixels,
+                max_pixels,
+                max_aspect_ratio,
             },
         }
     }
@@ -253,5 +401,100 @@ mod tests {
         assert_eq!(tall_unclamped.width, 48);
         assert_eq!(tall_unclamped.height, 10 * 48);
         assert_eq!(tall_unclamped.soft_tokens, 10);
+    }
+
+    #[test]
+    fn qwen4_profile_defaults_and_bankers_rounding_parity() {
+        let p = ImageProfile::qwen4_default();
+        assert_eq!(p, Qwen4Profile::profile());
+        assert_eq!(p.alpha_policy, AlphaPolicy::DiscardRgb8);
+
+        // Banker's rounding at 32k + 16 midpoints (round_ties_even parity with Python round()):
+        // 48/32 = 1.5 -> 2 (64), 80/32 = 2.5 -> 2 (64), 112/32 = 3.5 -> 4 (128), 144/32 = 4.5 -> 4 (128).
+        for (h_in, h_exp) in [(48, 64), (80, 64), (112, 128), (144, 128)] {
+            let geom = p.compute_target_size(1024, h_in).unwrap();
+            assert_eq!(
+                (geom.width, geom.height),
+                (1024, h_exp),
+                "banker's rounding mismatch for height={h_in}"
+            );
+            assert_eq!(geom.soft_tokens, (1024 / 32) * (h_exp / 32));
+        }
+
+        // Midpoints in default pixel band without wide partner edge.
+        let g1 = p.compute_target_size(304, 272).unwrap();
+        assert_eq!((g1.width, g1.height, g1.soft_tokens), (320, 256, 80));
+        let g2 = p.compute_target_size(368, 336).unwrap();
+        assert_eq!((g2.width, g2.height, g2.soft_tokens), (384, 320, 120));
+    }
+
+    #[test]
+    fn qwen4_sub16_floor_guard_max_ratio_and_4096_ceiling() {
+        let p = Qwen4Profile::profile();
+
+        // Sub-16px inputs upscale cleanly to min_pixels = 65_536.
+        let tiny = p.compute_target_size(8, 8).unwrap();
+        assert_eq!((tiny.width, tiny.height, tiny.soft_tokens), (256, 256, 64));
+
+        // Sub-16px single edge with wide partner (15 x 2500 -> 32 x 3328 matching golden).
+        let strip = p.compute_target_size(2500, 15).unwrap();
+        assert_eq!(
+            (strip.width, strip.height, strip.soft_tokens),
+            (3328, 32, 104)
+        );
+
+        // Downscale floor guard: max(factor, floor(...)) prevents thin edge from collapsing to 0.
+        let floor_profile = custom_qwen4_profile(32, 1024, 65_536, 200);
+        let floored = floor_profile.compute_target_size(16_000, 100).unwrap();
+        assert_eq!(floored.height, 32);
+        assert!(floored.width >= 32 && floored.width.is_multiple_of(32));
+
+        // MAX_ASPECT_RATIO = 200 exact boundary: 2000x10 passes, 2010x10 & 2001x10 fail.
+        let boundary_ok = p.compute_target_size(2000, 10).unwrap();
+        assert_eq!(
+            (
+                boundary_ok.width,
+                boundary_ok.height,
+                boundary_ok.soft_tokens
+            ),
+            (3648, 32, 114)
+        );
+        for (w, h) in [(2010, 10), (10, 2010), (2001, 10), (0, 64), (64, 0)] {
+            assert!(
+                matches!(
+                    p.compute_target_size(w, h),
+                    Err(ImageDspError::InvalidProfile(_))
+                ),
+                "expected InvalidProfile for {w}x{h}"
+            );
+        }
+
+        // Max resolution 4096x4096 = 16,777,216 px = 16,384 tokens = 48 MiB RGB8.
+        let max_res = p.compute_target_size(4096, 4096).unwrap();
+        assert_eq!(
+            (max_res.width, max_res.height, max_res.soft_tokens),
+            (4096, 4096, 16_384)
+        );
+        assert_eq!(
+            (max_res.width as usize) * (max_res.height as usize) * 3,
+            48 * 1024 * 1024
+        );
+
+        // Oversized 5000x5000 downscales cleanly to 4096x4096.
+        let down = p.compute_target_size(5000, 5000).unwrap();
+        assert_eq!(down, max_res);
+
+        // Invalid profile parameter bounds are rejected.
+        for bad in [
+            custom_qwen4_profile(0, 65_536, 16_777_216, 200),
+            custom_qwen4_profile(32, 0, 16_777_216, 200),
+            custom_qwen4_profile(32, 100_000, 65_536, 200),
+            custom_qwen4_profile(32, 65_536, 16_777_216, 0),
+        ] {
+            assert!(matches!(
+                bad.compute_target_size(512, 512),
+                Err(ImageDspError::InvalidProfile(_))
+            ));
+        }
     }
 }

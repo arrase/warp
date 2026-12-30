@@ -1,6 +1,7 @@
 #include "eval_core.hpp"
 #include "gemma4_12b/gemma4_12b_engine.hpp"
 #include "gemma4_26b/gemma4_26b_runner.hpp"
+#include "qwen4_35b/qwen4_35b_engine.hpp"
 #include "warp.h"
 #include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/warp_format.hpp"
@@ -11,8 +12,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,9 +56,100 @@ int emit_summary(const warp::eval::EvalCliOptions& opts,
     return summary.passed ? 0 : 1;
 }
 
-int run_distribution_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpFile& warp_file) {
+struct ExtraEvalRuntimeFlags {
+    warp_kv_codec_t kv_codec = WARP_KV_CODEC_AUTO;
+    warp_ple_placement_t ple_placement = WARP_PLE_PLACEMENT_AUTO;
+};
+
+[[nodiscard]] std::optional<warp_kv_codec_t> parse_kv_codec(std::string_view text) noexcept {
+    if (text == "auto") {
+        return WARP_KV_CODEC_AUTO;
+    }
+    if (text == "bf16") {
+        return WARP_KV_CODEC_BF16;
+    }
+    if (text == "int8") {
+        return WARP_KV_CODEC_INT8;
+    }
+    if (text == "nvfp4_fwht256" || text == "nvfp4-fwht256") {
+        return WARP_KV_CODEC_NVFP4_FWHT256;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<warp_ple_placement_t>
+parse_ple_placement(std::string_view text) noexcept {
+    if (text == "auto") {
+        return WARP_PLE_PLACEMENT_AUTO;
+    }
+    if (text == "nvme_iouring" || text == "nvme-iouring") {
+        return WARP_PLE_PLACEMENT_NVME_IOURING;
+    }
+    if (text == "host_ram" || text == "host-ram") {
+        return WARP_PLE_PLACEMENT_HOST_RAM;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool extract_extra_runtime_flags(std::span<const std::string_view> raw_args,
+                                               std::vector<std::string_view>& filtered_args,
+                                               ExtraEvalRuntimeFlags& extra, std::string& error) {
+    filtered_args.reserve(raw_args.size());
+    size_t i = 0U;
+    while (i < raw_args.size()) {
+        const std::string_view arg = raw_args[i];
+        ++i;
+        if (arg == "--kv-codec") {
+            if (i >= raw_args.size() || raw_args[i].empty()) {
+                error = "--kv-codec requires a value (auto|bf16|int8|nvfp4_fwht256)";
+                return false;
+            }
+            const std::string_view val = raw_args[i];
+            ++i;
+            const auto parsed = parse_kv_codec(val);
+            if (!parsed.has_value()) {
+                error = "invalid --kv-codec '";
+                error.append(val);
+                error.append("' (expected auto|bf16|int8|nvfp4_fwht256)");
+                return false;
+            }
+            extra.kv_codec = *parsed;
+            continue;
+        }
+        if (arg == "--ple-placement") {
+            if (i >= raw_args.size() || raw_args[i].empty()) {
+                error = "--ple-placement requires a value (auto|nvme_iouring|host_ram)";
+                return false;
+            }
+            const std::string_view val = raw_args[i];
+            ++i;
+            const auto parsed = parse_ple_placement(val);
+            if (!parsed.has_value()) {
+                error = "invalid --ple-placement '";
+                error.append(val);
+                error.append("' (expected auto|nvme_iouring|host_ram)");
+                return false;
+            }
+            extra.ple_placement = *parsed;
+            continue;
+        }
+        filtered_args.push_back(arg);
+    }
+    return true;
+}
+
+void print_full_usage(std::ostream& out) {
+    out << warp::eval::eval_cli_usage()
+        << "  --kv-codec <mode>              auto | bf16 | int8 | nvfp4_fwht256 (default: auto)\n"
+        << "  --ple-placement <mode>         auto | nvme_iouring | host_ram (default: auto)\n";
+}
+
+int run_distribution_mode(const warp::eval::EvalCliOptions& opts,
+                          const ExtraEvalRuntimeFlags& extra_flags,
+                          const warp::WarpFile& warp_file) {
     const auto arch_id = static_cast<warp::WarpArchId>(warp_file.header().arch_id);
-    if (arch_id != warp::WarpArchId::GEMMA4_UNIFIED && arch_id != warp::WarpArchId::GEMMA4) {
+    if (arch_id != warp::WarpArchId::GEMMA4_UNIFIED && arch_id != warp::WarpArchId::GEMMA4 &&
+        arch_id != warp::WarpArchId::QWEN4EXP) {
         const std::string_view arch_name = warp::warp_arch_name(arch_id);
         std::cerr << "error: unsupported .warp architecture '"
                   << (arch_name.empty() ? "unknown" : arch_name)
@@ -87,6 +181,8 @@ int run_distribution_mode(const warp::eval::EvalCliOptions& opts, const warp::Wa
     warp::scheduler::SchedulerConfig scheduler_cfg = warp::eval::make_scheduler_config(opts);
     // score_forced never invokes speculative decoding; avoid loading unused drafter/mtp weights.
     scheduler_cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    scheduler_cfg.kv_codec = extra_flags.kv_codec;
+    scheduler_cfg.ple_placement = extra_flags.ple_placement;
     if (arch_id == warp::WarpArchId::GEMMA4_UNIFIED) {
         warp::models::gemma4_12b::Gemma4_12bOptions model_opts{};
         model_opts.warp_path = opts.warp_path;
@@ -94,13 +190,19 @@ int run_distribution_mode(const warp::eval::EvalCliOptions& opts, const warp::Wa
         model_opts.scheduler = scheduler_cfg;
         model_opts.runtime = runtime.get();
         engine_res = warp::models::gemma4_12b::create_gemma4_12b_engine(model_opts);
-    } else {
+    } else if (arch_id == warp::WarpArchId::GEMMA4) {
         warp::models::gemma4_26b::Gemma4_26bOptions model_opts{};
         model_opts.warp_path = opts.warp_path;
         model_opts.force_tied_bf16_lm_head = opts.runtime.tied_bf16_lm_head;
         model_opts.scheduler = scheduler_cfg;
         model_opts.runtime = runtime.get();
         engine_res = warp::models::gemma4_26b::create_gemma4_26b_engine(model_opts);
+    } else {
+        warp::models::qwen4_35b::Qwen4_35bOptions model_opts{};
+        model_opts.warp_path = opts.warp_path;
+        model_opts.scheduler = scheduler_cfg;
+        model_opts.runtime = runtime.get();
+        engine_res = warp::models::qwen4_35b::create_qwen4_35b_engine(model_opts);
     }
     if (!engine_res.ok()) {
         log_cli_error(engine_res.error);
@@ -112,7 +214,8 @@ int run_distribution_mode(const warp::eval::EvalCliOptions& opts, const warp::Wa
     return emit_summary(opts, summary);
 }
 
-int run_c_abi_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpVocabTable* vocab) {
+int run_c_abi_mode(const warp::eval::EvalCliOptions& opts, const ExtraEvalRuntimeFlags& extra_flags,
+                   const warp::WarpVocabTable* vocab) {
     warp_engine_options_t eng_opts{};
     eng_opts.struct_size = sizeof(warp_engine_options_t);
     eng_opts.device_index = opts.runtime.device_index;
@@ -126,8 +229,10 @@ int run_c_abi_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpVocab
     const UniqueWarpEngine engine(raw_engine);
 
     const std::string model_path_str = opts.warp_path.string();
-    const warp_model_config_t model_cfg =
+    warp_model_config_t model_cfg =
         warp::eval::make_model_config(opts, kEvalModelId, model_path_str.c_str());
+    model_cfg.kv_codec = static_cast<uint32_t>(extra_flags.kv_codec);
+    model_cfg.ple_placement = static_cast<uint32_t>(extra_flags.ple_placement);
     if (const warp_status_t st = warp_model_load(engine.get(), &model_cfg, nullptr);
         st != WARP_OK) {
         std::cerr << "error: warp_model_load failed: " << warp_status_message(st) << '\n';
@@ -246,22 +351,30 @@ int run_ece_gate_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpFi
 } // namespace
 
 int main(int argc, char** argv) {
-    std::vector<std::string_view> args;
-    args.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0U);
+    std::vector<std::string_view> raw_args;
+    raw_args.reserve(argc > 1 ? static_cast<size_t>(argc - 1) : 0U);
     for (int i = 1; i < argc; ++i) {
-        args.emplace_back(argv[i]);
+        raw_args.emplace_back(argv[i]);
     }
 
-    const warp::eval::EvalCliParseResult parsed = warp::eval::parse_eval_cli_args(args);
+    std::vector<std::string_view> filtered_args;
+    ExtraEvalRuntimeFlags extra_flags{};
+    if (std::string extra_err;
+        !extract_extra_runtime_flags(raw_args, filtered_args, extra_flags, extra_err)) {
+        log_cli_error(extra_err);
+        return 1;
+    }
+
+    const warp::eval::EvalCliParseResult parsed = warp::eval::parse_eval_cli_args(filtered_args);
     if (!parsed.ok()) {
         log_cli_error(parsed.error);
         if (parsed.show_usage) {
-            std::cerr << warp::eval::eval_cli_usage();
+            print_full_usage(std::cerr);
         }
         return 1;
     }
     if (parsed.options.show_help) {
-        std::cout << warp::eval::eval_cli_usage();
+        print_full_usage(std::cout);
         return 0;
     }
 
@@ -273,7 +386,7 @@ int main(int argc, char** argv) {
     }
 
     if (opts.mode == warp::eval::EvalMode::DistributionAgreement) {
-        return run_distribution_mode(opts, *warp_file_res.value);
+        return run_distribution_mode(opts, extra_flags, *warp_file_res.value);
     }
     if (opts.mode == warp::eval::EvalMode::EceGate) {
         return run_ece_gate_mode(opts, *warp_file_res.value);
@@ -284,5 +397,5 @@ int main(int argc, char** argv) {
         log_cli_error(vocab_res.error);
         return 1;
     }
-    return run_c_abi_mode(opts, &(*vocab_res.value));
+    return run_c_abi_mode(opts, extra_flags, &(*vocab_res.value));
 }

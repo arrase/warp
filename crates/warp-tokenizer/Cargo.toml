@@ -6,7 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ahash.workspace = true
 aho-corasick.workspace = true
+base64.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 rayon.workspace = true
@@ -19,3 +21,8 @@ tokenizers.workspace = true
 tokio.workspace = true
 unicode-normalization-alignments.workspace = true
 warp-ffi = { path = "../warp-ffi" }
+warp-media-pool = { path = "../warp-media-pool" }
+
+[[bin]]
+name = "bench_qwen4_tokenizer"
+path = "src/bin/bench_qwen4_tokenizer.rs"

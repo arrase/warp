@@ -113,13 +113,20 @@ template <typename Fn>
 [[nodiscard]] std::string to_json(const BenchResult& result);
 
 struct BenchCliOptions {
+    struct L2PolicyOptions {
+        std::string coexist_file_path;
+        bool tied_bf16_lm_head = false;
+        warp_kv_codec_t kv_codec = WARP_KV_CODEC_AUTO;
+        warp_ple_placement_t ple_placement = WARP_PLE_PLACEMENT_AUTO;
+    };
+
     bool show_help = false;
     bool self_test = false;
     std::string level;
     std::string suite;
     std::string model_id;
     std::string file_path;
-    std::string coexist_file_path;
+    std::string embed_file_path;
     std::string reference_path;
     int device_index = 0;
     int io_mib = 512;
@@ -127,11 +134,11 @@ struct BenchCliOptions {
     std::string output_path;
     int warmup = 10;
     int iters = 50;
-    bool tied_bf16_lm_head = false;
     std::string case_filter;
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
     bool speculative_explicit = false;
     uint64_t moe_vram_budget_bytes = 0ULL;
+    L2PolicyOptions l2_policy{};
 };
 
 struct IoBenchOptions {
@@ -260,6 +267,15 @@ struct Qwen4PrimsBenchOptions {
     int iters = 50;
 };
 
+struct QwenViTBenchOptions {
+    std::string file_path;
+    std::string embed_file_path;
+    std::string case_filter;
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+};
+
 struct BenchCliParseResult {
     BenchCliOptions options;
     std::string error;
@@ -272,6 +288,9 @@ struct BenchCliParseResult {
 [[nodiscard]] std::string_view bench_cli_usage() noexcept;
 [[nodiscard]] std::optional<warp_speculative_mode_t>
 parse_bench_speculative_mode(std::string_view text) noexcept;
+[[nodiscard]] std::optional<warp_kv_codec_t> parse_bench_kv_codec(std::string_view text) noexcept;
+[[nodiscard]] std::optional<warp_ple_placement_t>
+parse_bench_ple_placement(std::string_view text) noexcept;
 [[nodiscard]] std::optional<uint64_t> parse_bench_byte_size(std::string_view text) noexcept;
 [[nodiscard]] std::optional<std::string> extract_meta_model_id(std::string_view meta_json);
 [[nodiscard]] std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept;
@@ -308,6 +327,7 @@ parse_bench_speculative_mode(std::string_view text) noexcept;
 [[nodiscard]] Result<std::vector<std::string>> parse_l1_embgemma2_case_filter(std::string_view csv);
 [[nodiscard]] Result<std::vector<std::string>>
 parse_l1_qwen4_prims_case_filter(std::string_view csv);
+[[nodiscard]] Result<std::vector<std::string>> parse_l1_qwen_vit_case_filter(std::string_view csv);
 [[nodiscard]] Result<std::vector<std::string>>
 parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:12b-it-qat");
 
@@ -334,6 +354,7 @@ parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:1
 [[nodiscard]] BenchResult
 run_embgemma2_encoders_bench(const Embgemma2EncodersBenchOptions& options);
 [[nodiscard]] BenchResult run_qwen4_prims_bench(const Qwen4PrimsBenchOptions& options);
+[[nodiscard]] BenchResult run_qwen_vit_bench(const QwenViTBenchOptions& options);
 [[nodiscard]] BenchResult run_l2_bench(const BenchCliOptions& options);
 
 } // namespace warp

@@ -13,27 +13,38 @@ use warp_media_image::{
 };
 use warp_media_pool::{MediaPool, MediaPoolError};
 use warp_security::ApiError;
-use warp_tokenizer::gemma4::InputAudioPart;
+use warp_tokenizer::InputAudioPart;
 
 const DATA_SCHEME_PREFIX: &str = "data:";
 const CLIENT_CLOSED_REQUEST_STATUS: u16 = 499;
 
-/// Virtual size of the engine's `media_embed_arena` (32 MiB BF16).
+/// Default virtual size of the engine's `media_embed_arena` (32 MiB BF16 for Gemma 4 / EmbeddingGemma2).
 pub const MEDIA_EMBED_ARENA_VA_BYTES: usize = 32 * 1024 * 1024;
+/// Default virtual size of Qwen4's `media_embed_arena` (128 MiB BF16, supporting up to 32,768 tokens at E=2048).
+pub const QWEN4_MEDIA_EMBED_ARENA_VA_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum combined media items (images + audio clips) permitted in a single multimodal chat
 /// request (matches engine `kMaxMultimodalSpans`).
 pub const MAX_MEDIA_ITEMS_PER_REQUEST: usize = 64;
 
 /// Dynamic per-model maximum combined multimodal soft tokens (images + audio) that fit in
-/// the engine's 32 MiB BF16 `media_embed_arena`: `4,369` for `12b` (`E = 3840`),
-/// `5,957` for `26b` (`E = 2816`).
+/// `media_embed_arena_bytes` of BF16 (`hidden_size * 2` bytes/token).
 #[must_use]
-pub const fn max_multimodal_soft_tokens(hidden_size: u32) -> usize {
+pub const fn max_multimodal_soft_tokens_for_arena(
+    hidden_size: u32,
+    media_embed_arena_bytes: usize,
+) -> usize {
     let bytes_per_token = (hidden_size as usize).saturating_mul(2);
     if bytes_per_token == 0 {
         return 0;
     }
-    MEDIA_EMBED_ARENA_VA_BYTES / bytes_per_token
+    media_embed_arena_bytes / bytes_per_token
+}
+
+/// Dynamic per-model maximum combined multimodal soft tokens for the default 32 MiB BF16
+/// `media_embed_arena`: `4,369` for `12b` (`E = 3840`), `5,957` for `26b` (`E = 2816`).
+#[must_use]
+pub const fn max_multimodal_soft_tokens(hidden_size: u32) -> usize {
+    max_multimodal_soft_tokens_for_arena(hidden_size, MEDIA_EMBED_ARENA_VA_BYTES)
 }
 
 pub fn validate_media_item_count(image_count: usize, audio_count: usize) -> Result<(), ApiError> {
@@ -51,8 +62,9 @@ pub fn validate_total_multimodal_soft_tokens(
     image_soft_tokens: &[u32],
     audio_soft_tokens: &[u32],
     hidden_size: u32,
+    media_embed_arena_bytes: usize,
 ) -> Result<(), ApiError> {
-    let max_tokens = max_multimodal_soft_tokens(hidden_size);
+    let max_tokens = max_multimodal_soft_tokens_for_arena(hidden_size, media_embed_arena_bytes);
     let total: u64 = image_soft_tokens
         .iter()
         .chain(audio_soft_tokens.iter())
@@ -213,16 +225,17 @@ pub fn map_image_dsp_error(err: ImageDspError) -> ApiError {
             ApiError::image_too_large(err.to_string())
         }
         ImageDspError::UnsupportedCodec(_) => ApiError::unsupported_image_codec(err.to_string()),
-        ImageDspError::EmptyInput | ImageDspError::CorruptExif(_) | ImageDspError::Decode(_) => {
-            ApiError::invalid_image(err.to_string())
-        }
+        ImageDspError::EmptyInput
+        | ImageDspError::CorruptExif(_)
+        | ImageDspError::Decode(_)
+        | ImageDspError::InvalidProfile(_) => ApiError::invalid_image(err.to_string()),
         ImageDspError::PoolClosed => {
             ApiError::capacity_exceeded("media processing pool is unavailable")
         }
         ImageDspError::Cancelled => request_cancelled_error("media processing cancelled"),
-        ImageDspError::InvalidProfile(_)
-        | ImageDspError::OutputBufferMismatch { .. }
-        | ImageDspError::Internal(_) => ApiError::internal(err.to_string()),
+        ImageDspError::OutputBufferMismatch { .. } | ImageDspError::Internal(_) => {
+            ApiError::internal(err.to_string())
+        }
     }
 }
 
@@ -322,6 +335,7 @@ pub async fn preprocess_inline_multimodal(
     vision_profile: Option<ImageProfile>,
     audio_profile: Option<AudioProfile>,
     hidden_size: u32,
+    media_embed_arena_bytes: usize,
 ) -> Result<ProcessedMultimodalInputs, ApiError> {
     if image_urls.is_empty() && audio_inputs.is_empty() {
         return Ok(ProcessedMultimodalInputs {
@@ -381,7 +395,12 @@ pub async fn preprocess_inline_multimodal(
         .iter()
         .map(|aud| aud.meta.soft_tokens)
         .collect();
-    validate_total_multimodal_soft_tokens(&img_counts, &aud_counts, hidden_size)?;
+    validate_total_multimodal_soft_tokens(
+        &img_counts,
+        &aud_counts,
+        hidden_size,
+        media_embed_arena_bytes,
+    )?;
 
     Ok(processed)
 }
@@ -392,6 +411,7 @@ pub async fn preprocess_inline_image_urls(
     image_urls: Vec<String>,
     profile: ImageProfile,
     hidden_size: u32,
+    media_embed_arena_bytes: usize,
 ) -> Result<Vec<ProcessedImage>, ApiError> {
     let out = preprocess_inline_multimodal(
         pool,
@@ -400,6 +420,7 @@ pub async fn preprocess_inline_image_urls(
         Some(profile),
         None,
         hidden_size,
+        media_embed_arena_bytes,
     )
     .await?;
     Ok(out.images)
@@ -412,6 +433,7 @@ pub async fn preprocess_inline_audio_inputs(
     audio_inputs: Vec<InputAudioPart>,
     profile: AudioProfile,
     hidden_size: u32,
+    media_embed_arena_bytes: usize,
 ) -> Result<Vec<ProcessedAudio>, ApiError> {
     let out = preprocess_inline_multimodal(
         pool,
@@ -420,6 +442,7 @@ pub async fn preprocess_inline_audio_inputs(
         None,
         Some(profile),
         hidden_size,
+        media_embed_arena_bytes,
     )
     .await?;
     Ok(out.audios)
@@ -893,6 +916,22 @@ mod tests {
             499
         );
         assert_eq!(
+            map_image_dsp_error(ImageDspError::InvalidProfile(
+                "aspect ratio exceeds max_aspect_ratio=200".into()
+            ))
+            .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            map_image_dsp_error(ImageDspError::InvalidProfile(
+                "aspect ratio exceeds max_aspect_ratio=200".into()
+            ))
+            .body
+            .code
+            .as_deref(),
+            Some("invalid_image")
+        );
+        assert_eq!(
             map_image_dsp_error(ImageDspError::PoolClosed).status,
             StatusCode::SERVICE_UNAVAILABLE
         );
@@ -982,6 +1021,10 @@ mod tests {
         assert_eq!(max_multimodal_soft_tokens(3840), 4_369);
         assert_eq!(max_multimodal_soft_tokens(2816), 5_957);
         assert_eq!(max_multimodal_soft_tokens(0), 0);
+        assert_eq!(
+            max_multimodal_soft_tokens_for_arena(2048, QWEN4_MEDIA_EMBED_ARENA_VA_BYTES),
+            32_768
+        );
 
         assert!(validate_media_item_count(MAX_MEDIA_ITEMS_PER_REQUEST, 0).is_ok());
         assert!(validate_media_item_count(32, 32).is_ok());
@@ -997,16 +1040,63 @@ mod tests {
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.body.code.as_deref(), Some("invalid_media"));
 
-        // 12b (E=3840): 4,369 combined image + audio tokens allowed; 4,370 rejected.
-        assert!(validate_total_multimodal_soft_tokens(&[280, 280], &[750, 750], 3840).is_ok());
-        assert!(validate_total_multimodal_soft_tokens(&[3619], &[750], 3840).is_ok());
-        let err = validate_total_multimodal_soft_tokens(&[3620], &[750], 3840).unwrap_err();
+        // 12b (E=3840, 32 MiB): 4,369 combined image + audio tokens allowed; 4,370 rejected.
+        assert!(
+            validate_total_multimodal_soft_tokens(
+                &[280, 280],
+                &[750, 750],
+                3840,
+                MEDIA_EMBED_ARENA_VA_BYTES
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_total_multimodal_soft_tokens(
+                &[3619],
+                &[750],
+                3840,
+                MEDIA_EMBED_ARENA_VA_BYTES
+            )
+            .is_ok()
+        );
+        let err = validate_total_multimodal_soft_tokens(
+            &[3620],
+            &[750],
+            3840,
+            MEDIA_EMBED_ARENA_VA_BYTES,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.body.code.as_deref(), Some("invalid_media"));
 
-        // 26b (E=2816): 5,957 allowed; 5,958 rejected.
-        assert!(validate_total_multimodal_soft_tokens(&[5_957], &[], 2816).is_ok());
-        let err = validate_total_multimodal_soft_tokens(&[5_958], &[], 2816).unwrap_err();
+        // 26b (E=2816, 32 MiB): 5,957 allowed; 5,958 rejected.
+        assert!(
+            validate_total_multimodal_soft_tokens(&[5_957], &[], 2816, MEDIA_EMBED_ARENA_VA_BYTES)
+                .is_ok()
+        );
+        let err =
+            validate_total_multimodal_soft_tokens(&[5_958], &[], 2816, MEDIA_EMBED_ARENA_VA_BYTES)
+                .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.body.code.as_deref(), Some("invalid_image"));
+
+        // qwen4:35b-a3b (E=2048, 128 MiB): 16,384-token (4096x4096) and 32,768 allowed; 32,769 rejected.
+        assert!(
+            validate_total_multimodal_soft_tokens(
+                &[16_384, 16_384],
+                &[],
+                2048,
+                QWEN4_MEDIA_EMBED_ARENA_VA_BYTES
+            )
+            .is_ok()
+        );
+        let err = validate_total_multimodal_soft_tokens(
+            &[32_769],
+            &[],
+            2048,
+            QWEN4_MEDIA_EMBED_ARENA_VA_BYTES,
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.body.code.as_deref(), Some("invalid_image"));
     }

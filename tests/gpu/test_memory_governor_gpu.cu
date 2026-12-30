@@ -107,7 +107,7 @@ struct OverbudgetVramShape {
     uint32_t max_chunk_tokens = 512U;
 };
 
-// Selects a Gemma 4 shape guaranteed to overflow VRAM on 16-96 GB GPUs while staying < 8 MiB
+// Selects a Gemma 4 shape guaranteed to overflow VRAM on 16-96 GB GPUs while staying < 24 MiB
 // persistent scratch (guaranteeing WARP_INFEASIBLE_VRAM_BUDGET, never PERSISTENT_SCRATCH).
 [[nodiscard]] OverbudgetVramShape pick_overbudget_vram_shape(uint64_t vram_usable_bytes) noexcept {
     if (vram_usable_bytes <= 18ULL * kGiB) {
@@ -1323,7 +1323,7 @@ TEST(MemoryGovernorGpuTest, HotReconfigurationUnderConcurrentLoadAndOomRollback)
         EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 
-        // Inject pre-flight infeasible reconfigs (persistent scratch > 8 MiB AND VRAM budget
+        // Inject pre-flight infeasible reconfigs (persistent scratch > 24 MiB AND VRAM budget
         // overflow sized dynamically for 16-96 GB GPUs) and verify atomic rejection.
         const std::vector<warp_model_info_t> before_fail_models = query_models(eng);
         const warp_model_info_t* before_fail_info =
@@ -1335,7 +1335,7 @@ TEST(MemoryGovernorGpuTest, HotReconfigurationUnderConcurrentLoadAndOomRollback)
 
         {
             const warp_model_config_t bad_scratch_cfg =
-                make_model_cfg("gemma4-reconfig", nullptr, 64U, 262144U, WARP_MODEL_FLAG_NONE,
+                make_model_cfg("gemma4-reconfig", nullptr, 128U, 262144U, WARP_MODEL_FLAG_NONE,
                                WARP_MODEL_PRIORITY_AUTO, WARP_TARGET_RESIDENCY_AUTO, 512U, 16U);
             warp_model_load_result_t fres{};
             fres.struct_size = static_cast<uint32_t>(sizeof(fres));

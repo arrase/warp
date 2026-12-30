@@ -158,6 +158,15 @@ struct ModelAdmissionRecord {
         std::atomic<uint32_t> global_ids_per_logical{1U};
     };
 
+    struct MediaAtomics {
+        std::atomic<bool> supports_vision{false};
+        std::atomic<bool> supports_audio{false};
+        std::atomic<uint32_t> vision_side_multiple{0U};
+        std::atomic<uint32_t> vision_max_tokens_per_image{0U};
+        std::atomic<uint64_t> vision_media_embed_va_bytes{0ULL};
+        std::atomic<bool> vision_is_causal{false};
+    };
+
     std::string model_id;
     ModelKind kind = ModelKind::Generate;
     ModelAdmissionSlot slot;
@@ -170,9 +179,8 @@ struct ModelAdmissionRecord {
     std::atomic<int32_t> vocab_size{0};
     std::atomic<uint32_t> hidden_size{0U};
     std::atomic<uint32_t> embedding_dim{0U};
-    std::atomic<bool> supports_vision{false};
-    std::atomic<bool> supports_audio{false};
 
+    MediaAtomics media;
     KvAtomics kv;
     std::atomic<uint64_t> last_active_ns{0ULL};
 
@@ -206,6 +214,7 @@ struct MediaMemoryUsage {
 
 struct HostMemoryUsage {
     uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t pinned_gdn_snapshot_bytes = 0ULL;
     uint64_t mlocked_bytes = 0ULL;
     uint64_t parked_bytes = 0ULL;
     uint64_t ple_bytes = 0ULL;
@@ -442,6 +451,7 @@ class WarpEngine {
         ModelLoaderFn model_loader;
         FootprintInspectorFn footprint_inspector;
         uint64_t pipe_b_cublaslt_workspace_bytes = 0ULL;
+        uint64_t staging_max_pool_bytes = 0ULL;
         bool using_cuda_pinned = false;
         bool allow_synthetic_test_loader_fallback = false;
     };
@@ -451,6 +461,7 @@ class WarpEngine {
         FootprintInspectorFn footprint_inspector;
         warp_prober_result_t prober_result{};
         uint64_t pipe_b_cublaslt_workspace_bytes = 0ULL;
+        uint64_t staging_max_pool_bytes = 0ULL;
         bool using_cuda_pinned = false;
         bool allow_synthetic_test_loader_fallback = false;
     };

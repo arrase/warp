@@ -13,7 +13,8 @@ use image::{
 };
 use rayon::prelude::*;
 use warp_media_image::{
-    Gemma4Profile, ImageDspError, ImageProfile, ProcessedImage, preprocess_image_to_vec,
+    Gemma4Profile, ImageDspError, ImageProfile, ProcessedImage, Qwen4Profile,
+    preprocess_image_to_vec,
 };
 use warp_media_pool::MediaPool;
 use warp_media_pool::bench::{
@@ -38,6 +39,7 @@ enum BenchInput {
 
 struct BenchFixture {
     id: &'static str,
+    profile: ImageProfile,
     input: BenchInput,
 }
 
@@ -140,8 +142,13 @@ fn encode_webp_rgb(img: &RgbImage) -> Result<Vec<u8>, String> {
 }
 
 fn build_fixtures() -> Result<Vec<BenchFixture>, String> {
+    let gemma4 = Gemma4Profile::profile();
+    let qwen4 = Qwen4Profile::profile();
+    let rgba_512 = encode_png_rgba(&build_rgba_image(512, 512, 1))?;
     let img_1080p = build_rgb_image(1920, 1080, 2);
+    let png_1080p = encode_png_rgb(&img_1080p)?;
     let img_4k = build_rgb_image(3840, 2160, 3);
+    let png_4k = encode_png_rgb(&img_4k)?;
     let batch_1080p = (0..4u32)
         .map(|idx| encode_png_rgb(&build_rgb_image(1920, 1080, 10 + idx)))
         .collect::<Result<Vec<_>, _>>()?;
@@ -149,31 +156,58 @@ fn build_fixtures() -> Result<Vec<BenchFixture>, String> {
     Ok(vec![
         BenchFixture {
             id: "image_dsp_512x512_png_rgba",
-            input: BenchInput::Single(encode_png_rgba(&build_rgba_image(512, 512, 1))?),
+            profile: gemma4,
+            input: BenchInput::Single(rgba_512.clone()),
         },
         BenchFixture {
             id: "image_dsp_1080p_png_rgb",
-            input: BenchInput::Single(encode_png_rgb(&img_1080p)?),
+            profile: gemma4,
+            input: BenchInput::Single(png_1080p.clone()),
         },
         BenchFixture {
             id: "image_dsp_1080p_jpeg_exif6",
+            profile: gemma4,
             input: BenchInput::Single(encode_jpeg_exif6(&img_1080p)?),
         },
         BenchFixture {
             id: "image_dsp_4k_png_rgb",
-            input: BenchInput::Single(encode_png_rgb(&img_4k)?),
+            profile: gemma4,
+            input: BenchInput::Single(png_4k.clone()),
         },
         BenchFixture {
             id: "image_dsp_4k_webp_rgb",
+            profile: gemma4,
             input: BenchInput::Single(encode_webp_rgb(&img_4k)?),
         },
         BenchFixture {
             id: "image_dsp_16mp_png_rgb",
+            profile: gemma4,
             input: BenchInput::Single(encode_png_rgb(&build_rgb_image(4000, 4000, 4))?),
         },
         BenchFixture {
             id: "image_dsp_4x1080p_batch",
+            profile: gemma4,
             input: BenchInput::Batch(batch_1080p),
+        },
+        BenchFixture {
+            id: "image_dsp_qwen4_512x512_png_rgba",
+            profile: qwen4,
+            input: BenchInput::Single(rgba_512),
+        },
+        BenchFixture {
+            id: "image_dsp_qwen4_1080p_png_rgb",
+            profile: qwen4,
+            input: BenchInput::Single(png_1080p),
+        },
+        BenchFixture {
+            id: "image_dsp_qwen4_4k_png_rgb",
+            profile: qwen4,
+            input: BenchInput::Single(png_4k),
+        },
+        BenchFixture {
+            id: "image_dsp_qwen4_16mp_png_rgb",
+            profile: qwen4,
+            input: BenchInput::Single(encode_png_rgb(&build_rgb_image(4096, 4096, 5))?),
         },
     ])
 }
@@ -234,10 +268,9 @@ fn run_suite(args: CliArgs, fixtures: &[BenchFixture]) -> Result<(), String> {
         .map_err(|err| format!("failed to initialize MediaPool: {err}"))?;
     let (cpu_model, cpu_isa) = detect_host_cpu();
 
-    let profile = Gemma4Profile::profile();
     let mut cases = Vec::with_capacity(fixtures.len());
     for fixture in fixtures {
-        let measured = measure_fixture(&pool, fixture, profile, args.iters)?;
+        let measured = measure_fixture(&pool, fixture, fixture.profile, args.iters)?;
         if fixture.id == "image_dsp_1080p_jpeg_exif6" {
             let meta = measured.sample_output[0].meta;
             if meta.height <= meta.width {
@@ -324,23 +357,33 @@ mod tests {
         let out_path = temp_output_path("suite");
         let root_dir = out_path.parent().unwrap().parent().unwrap().to_path_buf();
 
+        let gemma4 = Gemma4Profile::profile();
+        let qwen4 = Qwen4Profile::profile();
         let small_rgb = build_rgb_image(32, 16, 1);
         let small_rgba = build_rgba_image(16, 16, 2);
         let fixtures = vec![
             BenchFixture {
                 id: "image_dsp_small_rgba",
+                profile: gemma4,
                 input: BenchInput::Single(encode_png_rgba(&small_rgba).unwrap()),
             },
             BenchFixture {
                 id: "image_dsp_1080p_jpeg_exif6",
+                profile: gemma4,
                 input: BenchInput::Single(encode_jpeg_exif6(&small_rgb).unwrap()),
             },
             BenchFixture {
                 id: "image_dsp_small_batch",
+                profile: gemma4,
                 input: BenchInput::Batch(vec![
                     encode_png_rgb(&small_rgb).unwrap(),
                     encode_webp_rgb(&small_rgb).unwrap(),
                 ]),
+            },
+            BenchFixture {
+                id: "image_dsp_qwen4_small_rgba",
+                profile: qwen4,
+                input: BenchInput::Single(encode_png_rgba(&small_rgba).unwrap()),
             },
         ];
 
@@ -359,7 +402,7 @@ mod tests {
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["throttled"], false);
         let cases = parsed["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 3);
+        assert_eq!(cases.len(), 4);
         assert_eq!(cases[0]["suite"], "image_dsp");
         assert_eq!(cases[0]["metric"], "image_dsp_latency");
         assert_eq!(cases[0]["unit"], "ms");
@@ -367,6 +410,7 @@ mod tests {
         assert_eq!(cases[0]["level"], "L1");
         assert_eq!(cases[0]["vram_peak_mib"], 0.0);
         assert_eq!(cases[1]["id"], "image_dsp_1080p_jpeg_exif6");
+        assert_eq!(cases[3]["id"], "image_dsp_qwen4_small_rgba");
         let _ = fs::remove_dir_all(&root_dir);
     }
 
@@ -376,6 +420,7 @@ mod tests {
         let portrait = build_rgb_image(16, 32, 5);
         let bad_exif_fixture = vec![BenchFixture {
             id: "image_dsp_1080p_jpeg_exif6",
+            profile: Gemma4Profile::profile(),
             input: BenchInput::Single(encode_jpeg_exif6(&portrait).unwrap()),
         }];
         let err = run_suite(
@@ -392,6 +437,7 @@ mod tests {
         // Corrupt fixture fails during warmup.
         let corrupt = vec![BenchFixture {
             id: "image_dsp_corrupt",
+            profile: Gemma4Profile::profile(),
             input: BenchInput::Single(b"not-valid-image".to_vec()),
         }];
         let warmup_err = run_suite(

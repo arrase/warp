@@ -2,12 +2,14 @@
 
 #include "format_internal.hpp"
 #include "json_parse.hpp"
+#include "warp/json_parse_helpers.hpp"
 #include "warp/ple/ple_types.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <format>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -32,6 +34,36 @@ constexpr uint32_t kDefaultHeadsPerNgram = 8U;
 constexpr uint64_t kDefaultNgramVocabBase = 10000000ULL;
 constexpr uint32_t kDefaultNgramDivisor = 512U;
 constexpr uint64_t kDefaultPleSeed = 1234ULL;
+constexpr uint32_t kDefaultQwenVisInChannels = 3U;
+constexpr double kDefaultQwenVisRopeTheta = 10000.0;
+constexpr uint64_t kDefaultQwenVisShortestEdge = 65536ULL;
+constexpr uint64_t kDefaultQwenVisLongestEdge = 16777216ULL;
+constexpr uint32_t kDefaultQwenVisionStartTokenId = 248053U;
+constexpr uint32_t kDefaultQwenVisionEndTokenId = 248054U;
+constexpr uint32_t kDefaultQwenImageTokenId = 248056U;
+constexpr uint64_t kQwenVisActChunkPatches = 4096ULL;
+constexpr uint64_t kQwenVisDpAlign = 16ULL;
+constexpr uint64_t kQwenVisMaxBorrowPages = 680ULL;
+
+struct Qwen4VisionConfig {
+    uint32_t num_layers = 0U;
+    uint32_t hidden_size = 0U;
+    uint32_t num_heads = 0U;
+    uint32_t head_dim = 0U;
+    uint32_t intermediate_size = 0U;
+    uint32_t out_hidden_size = 0U;
+    uint32_t in_channels = kDefaultQwenVisInChannels;
+    uint32_t patch_size = 0U;
+    uint32_t spatial_merge_size = 0U;
+    uint32_t temporal_patch_size = 0U;
+    uint32_t num_position_embeddings = 0U;
+    double rope_theta = kDefaultQwenVisRopeTheta;
+    uint64_t shortest_edge = kDefaultQwenVisShortestEdge;
+    uint64_t longest_edge = kDefaultQwenVisLongestEdge;
+    uint32_t vision_start_token_id = kDefaultQwenVisionStartTokenId;
+    uint32_t vision_end_token_id = kDefaultQwenVisionEndTokenId;
+    uint32_t image_token_id = kDefaultQwenImageTokenId;
+};
 
 struct Qwen4PleConfig {
     std::vector<uint32_t> ple_layer_ids; // 1-indexed as in HF config.json
@@ -829,6 +861,474 @@ void populate_qwen4_meta_inputs(const Qwen4Config& cfg, CommonMetaInputs& meta_i
     };
 }
 
+Result<std::optional<std::string_view>>
+detect_qwen4_vision_src_prefix(const SafetensorsCheckpoint& ckpt) {
+    bool has_model_visual = false;
+    bool has_visual = false;
+    for (const std::string& name : ckpt.tensor_names()) {
+        if (name.starts_with("model.visual.")) {
+            has_model_visual = true;
+        } else if (name.starts_with("visual.")) {
+            has_visual = true;
+        }
+        if (has_model_visual && has_visual) {
+            return Result<std::optional<std::string_view>>::failure(
+                "qwen4 checkpoint mixes 'model.visual.' and 'visual.' tensor prefixes");
+        }
+    }
+    if (has_model_visual) {
+        return Result<std::optional<std::string_view>>::success("model.visual.");
+    }
+    if (has_visual) {
+        return Result<std::optional<std::string_view>>::success("visual.");
+    }
+    return Result<std::optional<std::string_view>>::success(std::nullopt);
+}
+
+Result<bool> read_optional_token_id(const nlohmann::json& hf_config, std::string_view key,
+                                    uint32_t& out) {
+    if (const auto it = hf_config.find(key); it == hf_config.end() || it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!read_non_neg_u32(hf_config, key, out)) {
+        return Result<bool>::failure(
+            std::format("qwen4 config.json {} must be a non-negative integer", key));
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_qwen4_preprocessor_edges(const std::filesystem::path& input_dir,
+                                            uint64_t& out_shortest_edge,
+                                            uint64_t& out_longest_edge) {
+    auto pre_res = read_optional_json_file(input_dir / "preprocessor_config.json");
+    if (!pre_res.ok()) {
+        return Result<bool>::failure(std::move(pre_res.error));
+    }
+    const nlohmann::json& pre = *pre_res.value;
+    if (pre.is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!pre.is_object()) {
+        return Result<bool>::failure("preprocessor_config.json root must be a JSON object");
+    }
+    const auto size_it = pre.find("size");
+    if (size_it == pre.end() || size_it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!size_it->is_object()) {
+        return Result<bool>::failure("preprocessor_config.json size must be a JSON object");
+    }
+    const nlohmann::json& sz = *size_it;
+    if (const auto it = sz.find("shortest_edge");
+        it != sz.end() && !it->is_null() &&
+        (!parse_u64(*it, out_shortest_edge) || out_shortest_edge == 0ULL)) {
+        return Result<bool>::failure(
+            "preprocessor_config.json size.shortest_edge must be a positive integer");
+    }
+    if (const auto it = sz.find("longest_edge");
+        it != sz.end() && !it->is_null() &&
+        (!parse_u64(*it, out_longest_edge) || out_longest_edge == 0ULL)) {
+        return Result<bool>::failure(
+            "preprocessor_config.json size.longest_edge must be a positive integer");
+    }
+    if (out_shortest_edge > out_longest_edge) {
+        return Result<bool>::failure(
+            "preprocessor_config.json size.shortest_edge must be <= size.longest_edge");
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_qwen4_vision_head_dim(const nlohmann::json& vc, Qwen4VisionConfig& out) {
+    if (const auto hd_it = vc.find("head_dim"); hd_it != vc.end() && !hd_it->is_null()) {
+        if (!read_pos_u32(vc, "head_dim", out.head_dim)) {
+            return Result<bool>::failure("qwen4 vision_config.head_dim must be a positive integer");
+        }
+    } else if ((out.hidden_size % out.num_heads) == 0U) {
+        out.head_dim = out.hidden_size / out.num_heads;
+    }
+    if (uint64_t expected_hidden = 0ULL;
+        out.head_dim == 0U || !checked_mul_u64(out.num_heads, out.head_dim, expected_hidden) ||
+        expected_hidden != out.hidden_size || (out.head_dim % 4U) != 0U) {
+        return Result<bool>::failure(
+            "qwen4 vision_config requires num_heads * head_dim == hidden_size and head_dim % 4 == "
+            "0");
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_qwen4_vision_optional_attrs(const nlohmann::json& vc, uint32_t text_hidden_size,
+                                               Qwen4VisionConfig& out) {
+    if (const auto oh_it = vc.find("out_hidden_size"); oh_it != vc.end() && !oh_it->is_null()) {
+        if (!read_pos_u32(vc, "out_hidden_size", out.out_hidden_size)) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.out_hidden_size must be a positive integer");
+        }
+    } else {
+        out.out_hidden_size = text_hidden_size;
+    }
+    if (out.out_hidden_size != text_hidden_size) {
+        return Result<bool>::failure(
+            std::format("qwen4 vision_config.out_hidden_size ({}) must match text hidden_size ({})",
+                        out.out_hidden_size, text_hidden_size));
+    }
+    if (const auto ch_it = vc.find("in_channels");
+        ch_it != vc.end() && !ch_it->is_null() &&
+        !read_pos_u32(vc, "in_channels", out.in_channels)) {
+        return Result<bool>::failure("qwen4 vision_config.in_channels must be a positive integer");
+    }
+    if (const auto rt_it = vc.find("rope_theta"); rt_it != vc.end() && !rt_it->is_null()) {
+        if (!read_pos_f64(vc, "rope_theta", out.rope_theta)) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.rope_theta must be a finite positive number");
+        }
+        return Result<bool>::success(true);
+    }
+    if (const auto rp_it = vc.find("rope_parameters"); rp_it != vc.end() && !rp_it->is_null()) {
+        if (!rp_it->is_object()) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.rope_parameters must be a JSON object");
+        }
+        if (const auto rpt_it = rp_it->find("rope_theta");
+            rpt_it != rp_it->end() && !rpt_it->is_null() &&
+            !read_pos_f64(*rp_it, "rope_theta", out.rope_theta)) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.rope_parameters.rope_theta must be a finite positive number");
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+Result<Qwen4VisionConfig> parse_qwen4_vision_config(const nlohmann::json& hf_config,
+                                                    const nlohmann::json& vc,
+                                                    const std::filesystem::path& input_dir,
+                                                    uint32_t text_hidden_size) {
+    Qwen4VisionConfig out;
+    if ((!read_pos_u32(vc, "depth", out.num_layers) &&
+         !read_pos_u32(vc, "num_hidden_layers", out.num_layers)) ||
+        out.num_layers > kMaxHiddenLayers) {
+        return Result<Qwen4VisionConfig>::failure(
+            "qwen4 vision_config missing valid positive integer depth");
+    }
+    if (!read_pos_u32(vc, "hidden_size", out.hidden_size) ||
+        (!read_pos_u32(vc, "num_heads", out.num_heads) &&
+         !read_pos_u32(vc, "num_attention_heads", out.num_heads)) ||
+        !read_pos_u32(vc, "intermediate_size", out.intermediate_size) ||
+        !read_pos_u32(vc, "patch_size", out.patch_size) ||
+        !read_pos_u32(vc, "spatial_merge_size", out.spatial_merge_size) ||
+        !read_pos_u32(vc, "temporal_patch_size", out.temporal_patch_size) ||
+        !read_pos_u32(vc, "num_position_embeddings", out.num_position_embeddings)) {
+        return Result<Qwen4VisionConfig>::failure(
+            "qwen4 vision_config missing required positive integer geometry fields");
+    }
+    if (!json_helpers::is_positive_perfect_square(out.num_position_embeddings)) {
+        return Result<Qwen4VisionConfig>::failure(std::format(
+            "qwen4 vision_config.num_position_embeddings ({}) must be a positive perfect square",
+            out.num_position_embeddings));
+    }
+
+    if (auto r = parse_qwen4_vision_head_dim(vc, out); !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
+    }
+    if (auto r = parse_qwen4_vision_optional_attrs(vc, text_hidden_size, out); !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
+    }
+    if (auto r =
+            read_optional_token_id(hf_config, "vision_start_token_id", out.vision_start_token_id);
+        !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
+    }
+    if (auto r = read_optional_token_id(hf_config, "vision_end_token_id", out.vision_end_token_id);
+        !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
+    }
+    if (auto r = read_optional_token_id(hf_config, "image_token_id", out.image_token_id); !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
+    }
+    if (auto r = parse_qwen4_preprocessor_edges(input_dir, out.shortest_edge, out.longest_edge);
+        !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
+    }
+    return Result<Qwen4VisionConfig>::success(out);
+}
+
+uint32_t compute_qwen_vit_borrow_pages(const Qwen4VisionConfig& vcfg, uint64_t non_layer_bytes,
+                                       uint64_t max_layer_bytes, uint64_t merger_bytes) noexcept {
+    uint64_t working_bytes = 0ULL;
+    if (uint64_t two_layers = 0ULL;
+        !checked_mul_u64(max_layer_bytes, 2ULL, two_layers) ||
+        !checked_add_u64(non_layer_bytes, std::max(two_layers, merger_bytes), working_bytes)) {
+        return static_cast<uint32_t>(kQwenVisMaxBorrowPages);
+    }
+
+    if (uint64_t patch_area = 0ULL;
+        checked_mul_u64(vcfg.patch_size, vcfg.patch_size, patch_area) && patch_area > 0ULL) {
+        const uint64_t max_patches = std::max<uint64_t>(1ULL, vcfg.longest_edge / patch_area);
+        const uint64_t dp = round_up_u64(vcfg.head_dim, kQwenVisDpAlign);
+        const uint64_t m_chunk = std::min<uint64_t>(max_patches, kQwenVisActChunkPatches);
+
+        uint64_t x_bytes = 0ULL;
+        uint64_t qkv_o_dp_bytes = 0ULL;
+        uint64_t qkv_chunk_bytes = 0ULL;
+        uint64_t mlp_chunk_bytes = 0ULL;
+        uint64_t act_bytes = 0ULL;
+        if (!checked_mul_u64(max_patches, static_cast<uint64_t>(vcfg.hidden_size) * 2ULL,
+                             x_bytes) ||
+            !checked_mul_u64(max_patches, 4ULL * static_cast<uint64_t>(vcfg.num_heads) * dp * 2ULL,
+                             qkv_o_dp_bytes) ||
+            !checked_mul_u64(m_chunk, 3ULL * static_cast<uint64_t>(vcfg.hidden_size) * 2ULL,
+                             qkv_chunk_bytes) ||
+            !checked_mul_u64(m_chunk, static_cast<uint64_t>(vcfg.intermediate_size) * 2ULL,
+                             mlp_chunk_bytes) ||
+            !checked_add_u64(x_bytes, qkv_o_dp_bytes, act_bytes) ||
+            !checked_add_u64(act_bytes, qkv_chunk_bytes, act_bytes) ||
+            !checked_add_u64(act_bytes, mlp_chunk_bytes, act_bytes) ||
+            !checked_add_u64(working_bytes, act_bytes, working_bytes)) {
+            return static_cast<uint32_t>(kQwenVisMaxBorrowPages);
+        }
+    }
+
+    const uint64_t pages =
+        (working_bytes + static_cast<uint64_t>(kWarpAlign2M) - 1ULL) / kWarpAlign2M;
+    return static_cast<uint32_t>(std::clamp<uint64_t>(pages, 1ULL, kQwenVisMaxBorrowPages));
+}
+
+Result<bool> plan_qwen4_vision_non_layer(const SafetensorsCheckpoint& ckpt,
+                                         std::string_view src_prefix, const Qwen4VisionConfig& vcfg,
+                                         VisionPlan& vis) {
+    const SectionTensorSink sink{
+        .section = kSectionVision,
+        .cursor = &vis.section_size,
+        .tensors = &vis.tensors,
+    };
+    const std::array<uint64_t, 5> patch_w_shape{
+        vcfg.hidden_size, vcfg.in_channels, vcfg.temporal_patch_size,
+        vcfg.patch_size,  vcfg.patch_size,
+    };
+    const std::array<uint64_t, 1> hidden_1d{vcfg.hidden_size};
+    const std::array<uint64_t, 2> pos_shape{vcfg.num_position_embeddings, vcfg.hidden_size};
+
+    if (auto r = append_bf16_checked_tensor(ckpt, "model.visual.patch_embed.proj.weight",
+                                            std::format("{}patch_embed.proj.weight", src_prefix),
+                                            patch_w_shape, sink);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_bf16_checked_tensor(ckpt, "model.visual.patch_embed.proj.bias",
+                                            std::format("{}patch_embed.proj.bias", src_prefix),
+                                            hidden_1d, sink);
+        !r.ok()) {
+        return r;
+    }
+    return append_bf16_checked_tensor(ckpt, "model.visual.pos_embed.weight",
+                                      std::format("{}pos_embed.weight", src_prefix), pos_shape,
+                                      sink);
+}
+
+Result<bool> plan_qwen4_vision_block(const SafetensorsCheckpoint& ckpt, std::string_view src_prefix,
+                                     const Qwen4VisionConfig& vcfg, uint32_t block_idx,
+                                     VisionPlan& vis) {
+    uint64_t qkv_rows = 0ULL;
+    if (!checked_mul_u64(vcfg.hidden_size, 3ULL, qkv_rows)) {
+        return Result<bool>::failure("qwen4 vision block qkv dimension overflow");
+    }
+
+    const SectionTensorSink sink{
+        .section = kSectionVision,
+        .cursor = &vis.section_size,
+        .tensors = &vis.tensors,
+    };
+    const auto layer_i32 = static_cast<int32_t>(block_idx);
+    const std::string dst_p = std::format("model.visual.blocks.{}.", block_idx);
+    const std::string src_p = std::format("{}blocks.{}.", src_prefix, block_idx);
+
+    const std::array<uint64_t, 1> hidden_1d{vcfg.hidden_size};
+    const std::array<uint64_t, 2> qkv_w{qkv_rows, vcfg.hidden_size};
+    const std::array<uint64_t, 1> qkv_b{qkv_rows};
+    const std::array<uint64_t, 2> proj_w{vcfg.hidden_size, vcfg.hidden_size};
+    const std::array<uint64_t, 2> fc1_w{vcfg.intermediate_size, vcfg.hidden_size};
+    const std::array<uint64_t, 1> fc1_b{vcfg.intermediate_size};
+    const std::array<uint64_t, 2> fc2_w{vcfg.hidden_size, vcfg.intermediate_size};
+
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 12> kSpecs{
+        {
+            {"norm1.weight", hidden_1d},
+            {"norm1.bias", hidden_1d},
+            {"attn.qkv.weight", qkv_w},
+            {"attn.qkv.bias", qkv_b},
+            {"attn.proj.weight", proj_w},
+            {"attn.proj.bias", hidden_1d},
+            {"norm2.weight", hidden_1d},
+            {"norm2.bias", hidden_1d},
+            {"mlp.linear_fc1.weight", fc1_w},
+            {"mlp.linear_fc1.bias", fc1_b},
+            {"mlp.linear_fc2.weight", fc2_w},
+            {"mlp.linear_fc2.bias", hidden_1d},
+        },
+    };
+    for (const auto& [suffix, shape] : kSpecs) {
+        if (auto r =
+                append_bf16_checked_tensor(ckpt, dst_p + std::string(suffix),
+                                           src_p + std::string(suffix), shape, sink, layer_i32);
+            !r.ok()) {
+            return r;
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> plan_qwen4_vision_merger(const SafetensorsCheckpoint& ckpt,
+                                      std::string_view src_prefix, const Qwen4VisionConfig& vcfg,
+                                      VisionPlan& vis) {
+    uint64_t merge_area = 0ULL;
+    uint64_t merged_hidden = 0ULL;
+    if (!checked_mul_u64(vcfg.spatial_merge_size, vcfg.spatial_merge_size, merge_area) ||
+        !checked_mul_u64(vcfg.hidden_size, merge_area, merged_hidden)) {
+        return Result<bool>::failure("qwen4 vision merger dimension overflow");
+    }
+
+    const SectionTensorSink sink{
+        .section = kSectionVision,
+        .cursor = &vis.section_size,
+        .tensors = &vis.tensors,
+    };
+    const std::string src_p = std::format("{}merger.", src_prefix);
+    const std::array<uint64_t, 1> hidden_1d{vcfg.hidden_size};
+    const std::array<uint64_t, 2> fc1_w{merged_hidden, merged_hidden};
+    const std::array<uint64_t, 1> fc1_b{merged_hidden};
+    const std::array<uint64_t, 2> fc2_w{vcfg.out_hidden_size, merged_hidden};
+    const std::array<uint64_t, 1> fc2_b{vcfg.out_hidden_size};
+
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 6> kSpecs{
+        {
+            {"norm.weight", hidden_1d},
+            {"norm.bias", hidden_1d},
+            {"linear_fc1.weight", fc1_w},
+            {"linear_fc1.bias", fc1_b},
+            {"linear_fc2.weight", fc2_w},
+            {"linear_fc2.bias", fc2_b},
+        },
+    };
+    for (const auto& [suffix, shape] : kSpecs) {
+        if (auto r = append_bf16_checked_tensor(ckpt, "model.visual.merger." + std::string(suffix),
+                                                src_p + std::string(suffix), shape, sink);
+            !r.ok()) {
+            return r;
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+Result<std::optional<VisionPlan>> plan_optional_qwen4_vision(const ConvertOptions& options,
+                                                             const SafetensorsCheckpoint& ckpt,
+                                                             const Qwen4Config& text_cfg,
+                                                             const nlohmann::json& hf_config) {
+    auto src_prefix_res = detect_qwen4_vision_src_prefix(ckpt);
+    if (!src_prefix_res.ok()) {
+        return Result<std::optional<VisionPlan>>::failure(std::move(src_prefix_res.error));
+    }
+    const std::optional<std::string_view> src_prefix = *src_prefix_res.value;
+
+    const auto vis_it = hf_config.find("vision_config");
+    if (!src_prefix.has_value()) {
+        if (vis_it != hf_config.end() && !vis_it->is_null() && !vis_it->is_object()) {
+            return Result<std::optional<VisionPlan>>::failure(
+                "qwen4 config.json vision_config must be a JSON object");
+        }
+        return Result<std::optional<VisionPlan>>::success(std::nullopt);
+    }
+    if (vis_it == hf_config.end() || !vis_it->is_object()) {
+        return Result<std::optional<VisionPlan>>::failure(
+            "qwen4 checkpoint contains visual tensors but config.json is missing a valid "
+            "vision_config object");
+    }
+
+    auto vcfg_res =
+        parse_qwen4_vision_config(hf_config, *vis_it, options.input_dir, text_cfg.hidden_size);
+    if (!vcfg_res.ok()) {
+        return Result<std::optional<VisionPlan>>::failure(std::move(vcfg_res.error));
+    }
+    const Qwen4VisionConfig& vcfg = *vcfg_res.value;
+
+    VisionPlan vis;
+    vis.tensors.reserve(3U + (static_cast<size_t>(vcfg.num_layers) * 12U) + 6U);
+
+    if (auto r = plan_qwen4_vision_non_layer(ckpt, *src_prefix, vcfg, vis); !r.ok()) {
+        return Result<std::optional<VisionPlan>>::failure(std::move(r.error));
+    }
+    uint64_t non_layer_bytes = 0ULL;
+    if (!checked_round_up_u64(vis.section_size, kWarpPlaneAlign, non_layer_bytes)) {
+        return Result<std::optional<VisionPlan>>::failure(
+            "qwen4 vision section non_layer_bytes overflow");
+    }
+    vis.section_size = non_layer_bytes;
+
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+    layer_offsets.reserve(vcfg.num_layers);
+    layer_sizes.reserve(vcfg.num_layers);
+    uint64_t max_layer_bytes = 0ULL;
+
+    for (uint32_t l = 0U; l < vcfg.num_layers; ++l) {
+        const uint64_t layer_start = vis.section_size;
+        if (auto r = plan_qwen4_vision_block(ckpt, *src_prefix, vcfg, l, vis); !r.ok()) {
+            return Result<std::optional<VisionPlan>>::failure(std::move(r.error));
+        }
+        uint64_t layer_end = 0ULL;
+        if (!checked_round_up_u64(vis.section_size, kWarpPlaneAlign, layer_end)) {
+            return Result<std::optional<VisionPlan>>::failure(
+                "qwen4 vision block alignment overflow");
+        }
+        vis.section_size = layer_end;
+        const uint64_t layer_size = layer_end - layer_start;
+        layer_offsets.push_back(layer_start);
+        layer_sizes.push_back(layer_size);
+        max_layer_bytes = std::max(max_layer_bytes, layer_size);
+    }
+
+    const uint64_t merger_offset = vis.section_size;
+    if (auto r = plan_qwen4_vision_merger(ckpt, *src_prefix, vcfg, vis); !r.ok()) {
+        return Result<std::optional<VisionPlan>>::failure(std::move(r.error));
+    }
+    uint64_t merger_end = 0ULL;
+    if (!checked_round_up_u64(vis.section_size, kWarpPlaneAlign, merger_end)) {
+        return Result<std::optional<VisionPlan>>::failure("qwen4 vision merger alignment overflow");
+    }
+    vis.section_size = merger_end;
+    const uint64_t merger_bytes = merger_end - merger_offset;
+
+    const uint32_t encoder_borrow_pages =
+        compute_qwen_vit_borrow_pages(vcfg, non_layer_bytes, max_layer_bytes, merger_bytes);
+
+    vis.vision_meta = nlohmann::json{
+        {"vision_arch", "qwen_vit"},
+        {"num_layers", vcfg.num_layers},
+        {"hidden_size", vcfg.hidden_size},
+        {"num_heads", vcfg.num_heads},
+        {"head_dim", vcfg.head_dim},
+        {"intermediate_size", vcfg.intermediate_size},
+        {"out_hidden_size", vcfg.out_hidden_size},
+        {"in_channels", vcfg.in_channels},
+        {"patch_size", vcfg.patch_size},
+        {"spatial_merge_size", vcfg.spatial_merge_size},
+        {"temporal_patch_size", vcfg.temporal_patch_size},
+        {"num_position_embeddings", vcfg.num_position_embeddings},
+        {"rope_theta", vcfg.rope_theta},
+        {"shortest_edge", vcfg.shortest_edge},
+        {"longest_edge", vcfg.longest_edge},
+        {"vision_start_token_id", vcfg.vision_start_token_id},
+        {"vision_end_token_id", vcfg.vision_end_token_id},
+        {"image_token_id", vcfg.image_token_id},
+        {"non_layer_bytes", non_layer_bytes},
+        {"max_layer_bytes", max_layer_bytes},
+        {"merger_offset", merger_offset},
+        {"merger_bytes", merger_bytes},
+        {"layer_offsets", std::move(layer_offsets)},
+        {"layer_sizes", std::move(layer_sizes)},
+        {"encoder_borrow_pages", encoder_borrow_pages},
+    };
+    return Result<std::optional<VisionPlan>>::success(std::move(vis));
+}
+
 Result<bool> plan_qwen4_layer(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
                               const Qwen4Config& cfg, std::string_view src_root, uint32_t i,
                               LayoutPlan& plan, MoePlan& moe_plan) {
@@ -934,6 +1434,15 @@ Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCh
     }
     if (auto r = plan_qwen4_tail(ckpt, cfg, src_root, plan); !r.ok()) {
         return Result<LayoutPlan>::failure(std::move(r.error));
+    }
+
+    auto vis_res = plan_optional_qwen4_vision(options, ckpt, cfg, meta_inputs.hf_config);
+    if (!vis_res.ok()) {
+        return Result<LayoutPlan>::failure(std::move(vis_res.error));
+    }
+    if (vis_res.value->has_value()) {
+        meta_inputs.capabilities["vision"] = true;
+        plan.vision_plan = std::move(**vis_res.value);
     }
 
     plan.moe_plan = std::move(moe_plan);

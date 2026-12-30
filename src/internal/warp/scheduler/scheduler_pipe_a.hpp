@@ -98,12 +98,11 @@ class SchedulerPipeA final : public PipeAEngineFacade {
                                                  size_t new_global_max_pages) override;
     [[nodiscard]] EngineMemorySnapshot memory_snapshot() const noexcept override;
     [[nodiscard]] SchedulerConfig active_config() const noexcept override { return config_; }
-    [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override;
-    [[nodiscard]] warp::MoeArena* moe_arena() noexcept override;
+    [[nodiscard]] EngineAvailability availability() const noexcept override;
+    [[nodiscard]] EngineArenaHandles arena_handles() noexcept override;
     [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override;
     [[nodiscard]] MediaCapabilities media_capabilities() const noexcept override;
     [[nodiscard]] warp_speculative_mode_t active_speculative_mode() const noexcept override;
-    [[nodiscard]] bool has_active_prefill() const noexcept override;
 
     // Speculative verification test controls and policy inspection helpers.
     void set_forced_verify_mode(speculative::ForcedVerifyMode mode) noexcept {
@@ -200,6 +199,11 @@ class SchedulerPipeA final : public PipeAEngineFacade {
         bool has_last_x_norm = false;
         bool media_prepared = false;
         bool has_backend_media = false;
+        bool backend_slot_allocated = false;
+        bool prefix_hit_restored = false;
+        int32_t prefix_hit_mrope_delta = 0;
+        int32_t mrope_position_delta = 0;
+        int last_published_prefix_tokens = 0;
     };
 
     struct StageLayout {

@@ -48,5 +48,6 @@ target_link_libraries(warp-eval PRIVATE
   warp_core
   warp_model_gemma4_12b
   warp_model_gemma4_26b
+  warp_model_qwen4_35b
   CUDA::cudart_static
 )

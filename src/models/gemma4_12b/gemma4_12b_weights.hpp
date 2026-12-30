@@ -26,6 +26,10 @@
 
 namespace warp::models::gemma4_12b {
 
+inline constexpr uint64_t kMediaEmbedArenaVaBytes = 32ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t kVisionSideMultiple = 48U;
+inline constexpr uint32_t kMaxVisionSoftTokensPerImage = 280U;
+
 struct Int4WeightView {
     const uint8_t* codes = nullptr;
     const uint16_t* scales = nullptr;

@@ -10,15 +10,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Barrier, oneshot};
 use warp_ffi::{
-    AudioMode, ModelLoadError, VisionMode, WarpEngine, WarpEngineOptions, WarpModelConfig,
-    inspect_model_spec, prober_run, sys,
+    AudioMode, ModelLoadError, PlePlacement, VisionMode, WarpEngine, WarpEngineOptions,
+    WarpModelConfig, inspect_model_spec, prober_run, sys,
 };
 use warp_security::SecurityConfig;
 use warp_server::{
     AppState, ModelHandle, ModelLoadSpec, PROMETHEUS_CONTENT_TYPE, PrepareInput,
     ServerRuntimeConfig, WarpRuntime, serve_with_shutdown,
 };
-use warp_tokenizer::gemma4::ChatMessage;
+use warp_tokenizer::ChatMessage;
 
 const MODEL_ID: &str = "gemma4:12b-it-qat";
 
@@ -53,10 +53,12 @@ impl LiveReconfigServer {
             max_batch,
             max_context_tokens,
             flags: sys::WARP_MODEL_FLAG_NONE,
+            kv_codec: sys::WARP_KV_CODEC_AUTO,
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
             audio_mode: AudioMode::Auto,
+            ple_placement: PlePlacement::Auto,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(
@@ -697,8 +699,10 @@ fn build_prompt_exceeding_tokens(
             tool_choice: None,
             parallel_tool_calls: false,
             response_format: None,
-            enable_thinking: false,
-            preserve_thinking: false,
+            enable_thinking: Some(false),
+            preserve_thinking: Some(false),
+            reasoning_effort: None,
+            reasoning_budget_tokens: None,
         };
         let prepared = model
             .prepare_request(&input, &|| false)

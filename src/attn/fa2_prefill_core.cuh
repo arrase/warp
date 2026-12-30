@@ -634,19 +634,73 @@ fa2_prefill_step_kv_tile(__nv_bfloat16* s_k_base, __nv_bfloat16* s_v_base, float
     }
 }
 
+struct NoKChunkStateIo {};
+
+template <int kHeadDim> struct KChunkStateIo {
+    float* state_o = nullptr;
+    float* state_ml = nullptr;
+    size_t cta_idx = 0U;
+    bool load_prev = false;
+    bool finalize_out = true;
+
+    __device__ __forceinline__ void
+    load(float (&o_acc)[Fa2PrefillLayout<kHeadDim>::kWarpOBlocks][4], float& m0, float& m1,
+         float& l0, float& l1, int tid) const noexcept {
+        using L = Fa2PrefillLayout<kHeadDim>;
+        const auto* const ml_ptr = reinterpret_cast<const float4*>(state_ml) +
+                                   (cta_idx * static_cast<size_t>(L::kThreads));
+        const float4 ml = ml_ptr[tid];
+        m0 = ml.x;
+        m1 = ml.y;
+        l0 = ml.z;
+        l1 = ml.w;
+
+        const auto* const o_ptr = reinterpret_cast<const float4*>(state_o) +
+                                  (cta_idx * static_cast<size_t>(L::kWarpOBlocks * L::kThreads));
+#pragma unroll
+        for (int ob = 0; ob < L::kWarpOBlocks; ++ob) {
+            const float4 v = o_ptr[(static_cast<size_t>(ob) * L::kThreads) + tid];
+            o_acc[ob][0] = v.x;
+            o_acc[ob][1] = v.y;
+            o_acc[ob][2] = v.z;
+            o_acc[ob][3] = v.w;
+        }
+    }
+
+    __device__ __forceinline__ void
+    save(const float (&o_acc)[Fa2PrefillLayout<kHeadDim>::kWarpOBlocks][4], float m0, float m1,
+         float l0, float l1, int tid) const noexcept {
+        using L = Fa2PrefillLayout<kHeadDim>;
+        auto* const ml_ptr =
+            reinterpret_cast<float4*>(state_ml) + (cta_idx * static_cast<size_t>(L::kThreads));
+        ml_ptr[tid] = make_float4(m0, m1, l0, l1);
+
+        auto* const o_ptr = reinterpret_cast<float4*>(state_o) +
+                            (cta_idx * static_cast<size_t>(L::kWarpOBlocks * L::kThreads));
+#pragma unroll
+        for (int ob = 0; ob < L::kWarpOBlocks; ++ob) {
+            o_ptr[(static_cast<size_t>(ob) * L::kThreads) + tid] =
+                make_float4(o_acc[ob][0], o_acc[ob][1], o_acc[ob][2], o_acc[ob][3]);
+        }
+    }
+};
+
 // Shared BF16 m16n8k16 FA2 prefill tile loop parameterized by:
 // - kHeadDim:    head dimension (64, 80, 128, 256)
 // - kMaxSpans:   1 for single contiguous KV span, 2 for analytical 2-span KV iteration
 // - MaskPolicy:  CausalMask, SlidingWindowMask, SwaHybridSpanMask, or NoMask
 // - KvLoader:    paged VA_KV loader or contiguous non-paged loader
 // - Epilogue:    PlainStoreEpilogue, UnpadStoreEpilogue, or GatedSigmoidStoreEpilogue
-template <int kHeadDim, int kMaxSpans, typename MaskPolicy, typename KvLoader, typename Epilogue>
+// - StateIo:     NoKChunkStateIo (default) or KChunkStateIo<kHeadDim> for multi-launch K-chunking
+template <int kHeadDim, int kMaxSpans, typename MaskPolicy, typename KvLoader, typename Epilogue,
+          typename StateIo = NoKChunkStateIo>
 __device__ __forceinline__ void
 fa2_prefill_execute_tile(uint8_t* smem_raw, const __nv_bfloat16* q, size_t q_row_stride,
                          int q_tile_start, int q_row_end, int q_pos_base, int q_min, int q_max,
                          int q_head, int window_size, float attn_scale, int span0_beg,
                          int span0_end, int span1_beg, int span1_end, const KvLoader& kv_loader,
-                         const Epilogue& epilogue, const MaskPolicy& mask = MaskPolicy{}) noexcept {
+                         const Epilogue& epilogue, const MaskPolicy& mask = MaskPolicy{},
+                         const StateIo& state_io = StateIo{}) noexcept {
     static_assert(kMaxSpans == 1 || kMaxSpans == 2);
     using L = Fa2PrefillLayout<kHeadDim>;
 
@@ -664,21 +718,42 @@ fa2_prefill_execute_tile(uint8_t* smem_raw, const __nv_bfloat16* q, size_t q_row
     __nv_bfloat16* const s_v_base = smem_bf16 + (2 * L::kKvElems);
     auto* const s_sx_f2 = reinterpret_cast<float2*>(smem_raw + L::kKvBytes);
 
-    float o_acc[L::kWarpOBlocks][4];
-#pragma unroll
-    for (int ob = 0; ob < L::kWarpOBlocks; ++ob) {
-        o_acc[ob][0] = 0.0F;
-        o_acc[ob][1] = 0.0F;
-        o_acc[ob][2] = 0.0F;
-        o_acc[ob][3] = 0.0F;
+    const bool has_span0 = (span0_beg < span0_end);
+    const bool has_span1 = (kMaxSpans == 2) && (span1_beg < span1_end);
+
+    if constexpr (!std::is_same_v<StateIo, NoKChunkStateIo>) {
+        if (state_io.load_prev && !has_span0 && !has_span1 && !state_io.finalize_out) {
+            return;
+        }
     }
+
+    float o_acc[L::kWarpOBlocks][4];
     float m0 = kAttnNegInf;
     float m1 = kAttnNegInf;
     float l0 = 0.0F;
     float l1 = 0.0F;
 
-    const bool has_span0 = (span0_beg < span0_end);
-    const bool has_span1 = (kMaxSpans == 2) && (span1_beg < span1_end);
+    if constexpr (!std::is_same_v<StateIo, NoKChunkStateIo>) {
+        if (state_io.load_prev) {
+            state_io.load(o_acc, m0, m1, l0, l1, tid);
+        } else {
+#pragma unroll
+            for (int ob = 0; ob < L::kWarpOBlocks; ++ob) {
+                o_acc[ob][0] = 0.0F;
+                o_acc[ob][1] = 0.0F;
+                o_acc[ob][2] = 0.0F;
+                o_acc[ob][3] = 0.0F;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int ob = 0; ob < L::kWarpOBlocks; ++ob) {
+            o_acc[ob][0] = 0.0F;
+            o_acc[ob][1] = 0.0F;
+            o_acc[ob][2] = 0.0F;
+            o_acc[ob][3] = 0.0F;
+        }
+    }
 
     if (has_span0 || has_span1) {
         load_q_tile_cp_async<kHeadDim>(smem_bf16, q, q_tile_start, q_row_end, q_row_stride, q_head,
@@ -733,6 +808,13 @@ fa2_prefill_execute_tile(uint8_t* smem_raw, const __nv_bfloat16* q, size_t q_row
                     window_size, scale_log2, k_ld_row_off, k_ld_col_off, v_ld_row_off, v_ld_col_off,
                     rg, ds, lane, tid_in_group, tid, kv_loader, mask);
             }
+        }
+    }
+
+    if constexpr (!std::is_same_v<StateIo, NoKChunkStateIo>) {
+        if (!state_io.finalize_out) {
+            state_io.save(o_acc, m0, m1, l0, l1, tid);
+            return;
         }
     }
 

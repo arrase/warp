@@ -303,6 +303,14 @@ class KvArena {
 using KvPageTable = KvArena;
 
 inline constexpr uint64_t kDefaultPersistentScratchBytes = 8ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kHighVramPersistentScratchBytes = 24ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kHighVramPersistentThresholdBytes = 40ULL * 1024ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] constexpr uint64_t
+default_persistent_scratch_bytes_for_vram(uint64_t vram_bytes) noexcept {
+    return (vram_bytes >= kHighVramPersistentThresholdBytes) ? kHighVramPersistentScratchBytes
+                                                             : kDefaultPersistentScratchBytes;
+}
 
 struct ScratchArenaConfig {
     uint64_t slab_bytes = kVaScratchBytes;

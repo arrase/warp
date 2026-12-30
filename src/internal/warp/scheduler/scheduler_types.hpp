@@ -18,17 +18,30 @@ struct LlgMatcher;
 namespace warp {
 class MoeArena;
 class VirtualArena;
+namespace gdn {
+class GdnStatePool;
+} // namespace gdn
 } // namespace warp
 
 namespace warp::scheduler {
 
 inline constexpr int kMaxFfDecodeRows = 16;
 inline constexpr uint32_t kMaxMultimodalSpans = 64U;
-inline constexpr uint64_t kMediaEmbedArenaVaBytes = 32ULL * 1024ULL * 1024ULL;
-inline constexpr uint32_t kVisionSideMultiple = 48U;
-inline constexpr uint32_t kMaxVisionSoftTokensPerImage = 280U;
 inline constexpr uint32_t kAudioPcm16kSamplesPerToken = 640U;
 inline constexpr uint32_t kMaxAudioPcm16kSamples = 1920000U;
+
+struct PrefixHash {
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+
+    [[nodiscard]] bool operator==(const PrefixHash&) const noexcept = default;
+};
+
+struct PrefixHashHasher {
+    [[nodiscard]] size_t operator()(const PrefixHash& hash) const noexcept {
+        return static_cast<size_t>(hash.lo ^ (hash.hi * 0x9E3779B97F4A7C15ULL));
+    }
+};
 
 struct SchedulerConfig {
     int max_batch = 4;
@@ -39,6 +52,8 @@ struct SchedulerConfig {
     bool enable_cuda_graphs = true;
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
     warp_vision_mode_t vision_mode = WARP_VISION_MODE_AUTO;
+    warp_kv_codec_t kv_codec = WARP_KV_CODEC_AUTO;
+    warp_ple_placement_t ple_placement = WARP_PLE_PLACEMENT_AUTO;
     uint64_t moe_vram_budget_bytes = 0ULL;
     size_t moe_max_pages = 0U;
     bool is_hybrid_elastic = false;
@@ -57,8 +72,9 @@ struct MediaSpanDesc {
     uint64_t content_hash_hi = 0ULL;
 };
 
-[[nodiscard]] constexpr bool is_bidir_media_span(const MediaSpanDesc& span) noexcept {
-    return span.kind == static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8);
+[[nodiscard]] constexpr bool is_bidir_media_span(const MediaSpanDesc& span,
+                                                 bool vision_is_causal) noexcept {
+    return span.kind == static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8) && !vision_is_causal;
 }
 
 struct GenerationRequest {
@@ -130,6 +146,10 @@ struct VisionCapabilities {
     bool supported = false;
     bool has_weights = false;
     warp_vision_mode_t active_mode = WARP_VISION_MODE_DISABLED;
+    uint32_t side_multiple = 0U;
+    uint32_t max_tokens_per_image = 0U;
+    uint64_t media_embed_va_bytes = 0ULL;
+    bool vision_is_causal = false;
 };
 
 struct AudioCapabilities {
@@ -151,8 +171,17 @@ struct VisionMetrics {
     uint64_t audio_encode_time_us = 0ULL;
 };
 
+struct GdnCacheMetrics {
+    uint64_t evacuations = 0ULL;
+    uint64_t restores = 0ULL;
+    uint64_t live_snapshots = 0ULL;
+    uint64_t evictions = 0ULL;
+    uint64_t pinned_bytes = 0ULL;
+};
+
 struct EngineMetrics {
     using VisionMetrics = warp::scheduler::VisionMetrics;
+    using GdnCacheMetrics = warp::scheduler::GdnCacheMetrics;
 
     struct LlgMetrics {
         uint64_t validate_count = 0ULL;
@@ -191,6 +220,7 @@ struct EngineMetrics {
     SpecMetrics spec{};
     MoeMetrics moe{};
     VisionMetrics vision{};
+    GdnCacheMetrics gdn_cache{};
 };
 
 struct EngineMemorySnapshot {
@@ -204,6 +234,9 @@ struct EngineMemorySnapshot {
     uint64_t vram_drafter_bytes = 0ULL;
     uint64_t vram_vision_bytes = 0ULL;
     uint64_t pinned_vision_bytes = 0ULL;
+    uint64_t vram_gdn_bytes = 0ULL;
+    uint64_t pinned_gdn_snapshot_bytes = 0ULL;
+    uint64_t host_ple_bytes = 0ULL;
     uint32_t moe_hot_experts = 0U;
     uint32_t moe_total_experts = 0U;
 };
@@ -212,6 +245,18 @@ using StepCallback = std::function<void(const StepEvent&)>;
 using ScoreChunkCallback =
     std::function<warp_status_t(uint32_t chunk_offset, std::span<const warp_score_entry_t> entries,
                                 uint32_t prefix_hit_tokens, bool is_final)>;
+
+struct EngineArenaHandles {
+    warp::MoeArena* moe_arena = nullptr;
+    warp::gdn::GdnStatePool* gdn_state_pool = nullptr;
+};
+
+struct EngineAvailability {
+    uint32_t available_slots = 1U;
+    uint32_t available_swa_kv_blocks = 0U;
+    uint32_t available_global_kv_blocks = 0U;
+    bool has_active_prefill = false;
+};
 
 class PipeAEngineFacade {
   public:
@@ -271,10 +316,8 @@ class PipeAEngineFacade {
     }
     [[nodiscard]] virtual EngineMemorySnapshot memory_snapshot() const noexcept { return {}; }
     [[nodiscard]] virtual SchedulerConfig active_config() const noexcept { return {}; }
-    [[nodiscard]] virtual std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept {
-        return {0U, 0U};
-    }
-    [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual EngineAvailability availability() const noexcept { return {}; }
+    [[nodiscard]] virtual EngineArenaHandles arena_handles() noexcept { return {}; }
     [[nodiscard]] virtual size_t restore_borrowed_moe_pages(size_t max_pages) {
         (void)max_pages;
         return 0U;
@@ -283,7 +326,6 @@ class PipeAEngineFacade {
     [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
         return WARP_SPECULATIVE_DISABLED;
     }
-    [[nodiscard]] virtual bool has_active_prefill() const noexcept { return false; }
 
   protected:
     PipeAEngineFacade() = default;

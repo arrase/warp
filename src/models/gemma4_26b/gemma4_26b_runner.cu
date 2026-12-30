@@ -2203,6 +2203,10 @@ scheduler::BackendMediaInfo Gemma4_26bBackend::media_info() const noexcept {
         .supported = weights_->vision_enabled(),
         .has_weights = weights_->has_vision_weights(),
         .active_mode = weights_->vision().mode,
+        .side_multiple = 48U,
+        .max_tokens_per_image = 280U,
+        .media_embed_va_bytes = kVisionEmbedArenaVaBytes,
+        .vision_is_causal = false,
     };
     if (weights_->vision_enabled()) {
         const int32_t img_tok = weights_->meta().config.vision.image_token_id;
@@ -2361,8 +2365,9 @@ void Gemma4_26bBackend::release_request_media(uint64_t request_id) noexcept {
     }
 }
 
-warp_status_t Gemma4_26bBackend::on_slots_committed(int /*committed_tokens_total*/,
-                                                    cudaStream_t stream) noexcept {
+warp_status_t
+Gemma4_26bBackend::on_slots_committed(std::span<const scheduler::SlotCommitDesc> /*commits*/,
+                                      cudaStream_t stream) noexcept {
     if (expert_pool_ != nullptr) {
         expert_pool_->quiesce();
     }
@@ -2477,7 +2482,7 @@ scheduler::BackendMemoryStats Gemma4_26bBackend::memory_stats() const noexcept {
     };
 }
 
-void Gemma4_26bBackend::fill_moe_metrics(scheduler::EngineMetrics& out) const noexcept {
+void Gemma4_26bBackend::fill_backend_metrics(scheduler::EngineMetrics& out) const noexcept {
     Gemma4_26bBackendOps::drain_pending_moe_gpu_timing(*this);
     out.moe.gpu_time_us = moe_gpu_time_us_;
     out.moe.cpu_time_us = telemetry_.moe_cpu_time_us;

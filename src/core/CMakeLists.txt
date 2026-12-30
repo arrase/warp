@@ -79,6 +79,8 @@ target_link_libraries(warp_core
     warp_model_gemma4_12b
     warp_model_gemma4_26b
     warp_model_pplx_decider
+    warp_model_qwen4_35b
+    warp_qwen_vit
     warp_pipe_b_embgemma2
     warp_speculative_mtp
     warp_speculative_core
@@ -112,9 +114,11 @@ cpu_only_archive=$<TARGET_FILE:warp_core_host>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_12b>\n\
 archive=$<TARGET_FILE:warp_unified_embedder>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_26b>\n\
+archive=$<TARGET_FILE:warp_model_qwen4_35b>\n\
 archive=$<TARGET_FILE:warp_pipe_b_embgemma2>\n\
 cpu_only_archive=$<TARGET_FILE:warp_pipe_b_embgemma2_config>\n\
 archive=$<TARGET_FILE:warp_gemma4_vit>\n\
+archive=$<TARGET_FILE:warp_qwen_vit>\n\
 archive=$<TARGET_FILE:warp_usm_conformer>\n\
 archive=$<TARGET_FILE:warp_model_pplx_decider>\n\
 archive=$<TARGET_FILE:warp_speculative_mtp>\n\
@@ -171,9 +175,11 @@ add_custom_target(warp_core_archives
     warp_model_gemma4_12b
     warp_unified_embedder
     warp_model_gemma4_26b
+    warp_model_qwen4_35b
     warp_pipe_b_embgemma2
     warp_pipe_b_embgemma2_config
     warp_gemma4_vit
+    warp_qwen_vit
     warp_usm_conformer
     warp_model_pplx_decider
     warp_speculative_mtp

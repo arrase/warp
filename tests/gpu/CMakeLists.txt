@@ -194,6 +194,14 @@ warp_add_gpu_test(
 set_tests_properties(test_gemma4_vit PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
+  NAME test_qwen_vit_gpu
+  SOURCES test_qwen_vit_gpu.cu
+  LIBS warp_qwen_vit warp_format warp_golden warp_loader nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_qwen_vit_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_unified_embedder
   SOURCES test_unified_embedder.cu
   LIBS warp_unified_embedder warp_format warp_golden warp_loader
@@ -284,6 +292,14 @@ warp_add_gpu_test(
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 set_tests_properties(test_gemma4_26b_vision PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_qwen4_35b_runner_gpu
+  SOURCES test_qwen4_35b_runner_gpu.cu
+  LIBS warp_model_qwen4_35b warp_golden nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_qwen4_35b_runner_gpu PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
   NAME test_attn_nonpaged_embgemma2

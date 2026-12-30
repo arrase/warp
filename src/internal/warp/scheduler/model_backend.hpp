@@ -25,6 +25,10 @@
 #include <cuda_runtime_api.h>
 #endif
 
+namespace warp::gdn {
+class GdnStatePool;
+} // namespace warp::gdn
+
 namespace warp::scheduler {
 
 // Optional debug trace hooks for stage-by-stage numerical verification (nullptr in production).
@@ -49,6 +53,11 @@ struct LayerRangeSpec {
     bool run_final_norm = true;
 };
 
+struct MropePrefillSlice {
+    const int32_t* d_positions_3d = nullptr;
+    int32_t position_delta = 0;
+};
+
 struct PrefillRunArgs {
     const int32_t* d_token_ids = nullptr;
     const int32_t* d_positions = nullptr;
@@ -68,6 +77,8 @@ struct PrefillRunArgs {
     uint64_t request_id = 0ULL;
     std::span<const attn::AttnBidirSpan> bidir_spans;
     LayerRangeSpec layer_range{};
+    MropePrefillSlice mrope{};
+    bool mutate_state = true;
 };
 
 struct DecodeRunArgs {
@@ -86,6 +97,17 @@ struct DecodeRunArgs {
     uint16_t* d_final_norm_out_optional = nullptr;
     const RunnerTraceHooks* trace_hooks = nullptr;
     LayerRangeSpec layer_range{};
+    bool mutate_state = true;
+    bool is_speculative_verify = false;
+};
+
+struct SlotCommitDesc {
+    size_t slot_idx = 0U;
+    uint64_t request_id = 0ULL;
+    int committed_tokens = 0;
+    int kv_len_after = 0;
+    bool is_speculative = false;
+    bool slot_released = false;
 };
 
 struct TargetFrozenKvViews {
@@ -108,6 +130,9 @@ struct BackendMemoryStats {
     uint64_t pinned_vision_bytes = 0ULL;
     uint32_t moe_hot_experts = 0U;
     uint32_t moe_total_experts = 0U;
+    uint64_t vram_gdn_bytes = 0ULL;
+    uint64_t pinned_gdn_snapshot_bytes = 0ULL;
+    uint64_t host_ple_bytes = 0ULL;
 };
 
 struct BackendAttnGeometry {
@@ -119,6 +144,8 @@ struct BackendAttnGeometry {
     int lm_head_vocab_slices = 1;
     float final_logit_softcap = 0.0F;
     bool supports_full_resident_graphs = false;
+    int global_block_tokens_override = 0;
+    bool has_recurrent_state = false;
 };
 
 struct BackendMediaInfo {
@@ -148,6 +175,35 @@ struct BackendOutputBuffers {
     float* d_decode_logits = nullptr;
     uint16_t* d_prefill_norm = nullptr;
     int max_logits_rows = 0;
+};
+
+// Optional recurrent-state & prefix-snapshot lifecycle hooks implemented by hybrid recurrent
+// backends (returned via PipeAModelBackend::recurrent_prefix_hooks()).
+class RecurrentPrefixHooks {
+  public:
+    virtual ~RecurrentPrefixHooks() = default;
+
+    RecurrentPrefixHooks(const RecurrentPrefixHooks&) = delete;
+    RecurrentPrefixHooks& operator=(const RecurrentPrefixHooks&) = delete;
+    RecurrentPrefixHooks(RecurrentPrefixHooks&&) = delete;
+    RecurrentPrefixHooks& operator=(RecurrentPrefixHooks&&) = delete;
+
+    [[nodiscard]] virtual warp_status_t on_slot_allocated(size_t slot_idx, uint64_t request_id,
+                                                          cudaStream_t stream) noexcept = 0;
+    virtual void on_slot_released(size_t slot_idx, uint64_t request_id) noexcept = 0;
+    [[nodiscard]] virtual warp_status_t on_prefix_hit_restore(size_t slot_idx, PrefixHash key,
+                                                              int hit_tokens,
+                                                              int32_t& out_mrope_delta,
+                                                              cudaStream_t stream) noexcept = 0;
+    [[nodiscard]] virtual warp_status_t
+    on_prefix_publish_snapshot(size_t slot_idx, PrefixHash key, int published_tokens,
+                               int32_t mrope_delta, cudaStream_t stream) noexcept = 0;
+    [[nodiscard]] virtual bool has_prefix_snapshot(PrefixHash key) const noexcept = 0;
+    virtual void on_prefix_snapshot_evicted(PrefixHash key) noexcept = 0;
+    virtual void clear_cache() noexcept = 0;
+
+  protected:
+    RecurrentPrefixHooks() = default;
 };
 
 // Model-agnostic Pipe A execution backend consumed by SchedulerPipeA.
@@ -216,18 +272,21 @@ class PipeAModelBackend {
     [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
     [[nodiscard]] virtual TargetFrozenKvViews target_frozen_kv_views() const noexcept { return {}; }
     [[nodiscard]] virtual speculative::NeuralDrafter* neural_drafter() noexcept { return nullptr; }
-    [[nodiscard]] virtual warp_status_t on_slots_committed(int committed_tokens_total,
+    [[nodiscard]] virtual warp_status_t on_slots_committed(std::span<const SlotCommitDesc> commits,
                                                            cudaStream_t stream) noexcept {
-        (void)committed_tokens_total;
+        (void)commits;
         (void)stream;
         return WARP_OK;
     }
-    [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual RecurrentPrefixHooks* recurrent_prefix_hooks() noexcept {
+        return nullptr;
+    }
+    [[nodiscard]] virtual EngineArenaHandles arena_handles() noexcept { return {}; }
     [[nodiscard]] virtual size_t restore_borrowed_moe_pages(size_t max_pages) {
         (void)max_pages;
         return 0U;
     }
-    virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
+    virtual void fill_backend_metrics(EngineMetrics& out) const noexcept { (void)out; }
     [[nodiscard]] virtual BackendMediaInfo media_info() const noexcept { return {}; }
     // Encodes all uncached media spans for `request_id` before text prefill begins and accumulates
     // vision telemetry into `metrics_out`. Implementations must finish reading every span's

@@ -106,6 +106,16 @@ pub fn print_usage(bin_name: &str) {
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliArgs>, String> {
+    parse_args_with(args, |flag, _| Err(format!("unknown argument '{flag}'")))
+}
+
+pub fn parse_args_with<I>(
+    args: I,
+    mut on_unknown: impl FnMut(&str, &mut I::IntoIter) -> Result<(), String>,
+) -> Result<Option<CliArgs>, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut iter = args.into_iter();
     let _bin = iter.next();
     let mut parsed = CliArgs {
@@ -144,7 +154,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<CliAr
                 }
                 parsed.iters = iters;
             }
-            other => return Err(format!("unknown argument '{other}'")),
+            other => on_unknown(other, &mut iter)?,
         }
     }
     Ok(Some(parsed))

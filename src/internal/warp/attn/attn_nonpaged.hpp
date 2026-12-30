@@ -37,8 +37,23 @@ struct AttnNonPagedQkvNormRopeParams {
     float eps = 1.0e-6F;
 };
 
-// Non-paged bidirectional_varlen / isolated_questions FA2 with optional FP32 o * sigmoid(gate)
-// and optional symmetric bidirectional sliding window (|q - k| <= window_size).
+// Optional K-range continuation state sizing for HD=80 -> unpadded 72 bidirectional varlen FA2
+// (exact bit-identical online softmax across K slices for < 64 SM cooperative preemption).
+[[nodiscard]] constexpr size_t attn_nonpaged_kchunk_state_o_bytes(int num_q_tiles,
+                                                                  int n_head) noexcept {
+    return static_cast<size_t>(num_q_tiles) * static_cast<size_t>(n_head) * 128U * 10U *
+           (4U * sizeof(float));
+}
+
+[[nodiscard]] constexpr size_t attn_nonpaged_kchunk_state_ml_bytes(int num_q_tiles,
+                                                                   int n_head) noexcept {
+    return static_cast<size_t>(num_q_tiles) * static_cast<size_t>(n_head) * 128U *
+           (4U * sizeof(float));
+}
+
+// Non-paged bidirectional_varlen / isolated_questions FA2 with optional FP32 o * sigmoid(gate),
+// optional symmetric bidirectional sliding window (|q - k| <= window_size), and optional K-chunk
+// online-softmax continuation (HD=80, unpadded_head_dim=72, BidirectionalVarlen, gate=nullptr).
 // - d_tiles points to device-resident AttnNonPagedQTileDesc entries; launch indexes
 //   d_tiles[tile_offset .. tile_offset + num_q_tiles).
 // - *_row_stride == 0 -> tightly packed row width in BF16 elements.
@@ -47,6 +62,10 @@ struct AttnNonPagedQkvNormRopeParams {
 // - gate == nullptr disables gating; for interleaved q_proj [T_q, n_head, 2 * head_dim], pass
 //   gate = q_proj + head_dim, gate_head_stride = 2 * head_dim, gate_row_stride = 0.
 // - window_size == 0 inherits cfg.window_size; > 0 enforces inclusive |q - k| <= window_size.
+// - k_chunk_len == 0 disables K-chunking (single-launch full span). When k_chunk_len > 0 (positive
+//   multiple of 32), each launch runs [span0_k_beg + k_chunk_offset, min(span0_k_end, ...)),
+//   saving/reloading exact register (o_acc, m, l) via 16 B-aligned d_kchunk_state_{o,ml} until
+//   k_chunk_finalize == true normalizes and writes BF16 output.
 struct AttnNonPagedParams {
     const __nv_bfloat16* q = nullptr;
     const __nv_bfloat16* k = nullptr;
@@ -67,6 +86,11 @@ struct AttnNonPagedParams {
     int unpadded_head_dim = 0;
     int tile_offset = 0;
     int32_t window_size = 0;
+    int k_chunk_offset = 0;
+    int k_chunk_len = 0;
+    bool k_chunk_finalize = true;
+    float* d_kchunk_state_o = nullptr;
+    float* d_kchunk_state_ml = nullptr;
 };
 
 [[nodiscard]] warp_status_t attn_nonpaged_prepare(const AttnNonPagedConfig& cfg) noexcept;

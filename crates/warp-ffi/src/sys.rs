@@ -276,6 +276,7 @@ pub enum warp_reasoning_effort_t {
     WARP_REASONING_EFFORT_LOW = 1,
     WARP_REASONING_EFFORT_MEDIUM = 2,
     WARP_REASONING_EFFORT_HIGH = 3,
+    WARP_REASONING_EFFORT_XHIGH = 4,
 }
 pub use warp_reasoning_effort_t::*;
 
@@ -511,10 +512,11 @@ pub struct warp_feasibility_t {
     pub recommended_ple_placement: u32,
     pub reserved_ple: u32,
     pub host_ple_bytes: u64,
+    pub vram_gdn_slot_bytes: u64,
 }
 
 const _: () =
-    assert!(size_of::<warp_feasibility_t>() == 208 && align_of::<warp_feasibility_t>() == 8);
+    assert!(size_of::<warp_feasibility_t>() == 216 && align_of::<warp_feasibility_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -624,7 +626,7 @@ impl Default for warp_model_load_result_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_model_load_result_t>() == 328 && align_of::<warp_model_load_result_t>() == 8
+    size_of::<warp_model_load_result_t>() == 336 && align_of::<warp_model_load_result_t>() == 8
 );
 
 #[repr(C)]
@@ -1039,6 +1041,11 @@ pub struct warp_engine_metrics_t {
     pub green_ctx_active: u64,
     pub green_ctx_p0_sms: u64,
     pub green_ctx_backfill_sms: u64,
+    pub gdn_snapshots_evacuated_total: u64,
+    pub gdn_snapshots_restored_total: u64,
+    pub gdn_snapshots_live: u64,
+    pub gdn_snapshots_evicted_total: u64,
+    pub gdn_snapshots_pinned_bytes: u64,
 }
 
 impl Default for warp_engine_metrics_t {
@@ -1051,7 +1058,7 @@ impl Default for warp_engine_metrics_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_engine_metrics_t>() == 480 && align_of::<warp_engine_metrics_t>() == 8);
+    assert!(size_of::<warp_engine_metrics_t>() == 520 && align_of::<warp_engine_metrics_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

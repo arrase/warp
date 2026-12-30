@@ -2241,7 +2241,9 @@ dependencies = [
 name = "warp-tokenizer"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "aho-corasick",
+ "base64 0.22.1",
  "minijinja",
  "minijinja-contrib",
  "rayon",
@@ -2254,6 +2256,7 @@ dependencies = [
  "tokio",
  "unicode-normalization-alignments",
  "warp-ffi",
+ "warp-media-pool",
 ]
 
 [[package]]

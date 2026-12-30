@@ -78,6 +78,20 @@ from warp_golden.quant_oracle import (
     DEFAULT_QUANT_SEED,
     generate_quant_ref_package,
 )
+from warp_golden.qwen4_eval_oracle import (
+    DEFAULT_QWEN4_EVAL_REPO_ID,
+    capture_qwen4_eval_package,
+)
+from warp_golden.qwen4_tokenizer_oracle import (
+    DEFAULT_QWEN4_TOKENIZER_REPO_ID,
+    generate_qwen4_tokenizer_parity_fixture,
+)
+from warp_golden.qwen4_vit_oracle import (
+    DEFAULT_QWEN4_VIT_REPO_ID,
+    DEFAULT_QWEN4_VIT_REVISION,
+    DEFAULT_QWEN4_VIT_SEED,
+    generate_qwen4_vit_golden,
+)
 from warp_golden.unified_embedder_oracle import (
     DEFAULT_UNIFIED_EMBEDDER_REPO_ID,
     DEFAULT_UNIFIED_SEED,
@@ -99,6 +113,7 @@ _HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults 
 _HELP_REVISION_MANIFEST = "Revision identifier recorded in manifest.json."
 _HELP_RNG_SEED = "Deterministic RNG seed."
 _HELP_PROMPT_IDS = "Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt)."
+_HELP_TOKENS_FILE = "Path to a JSON integer array or comma/whitespace-separated token IDs file."
 _DEVICE_HELP = "Execution device ('auto', 'cpu', or 'cuda')."
 
 
@@ -144,7 +159,7 @@ def _add_capture_runner_eval_parser(
         "--tokens-file",
         type=Path,
         default=None,
-        help="Path to a JSON integer array or comma/whitespace-separated token IDs file.",
+        help=_HELP_TOKENS_FILE,
     )
     eval_cap.add_argument(
         "--min-tokens",
@@ -214,7 +229,7 @@ def _add_capture_mtp_trace_parser(
         "--tokens-file",
         type=Path,
         default=None,
-        help="Path to a JSON integer array or comma/whitespace-separated token IDs file.",
+        help=_HELP_TOKENS_FILE,
     )
     mtp_cap.add_argument(
         "--num-draft-steps",
@@ -420,6 +435,93 @@ def _add_qwen4_primitive_parsers(
     gen_ple.add_argument("--revision", default=DEFAULT_PLE_REVISION, help=_HELP_REVISION_MANIFEST)
 
 
+def _add_qwen4_phase22_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    gen_q4_vit = subparsers.add_parser(
+        "generate-qwen4-vit-ref",
+        help="Generate clean-room Phase 22 QwenViT, smart_resize, DiscardRgb8, and 3D M-RoPE golden package.",
+    )
+    gen_q4_vit.add_argument("--output", default="", help=_HELP_OUTPUT_DIR)
+    gen_q4_vit.add_argument(
+        "--hf-model-dir",
+        type=Path,
+        default=None,
+        help="Optional local Qwen4 HF checkpoint directory for real 27L QwenViT trace capture.",
+    )
+    gen_q4_vit.add_argument("--seed", type=int, default=DEFAULT_QWEN4_VIT_SEED, help=_HELP_RNG_SEED)
+    gen_q4_vit.add_argument("--repo-id", default=DEFAULT_QWEN4_VIT_REPO_ID, help=_HELP_REPO_ID)
+    gen_q4_vit.add_argument("--revision", default=DEFAULT_QWEN4_VIT_REVISION, help=_HELP_REVISION_MANIFEST)
+    gen_q4_vit.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help=_DEVICE_HELP)
+
+    gen_q4_tok = subparsers.add_parser(
+        "generate-qwen4-tokenizer-ref",
+        help="Generate Qwen4 tiktoken + Qwen4ChatEncoder bit-exact JSON parity fixture.",
+    )
+    gen_q4_tok.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Optional local Qwen4 HF checkpoint directory (defaults to cached Qwen/Qwen4-35B-A3B snapshot).",
+    )
+    gen_q4_tok.add_argument("--output", default="", help=_HELP_OUTPUT_DIR)
+    gen_q4_tok.add_argument("--repo-id", default=DEFAULT_QWEN4_TOKENIZER_REPO_ID, help=_HELP_REPO_ID)
+    gen_q4_tok.add_argument("--revision", default="", help=_HELP_REVISION_LOCAL)
+
+    cap_q4_eval = subparsers.add_parser(
+        "capture-qwen4-eval",
+        help="Capture bisectable Qwen4 40L backbone traces, LayerTapBuffer inputs, logits, and ref log-probs.",
+    )
+    cap_q4_eval.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Optional local Qwen4 HF checkpoint directory (defaults to cached Qwen/Qwen4-35B-A3B snapshot).",
+    )
+    cap_q4_eval.add_argument("--output", default="", help=_HELP_OUTPUT_DIR)
+    cap_q4_eval.add_argument("--repo-id", default=DEFAULT_QWEN4_EVAL_REPO_ID, help=_HELP_REPO_ID)
+    cap_q4_eval.add_argument("--revision", default="", help=_HELP_REVISION_LOCAL)
+    cap_q4_eval.add_argument(
+        "--layers",
+        default=None,
+        help="Comma-separated layer indices or 'all' (defaults to 0,1,3,20,24,28,32,36,39 on 40L Qwen4).",
+    )
+    cap_q4_eval.add_argument(
+        "--token-ids",
+        default=None,
+        help="Comma-separated prompt token IDs (defaults to the pinned Qwen4 prompt).",
+    )
+    cap_q4_eval.add_argument(
+        "--tokens-file",
+        type=Path,
+        default=None,
+        help=_HELP_TOKENS_FILE,
+    )
+    cap_q4_eval.add_argument(
+        "--min-tokens",
+        type=int,
+        default=None,
+        help="Deterministically extend the prompt to at least N tokens.",
+    )
+    cap_q4_eval.add_argument(
+        "--max-logit-rows",
+        type=int,
+        default=DEFAULT_MAX_LOGIT_ROWS,
+        help="Number of trailing rows saved in lm_head_logits when stage traces are enabled.",
+    )
+    cap_q4_eval.add_argument(
+        "--no-stage-traces",
+        action="store_true",
+        help="Omit per-layer traces and lm_head_logits for compact long-sequence eval oracles.",
+    )
+    cap_q4_eval.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="Execution device for untied lm_head evaluation ('cpu' NumPy or 'cuda' PyTorch).",
+    )
+
+
 def _add_multimodal_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
@@ -427,6 +529,7 @@ def _add_multimodal_parsers(
     _add_audio_parsers(subparsers)
     _add_capture_embeddinggemma2_parser(subparsers)
     _add_qwen4_primitive_parsers(subparsers)
+    _add_qwen4_phase22_parsers(subparsers)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -850,6 +953,52 @@ def _run_generate_ple_ref(args: argparse.Namespace) -> None:
     print(f"generated PLE reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_generate_qwen4_vit_ref(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_qwen4_vit_golden(
+        output_dir=output_dir,
+        hf_model_dir=args.hf_model_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        device=args.device,
+    )
+    print(f"generated Qwen4 ViT golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
+def _run_generate_qwen4_tokenizer_ref(args: argparse.Namespace) -> None:
+    output_path = _resolve_output_dir(args.output)
+    written, payload = generate_qwen4_tokenizer_parity_fixture(
+        output_path=output_path,
+        input_dir=args.input,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(
+        f"generated Qwen4 tokenizer parity fixture at {written} "
+        f"({len(payload['raw_cases'])} raw, {len(payload['chat_cases'])} chat, "
+        f"{len(payload['invalid_chat_cases'])} invalid cases)"
+    )
+
+
+def _run_capture_qwen4_eval(args: argparse.Namespace) -> None:
+    tokens = _resolve_cli_tokens(args)
+    output_dir = _resolve_output_dir(args.output)
+    manifest = capture_qwen4_eval_package(
+        output_dir=output_dir,
+        input_dir=args.input,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        layers=_parse_layers_arg(args.layers),
+        token_ids=tokens,
+        min_tokens=args.min_tokens,
+        max_logit_rows=args.max_logit_rows,
+        capture_stage_traces=not args.no_stage_traces,
+        device=args.device,
+    )
+    print(f"captured Qwen4 eval golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_generate_audio_dsp(args: argparse.Namespace) -> None:
     output_dir = _resolve_output_dir(args.output)
     manifest = generate_audio_dsp_package(
@@ -929,6 +1078,9 @@ def run_cli(argv: list[str]) -> int:
         "generate-qsa-ref": _run_generate_qsa_ref,
         "generate-hc-ref": _run_generate_hc_ref,
         "generate-ple-ref": _run_generate_ple_ref,
+        "generate-qwen4-vit-ref": _run_generate_qwen4_vit_ref,
+        "generate-qwen4-tokenizer-ref": _run_generate_qwen4_tokenizer_ref,
+        "capture-qwen4-eval": _run_capture_qwen4_eval,
         "generate-vision-dsp": _run_generate_vision_dsp,
         "generate-audio-dsp": _run_generate_audio_dsp,
         "capture-vision-vit": _run_capture_vision_vit,

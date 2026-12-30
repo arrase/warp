@@ -27,13 +27,13 @@ use warp_server::{
     ModelHandle, ModelQueryEntry, PrepareInput, PreparedPrompt, ServerRuntimeConfig,
     StagedMediaInput, StagedMediaPayload, SubmitParams, build_router,
 };
-use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{
-    CompiledGrammar, Gemma4Template, Gemma4Tokenizer, RenderOptions, RenderedPrompt, TOKEN_BOS,
-    TOKEN_CHANNEL_END, TOKEN_CHANNEL_START, TOKEN_EOS, TOKEN_ESCAPE_QUOTE, TOKEN_NEWLINE,
-    TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START, TOKEN_TOOL_RESPONSE_START, TOKEN_TURN_END,
-    TOKEN_TURN_START, prompt_tokens_open_thought,
+    Gemma4Template, Gemma4Tokenizer, RenderOptions, TOKEN_BOS, TOKEN_CHANNEL_END,
+    TOKEN_CHANNEL_START, TOKEN_EOS, TOKEN_ESCAPE_QUOTE, TOKEN_NEWLINE, TOKEN_TOOL_CALL_END,
+    TOKEN_TOOL_CALL_START, TOKEN_TOOL_RESPONSE_START, TOKEN_TURN_END, TOKEN_TURN_START,
+    prompt_tokens_open_thought,
 };
+use warp_tokenizer::{CompiledGrammar, RenderedPrompt, TokenizerError};
 
 const BOI_ID: i32 = 255_999;
 const BOA_ID: i32 = 256_000;
@@ -269,8 +269,8 @@ impl ModelHandle for VisionStubModel {
             &input.messages,
             input.tools.as_deref(),
             RenderOptions {
-                enable_thinking: input.enable_thinking,
-                preserve_thinking: input.preserve_thinking,
+                enable_thinking: input.enable_thinking.unwrap_or(false),
+                preserve_thinking: input.preserve_thinking.unwrap_or(false),
             },
         )
     }
@@ -286,6 +286,7 @@ impl ModelHandle for VisionStubModel {
         if is_cancelled() {
             return Err(TokenizerError::Cancelled);
         }
+        let enable_thinking = input.enable_thinking.unwrap_or(false);
         let encoded = self.tokenizer.encode_segments_multimodal(
             &rendered.segments,
             image_soft_token_counts,
@@ -295,13 +296,15 @@ impl ModelHandle for VisionStubModel {
             rendered.prompt_opens_thought || prompt_tokens_open_thought(&encoded.tokens);
         Ok(PreparedPrompt {
             prompt_tokens: encoded.tokens,
+            enable_thinking,
+            reasoning_effort: input.reasoning_effort,
             prompt_opens_thought,
             image_spans: encoded.image_spans,
             audio_spans: encoded.audio_spans,
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,
-                grammar_after_thought: input.enable_thinking,
+                grammar_after_thought: enable_thinking,
                 extra_logit_biases: Vec::new(),
             },
         })
@@ -312,19 +315,22 @@ impl ModelHandle for VisionStubModel {
         input: &PrepareInput,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedPrompt, TokenizerError> {
+        let enable_thinking = input.enable_thinking.unwrap_or(false);
         let rendered = self.render_prompt(input, is_cancelled)?;
         let prompt_tokens = self.tokenizer.encode_segments(&rendered.segments)?;
         let prompt_opens_thought =
             rendered.prompt_opens_thought || prompt_tokens_open_thought(&prompt_tokens);
         Ok(PreparedPrompt {
             prompt_tokens,
+            enable_thinking,
+            reasoning_effort: input.reasoning_effort,
             prompt_opens_thought,
             image_spans: Vec::new(),
             audio_spans: Vec::new(),
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,
-                grammar_after_thought: input.enable_thinking,
+                grammar_after_thought: enable_thinking,
                 extra_logit_biases: Vec::new(),
             },
         })

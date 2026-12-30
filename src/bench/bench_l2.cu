@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -104,6 +105,12 @@ inline constexpr int kEmbg2CoexistGenPromptLen = 128;
 inline constexpr uint32_t kEmbg2CoexistGenTokens = 24U;
 inline constexpr uint32_t kEmbg2CoexistChunkTokens = 256U;
 inline constexpr uint64_t kEmbg2CoexistPipeAReqBase = 0x10000000ULL;
+inline constexpr uint32_t kQwen4Vision4096Side = 1024U;
+inline constexpr uint32_t kQwen4Vision4096SoftTokens = 1024U;
+inline constexpr uint32_t kQwen4Vision65536Side = 4096U;
+inline constexpr uint32_t kQwen4Vision65536SoftTokens = 16384U;
+inline constexpr int kQwen4Ctx32kPromptLen = 32768;
+inline constexpr int kQwen4Ctx32kGenTokens = 128;
 
 struct DecodeWorkload {
     std::string_view key;
@@ -405,6 +412,9 @@ struct MetricsDeltaAccumulator {
     uint64_t moe_gpu_time_us = 0ULL;
     uint64_t moe_cpu_time_us = 0ULL;
     uint64_t moe_cold_experts = 0ULL;
+    uint64_t gdn_snapshots_evacuated = 0ULL;
+    uint64_t gdn_snapshots_restored = 0ULL;
+    uint64_t gdn_snapshots_evicted = 0ULL;
 
     void add_delta(const warp_engine_metrics_t& before,
                    const warp_engine_metrics_t& after) noexcept {
@@ -422,6 +432,12 @@ struct MetricsDeltaAccumulator {
         moe_cpu_time_us += sat_sub_u64_local(after.moe_cpu_time_us, before.moe_cpu_time_us);
         moe_cold_experts +=
             sat_sub_u64_local(after.moe_cold_experts_total, before.moe_cold_experts_total);
+        gdn_snapshots_evacuated += sat_sub_u64_local(after.gdn_snapshots_evacuated_total,
+                                                     before.gdn_snapshots_evacuated_total);
+        gdn_snapshots_restored += sat_sub_u64_local(after.gdn_snapshots_restored_total,
+                                                    before.gdn_snapshots_restored_total);
+        gdn_snapshots_evicted += sat_sub_u64_local(after.gdn_snapshots_evicted_total,
+                                                   before.gdn_snapshots_evicted_total);
     }
 };
 
@@ -522,6 +538,8 @@ struct L2MetaInfo {
     std::unordered_set<int32_t> special_token_ids;
     int sliding_window = 0;
     uint64_t swa_bytes_per_token = 0ULL;
+    int qsa_topk_tokens = 0;
+    uint64_t qsa_indexer_bytes_per_token = 0ULL;
 };
 
 [[nodiscard]] L2MetaInfo parse_l2_meta_info(std::string_view meta_json_text,
@@ -560,9 +578,22 @@ struct L2MetaInfo {
 
     if (const auto vis_it = meta.find("vision_config");
         vis_it != meta.end() && vis_it->is_object()) {
-        (void)read_i32_field(*vis_it, "boi_token_id", info.boi_token_id);
+        if (!read_i32_field(*vis_it, "boi_token_id", info.boi_token_id)) {
+            (void)read_i32_field(*vis_it, "vision_start_token_id", info.boi_token_id);
+        }
         (void)read_i32_field(*vis_it, "image_token_id", info.image_token_id);
-        (void)read_i32_field(*vis_it, "eoi_token_id", info.eoi_token_id);
+        if (!read_i32_field(*vis_it, "eoi_token_id", info.eoi_token_id)) {
+            (void)read_i32_field(*vis_it, "vision_end_token_id", info.eoi_token_id);
+        }
+    }
+    if (info.boi_token_id < 0) {
+        (void)read_i32_field(hf_cfg, "vision_start_token_id", info.boi_token_id);
+    }
+    if (info.image_token_id < 0) {
+        (void)read_i32_field(hf_cfg, "image_token_id", info.image_token_id);
+    }
+    if (info.eoi_token_id < 0) {
+        (void)read_i32_field(hf_cfg, "vision_end_token_id", info.eoi_token_id);
     }
     if (const auto aud_it = meta.find("audio_config");
         aud_it != meta.end() && aud_it->is_object()) {
@@ -589,6 +620,58 @@ struct L2MetaInfo {
         info.sliding_window = sliding_window;
         info.swa_bytes_per_token = swa_layers * 2ULL * static_cast<uint64_t>(num_kv_heads) *
                                    static_cast<uint64_t>(head_dim) * sizeof(uint16_t);
+    }
+
+    int32_t idx_budget = 0;
+    int32_t idx_compress = 0;
+    int32_t idx_kv_heads = 0;
+    int32_t idx_head_dim = 0;
+    if (read_i32_field(text_cfg, "indexer_budget", idx_budget) && idx_budget > 0 &&
+        read_i32_field(text_cfg, "indexer_compress_ratio", idx_compress) && idx_compress > 0 &&
+        read_i32_field(text_cfg, "indexer_kv_heads", idx_kv_heads) && idx_kv_heads > 0 &&
+        read_i32_field(text_cfg, "indexer_head_dim", idx_head_dim) && idx_head_dim > 0) {
+        uint64_t qsa_layers = 0ULL;
+        if (const auto lt_it = text_cfg.find("layer_types");
+            lt_it != text_cfg.end() && lt_it->is_array()) {
+            for (const nlohmann::json& entry : *lt_it) {
+                if (entry.is_string()) {
+                    const std::string_view kind = entry.get<std::string_view>();
+                    if (kind == "full_attention" || kind == "indexed_attention") {
+                        ++qsa_layers;
+                    }
+                }
+            }
+        }
+        info.qsa_topk_tokens = idx_budget;
+        const uint64_t group_bytes = static_cast<uint64_t>(idx_kv_heads) *
+                                     static_cast<uint64_t>(idx_head_dim) * sizeof(uint16_t);
+        info.qsa_indexer_bytes_per_token =
+            qsa_layers * (group_bytes / static_cast<uint64_t>(idx_compress));
+    }
+
+    const bool is_tiktoken = meta.contains("tokenizer_format") &&
+                             meta["tokenizer_format"].is_string() &&
+                             meta["tokenizer_format"].get_ref<const std::string&>() == "tiktoken";
+    if (is_tiktoken) {
+        if (const auto tc_it = meta.find("tokenizer_config");
+            tc_it != meta.end() && tc_it->is_object()) {
+            if (const auto atd_it = tc_it->find("added_tokens_decoder");
+                atd_it != tc_it->end() && atd_it->is_object()) {
+                for (const auto& [id_str, item] : atd_it->items()) {
+                    if (!item.is_object() || !item.value("special", false)) {
+                        continue;
+                    }
+                    int32_t id = -1;
+                    const char* begin = id_str.data();
+                    const char* end = begin + id_str.size();
+                    const auto [ptr, ec] = std::from_chars(begin, end, id);
+                    if (ec == std::errc{} && ptr == end && id >= 0) {
+                        info.special_token_ids.insert(id);
+                    }
+                }
+            }
+        }
+        return info;
     }
 
     const nlohmann::json tok_doc = nlohmann::json::parse(tokenizer_json_text, nullptr, false);
@@ -658,10 +741,25 @@ class GreedyVocabTokenizer {
             }
             std::string decoded = vocab.decode_piece(i32_id);
             if (!decoded.empty()) {
+                if (decoded.size() == 1U) {
+                    byte_tokens_[static_cast<uint8_t>(decoded[0])] = static_cast<uint32_t>(id);
+                }
                 max_piece_len_ = std::max(max_piece_len_, decoded.size());
                 piece_map_.try_emplace(std::move(decoded), static_cast<uint32_t>(id));
             }
         }
+    }
+
+    [[nodiscard]] std::vector<int32_t> encode_bytes(std::string_view text) const {
+        const auto* ptr = reinterpret_cast<const uint8_t*>(text.data());
+        const size_t n = tokenize_cb(this, ptr, text.size(), nullptr, 0U);
+        std::vector<uint32_t> raw(n);
+        (void)tokenize_cb(this, ptr, text.size(), raw.data(), raw.size());
+        std::vector<int32_t> out(n);
+        for (size_t i = 0U; i < n; ++i) {
+            out[i] = static_cast<int32_t>(raw[i]);
+        }
+        return out;
     }
 
     static size_t tokenize_cb(const void* user_data, const uint8_t* input, size_t input_len,
@@ -861,17 +959,29 @@ std::vector<int32_t> make_suffix_tokens(const std::vector<int32_t>& pool, int le
                           meta_info.sliding_window > 0 && meta_info.swa_bytes_per_token > 0ULL);
     const uint64_t swa_bpt = has_swa ? meta_info.swa_bytes_per_token : 0ULL;
 
+    const bool is_qsa =
+        (meta_info.qsa_topk_tokens > 0 && meta_info.qsa_indexer_bytes_per_token > 0ULL);
+    const uint64_t qsa_idx_bpt = is_qsa ? meta_info.qsa_indexer_bytes_per_token : 0ULL;
+    const uint64_t qsa_sel_bpt =
+        (is_qsa && global_bpt > qsa_idx_bpt) ? (global_bpt - qsa_idx_bpt) : global_bpt;
+
     uint64_t total_swa_tokens = 0ULL;
     uint64_t total_global_tokens = 0ULL;
+    uint64_t total_qsa_selected_tokens = 0ULL;
     for (int step = 0; step < decode_steps; ++step) {
         const int kv_len = prompt_len + 1 + step;
         if (has_swa) {
             total_swa_tokens += static_cast<uint64_t>(std::min(kv_len, meta_info.sliding_window));
         }
         total_global_tokens += static_cast<uint64_t>(kv_len);
+        if (is_qsa) {
+            total_qsa_selected_tokens +=
+                static_cast<uint64_t>(std::min(kv_len, meta_info.qsa_topk_tokens));
+        }
     }
     const uint64_t total_kv_bytes =
-        (total_swa_tokens * swa_bpt) + (total_global_tokens * global_bpt);
+        is_qsa ? ((total_global_tokens * qsa_idx_bpt) + (total_qsa_selected_tokens * qsa_sel_bpt))
+               : ((total_swa_tokens * swa_bpt) + (total_global_tokens * global_bpt));
     return total_kv_bytes / static_cast<uint64_t>(decode_steps);
 }
 
@@ -994,10 +1104,37 @@ struct L2BenchRuntime {
     int warmup = kDefaultL2Warmup;
     int iters = kDefaultL2Iters;
     bool is_moe = false;
+    bool is_qwen4 = false;
     warp_speculative_mode_t requested_speculative = WARP_SPECULATIVE_DISABLED;
     uint64_t next_request_id = 1ULL;
     StringMap<double> case_p50_tok_s;
 };
+
+[[nodiscard]] std::string kv_codec_label(uint32_t kv_codec) {
+    switch (static_cast<warp_kv_codec_t>(kv_codec)) {
+    case WARP_KV_CODEC_BF16:
+        return "bf16";
+    case WARP_KV_CODEC_INT8:
+        return "int8";
+    case WARP_KV_CODEC_NVFP4_FWHT256:
+        return "nvfp4_fwht256";
+    case WARP_KV_CODEC_AUTO:
+        break;
+    }
+    return "auto";
+}
+
+[[nodiscard]] std::string ple_placement_label(uint32_t placement) {
+    switch (static_cast<warp_ple_placement_t>(placement)) {
+    case WARP_PLE_PLACEMENT_NVME_IOURING:
+        return "nvme_iouring";
+    case WARP_PLE_PLACEMENT_HOST_RAM:
+        return "host_ram";
+    case WARP_PLE_PLACEMENT_AUTO:
+        break;
+    }
+    return "auto";
+}
 
 [[nodiscard]] BenchExtraMap
 build_l2_case_extras(L2BenchRuntime& rt, const MetricsDeltaAccumulator& acc, bool include_spec,
@@ -1069,6 +1206,22 @@ build_l2_case_extras(L2BenchRuntime& rt, const MetricsDeltaAccumulator& acc, boo
                             ? "FULL_RESIDENT"
                             : "HYBRID_ELASTIC"));
     }
+
+    if (rt.is_qwen4) {
+        if (!rt.is_moe) {
+            rt.model_info = query_model_info_by_id(rt.engine, rt.model_info.model_id);
+        }
+        const warp_engine_metrics_t snap = query_metrics(rt.engine);
+        extras.emplace("vram_gdn_bytes", rt.model_info.vram_gdn_bytes);
+        extras.emplace("pinned_gdn_snapshot_bytes", snap.gdn_snapshots_pinned_bytes);
+        extras.emplace("host_ple_bytes", rt.model_info.host_ple_bytes);
+        extras.emplace("gdn_snapshots_evacuated", acc.gdn_snapshots_evacuated);
+        extras.emplace("gdn_snapshots_restored", acc.gdn_snapshots_restored);
+        extras.emplace("gdn_snapshots_live", snap.gdn_snapshots_live);
+        extras.emplace("gdn_snapshots_evicted", acc.gdn_snapshots_evicted);
+        extras.emplace("kv_codec", kv_codec_label(rt.model_info.kv_codec));
+        extras.emplace("ple_placement", ple_placement_label(rt.model_info.ple_placement));
+    }
     return extras;
 }
 
@@ -1083,8 +1236,8 @@ void apply_l2_speculative_mode(L2BenchRuntime& rt, const BenchCliOptions& option
 
     warp_model_config_t cfg{};
     cfg.struct_size = sizeof(warp_model_config_t);
-    cfg.flags =
-        options.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    cfg.flags = options.l2_policy.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD
+                                                    : WARP_MODEL_FLAG_NONE;
     cfg.model_id = rt.model_info.model_id;
     cfg.model_path = nullptr;
     cfg.max_batch = max_batch;
@@ -1179,10 +1332,10 @@ void run_prefill_case(L2BenchRuntime& rt, int prompt_len, std::vector<BenchCase>
     }
     const CaseTelemetry telemetry = window.finish();
     const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    const BenchExtraMap extras = (rt.is_moe || rt.is_qwen4)
+                                     ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
+                                     : BenchExtraMap{};
     check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
-
-    const BenchExtraMap extras =
-        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false) : BenchExtraMap{};
 
     out_cases.push_back(make_l2_case(std::format("l2_pp{}_tok_s", prompt_len), "prefill_throughput",
                                      "tok/s", "higher_is_better", compute_stats(tok_s_samples),
@@ -1273,10 +1426,10 @@ void run_cached_prefill_case(L2BenchRuntime& rt, std::vector<BenchCase>& out_cas
     }
     const CaseTelemetry telemetry = window.finish();
     const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    const BenchExtraMap extras = (rt.is_moe || rt.is_qwen4)
+                                     ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
+                                     : BenchExtraMap{};
     check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
-
-    const BenchExtraMap extras =
-        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false) : BenchExtraMap{};
 
     out_cases.push_back(make_l2_case("l2_pp4096_cached_ttft_ms", "ttft_cached", "ms",
                                      "lower_is_better", compute_stats(ttft_samples), telemetry,
@@ -1418,6 +1571,9 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
     }
     const CaseTelemetry telemetry = window.finish();
     const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    const BenchExtraMap extras = (rt.is_moe || rt.is_qwen4)
+                                     ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
+                                     : BenchExtraMap{};
     check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
 
     const BenchStats tok_s_stats = compute_stats(tok_s_samples);
@@ -1427,8 +1583,6 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
     const double mbu_pct = compute_l2_decode_mbu_pct(tok_s_stats.p50, rt.gddr7_bw_gbs,
                                                      rt.model_info.active_weight_bytes_per_token,
                                                      active_kv_bytes_per_seq, batch_size);
-    const BenchExtraMap extras =
-        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false) : BenchExtraMap{};
 
     out_cases.push_back(make_l2_case(std::format("l2_tg{}_b{}_tok_s", gen_tokens, batch_size),
                                      "decode_throughput", "tok/s", "higher_is_better", tok_s_stats,
@@ -1440,12 +1594,14 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
     if (gen_tokens == 512 && batch_size == 1) {
         const double ceiling_tok_s = compute_decode_ceiling_tok_s(
             rt.gddr7_bw_gbs, rt.model_info.active_weight_bytes_per_token + active_kv_bytes_per_seq);
+        const std::optional<double> graph_sla =
+            (!rt.is_qwen4) ? std::optional<double>(kL2GraphHitsSlaPct) : std::nullopt;
         out_cases.push_back(make_l2_case("l2_tg512_b1_decode_ceiling_tok_s", "decode_ceiling",
                                          "tok/s", "higher_is_better",
                                          compute_stats({ceiling_tok_s}), telemetry, pinned_mib));
         out_cases.push_back(make_l2_case("l2_tg512_b1_graph_hits_pct", "graph_hits", "%",
                                          "higher_is_better", compute_stats(graph_hits_samples),
-                                         telemetry, pinned_mib, kL2GraphHitsSlaPct));
+                                         telemetry, pinned_mib, graph_sla, std::nullopt, extras));
     }
 }
 
@@ -2976,9 +3132,9 @@ BenchResult run_pplx_l2_bench(const BenchCliOptions& options,
     if (is_enabled("ram_parking")) {
         run_pplx_ram_parking_case(rt, result.cases);
     }
-    if (!options.coexist_file_path.empty() && is_enabled("coexist_12b_pplx")) {
-        run_pplx_coexist_case(rt, options.coexist_file_path, options.tied_bf16_lm_head,
-                              result.cases);
+    if (!options.l2_policy.coexist_file_path.empty() && is_enabled("coexist_12b_pplx")) {
+        run_pplx_coexist_case(rt, options.l2_policy.coexist_file_path,
+                              options.l2_policy.tied_bf16_lm_head, result.cases);
     }
 
     finalize_result_telemetry(result);
@@ -3626,7 +3782,7 @@ BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
     warp_engine_options_t engine_opts{};
     engine_opts.struct_size = sizeof(warp_engine_options_t);
     engine_opts.device_index = options.device_index;
-    if (!options.coexist_file_path.empty() && ctx.probe_res.green_ctx_enabled != 0U) {
+    if (!options.l2_policy.coexist_file_path.empty() && ctx.probe_res.green_ctx_enabled != 0U) {
         engine_opts.flags = WARP_ENGINE_FLAG_ENABLE_GREEN_CTX;
     }
     engine_opts.preprobed_result = &ctx.probe_res;
@@ -3753,9 +3909,9 @@ BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
         run_embg2_multimodal_case(rt, "l2_embed_trimodal_e2e_ms", "embed_trimodal_latency", spec,
                                   kEmbg2AudioMel30s, result.cases);
     }
-    if (!options.coexist_file_path.empty() && is_enabled("coexist_p0_ultra_b1_s32")) {
-        run_embg2_coexist_case(rt, options.coexist_file_path, options.tied_bf16_lm_head,
-                               result.cases);
+    if (!options.l2_policy.coexist_file_path.empty() && is_enabled("coexist_p0_ultra_b1_s32")) {
+        run_embg2_coexist_case(rt, options.l2_policy.coexist_file_path,
+                               options.l2_policy.tied_bf16_lm_head, result.cases);
     }
 
     const warp_engine_metrics_t final_m = query_metrics(engine.get());
@@ -3764,6 +3920,484 @@ BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
             "embeddinggemma-2 L2 teardown detected leaked handles (staging_leases_live={}, "
             "output_slabs_live={})",
             final_m.staging_leases_live, final_m.output_slabs_live));
+    }
+
+    finalize_result_telemetry(result);
+    return result;
+}
+
+// ---- Pipeline A Qwen4-35B-A3B L2 benchmark ----
+
+[[nodiscard]] L2MultimodalPrompt build_qwen4_vision_prompt(const L2BenchRuntime& rt, uint32_t width,
+                                                           uint32_t height, uint32_t soft_tokens,
+                                                           const std::vector<std::byte>& rgb8) {
+    if (rt.meta_info.boi_token_id < 0 || rt.meta_info.image_token_id < 0 ||
+        rt.meta_info.eoi_token_id < 0) {
+        throw BenchError("qwen4 vision L2 case requires vision_config token IDs in meta");
+    }
+    L2MultimodalPrompt out{};
+    out.has_image = true;
+
+    const std::vector<int32_t> prefix = make_prompt_tokens(rt.token_pool, rt.meta_info.bos_token_id,
+                                                           kL2MediaPrefixTextTokens, 0x94710001ULL);
+    out.tokens.insert(out.tokens.end(), prefix.begin(), prefix.end());
+    out.tokens.push_back(rt.meta_info.boi_token_id);
+    const auto tok_offset = static_cast<uint32_t>(out.tokens.size());
+    out.tokens.insert(out.tokens.end(), soft_tokens, rt.meta_info.image_token_id);
+    out.tokens.push_back(rt.meta_info.eoi_token_id);
+    const std::vector<int32_t> suffix =
+        make_suffix_tokens(rt.token_pool, kL2MediaSuffixTextTokens, 0x94710002ULL);
+    out.tokens.insert(out.tokens.end(), suffix.begin(), suffix.end());
+
+    out.items.push_back(L2MediaItem{
+        .kind = WARP_MEDIA_IMAGE_RGB8,
+        .token_offset = tok_offset,
+        .token_count = soft_tokens,
+        .dim0 = height,
+        .dim1 = width,
+        .dim2 = 3U,
+        .bytes = rgb8,
+    });
+    out.total_soft_tokens = soft_tokens;
+    return out;
+}
+
+[[nodiscard]] std::vector<int32_t> build_qwen4_chat_prompt(const WarpFile& warp_file,
+                                                           const L2MetaInfo& meta_info,
+                                                           std::string_view user_body,
+                                                           bool close_empty_think) {
+    auto vocab_res = WarpVocabTable::load_from_warp(warp_file);
+    if (!vocab_res.ok()) {
+        throw BenchError(
+            std::format("failed to load Qwen4 vocab via load_from_warp: {}", vocab_res.error));
+    }
+    const WarpVocabTable& vocab = *vocab_res.value;
+    const GreedyVocabTokenizer tokenizer(vocab, meta_info.special_token_ids);
+
+    auto append_special = [&](std::vector<int32_t>& dst, std::string_view tag, int32_t fallback) {
+        if (const auto id = vocab.find_token_id(tag); id.has_value()) {
+            dst.push_back(*id);
+        } else if (fallback >= 0) {
+            dst.push_back(fallback);
+        }
+    };
+    auto append_text = [&](std::vector<int32_t>& dst, std::string_view text) {
+        const std::vector<int32_t> ids = tokenizer.encode_bytes(text);
+        dst.insert(dst.end(), ids.begin(), ids.end());
+    };
+
+    std::vector<int32_t> prompt;
+    append_special(prompt, "<|im_start|>", 248045);
+    append_text(prompt, "user\n");
+    append_text(prompt, user_body);
+    append_special(prompt, "<|im_end|>", 248046);
+    append_text(prompt, "\n");
+    append_special(prompt, "<|im_start|>", 248045);
+    append_text(prompt, "assistant\n");
+    append_special(prompt, "<think>", 248068);
+    append_text(prompt, "\n");
+    if (close_empty_think) {
+        append_special(prompt, "</think>", 248069);
+        append_text(prompt, "\n");
+    }
+    return prompt;
+}
+
+[[nodiscard]] std::vector<std::vector<int32_t>>
+build_qwen4_prose_prompts(const WarpFile& warp_file, const L2MetaInfo& meta_info, int count) {
+    static constexpr auto kProseWords = std::to_array<std::string_view>({
+        "alpha",  "amber",  "anchor", "apple",  "arch",    "arrow",   "atlas",   "autumn",
+        "badge",  "basin",  "beacon", "birch",  "blade",   "bloom",   "boulder", "bridge",
+        "brook",  "cabin",  "canyon", "cedar",  "chalk",   "cider",   "cliff",   "cloud",
+        "clover", "cobalt", "comet",  "copper", "coral",   "crane",   "creek",   "crystal",
+        "delta",  "dune",   "echo",   "ember",  "falcon",  "fern",    "fjord",   "flint",
+        "forest", "forge",  "frost",  "galaxy", "glacier", "granite", "harbor",  "horizon",
+        "indigo", "island", "ivory",  "jasper", "juniper", "kernel",  "lagoon",  "lantern",
+        "laurel", "linen",  "lotus",  "magnet", "maple",   "marble",  "meadow",  "mercury",
+    });
+    std::vector<std::vector<int32_t>> prompts;
+    prompts.reserve(static_cast<size_t>(std::max(count, 1)));
+    for (int p = 0; p < std::max(count, 1); ++p) {
+        const size_t nonce = static_cast<size_t>(p + 1);
+        std::string body = std::format(
+            "Session {:06d} stream 0. Write a detailed, uninterrupted technical monograph covering "
+            "distributed consensus protocols, log-structured storage engines, GPU memory "
+            "hierarchies, and optimizing compiler passes. Continue writing thorough paragraphs "
+            "without summarizing or stopping early.\nReference terms:",
+            nonce);
+        const size_t n_words = kProseWords.size();
+        const size_t offset = (nonce * 17U) % n_words;
+        for (size_t i = 0U; i < 76U; ++i) {
+            body.push_back(' ');
+            body.append(kProseWords[(offset + (i * 5U)) % n_words]);
+        }
+        body.push_back('.');
+        prompts.push_back(
+            build_qwen4_chat_prompt(warp_file, meta_info, body, /*close_empty_think=*/false));
+    }
+    return prompts;
+}
+
+[[nodiscard]] std::vector<int32_t> build_qwen4_suffix_code_prompt(const WarpFile& warp_file,
+                                                                  const L2MetaInfo& meta_info) {
+    return build_qwen4_chat_prompt(
+        warp_file, meta_info,
+        "Implement a complete, self-contained C++20 lock-free single-producer single-consumer "
+        "(SPSC) ring buffer template class SpscRing<T, Capacity> with cache-line-aligned head and "
+        "tail atomics, acquire/release memory ordering, try_push, try_pop, try_push_batch, "
+        "try_pop_batch, and a concise unit test verifying FIFO ordering and wraparound behavior.",
+        /*close_empty_think=*/true);
+}
+
+void run_qwen4_custom_decode_case(L2BenchRuntime& rt, std::string_view case_prefix,
+                                  std::span<const std::vector<int32_t>> prompts, int gen_tokens,
+                                  bool include_spec, std::vector<BenchCase>& out_cases) {
+    if (prompts.empty()) {
+        throw BenchError(std::format("{} requires at least one prompt", case_prefix));
+    }
+    auto run_pass = [&](size_t pass_idx, std::vector<double>* itl_out,
+                        MetricsDeltaAccumulator* acc) -> CorpusPassStats {
+        const std::vector<int32_t>& prompt = prompts[pass_idx % prompts.size()];
+        check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+        const warp_engine_metrics_t before = query_metrics(rt.engine);
+
+        const uint64_t req_id = rt.next_request_id++;
+        warp_request_t req =
+            make_base_gen_request(rt, req_id, prompt, static_cast<uint32_t>(gen_tokens + 1));
+        if (!rt.eos_suppress_bias.empty()) {
+            req.logit_biases = rt.eos_suppress_bias.data();
+            req.logit_bias_count = static_cast<uint32_t>(rt.eos_suppress_bias.size());
+        }
+        check_status(warp_submit(rt.engine, &req), "warp_submit(qwen4_decode)");
+
+        int prefill_emitted = 0;
+        int decode_emitted = 0;
+        bool finished = false;
+        uint64_t t_dec_start_ns = 0ULL;
+        uint64_t t_dec_end_ns = 0ULL;
+        RequestBurstItlTracker tracker{};
+
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return finished; },
+            [&](const warp_event_t& ev) {
+                check_status(static_cast<warp_status_t>(ev.status), "qwen4 decode warp_event_t");
+                const bool is_fin = (ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U;
+                if (ev.step_index == 0U) {
+                    if (is_fin) {
+                        throw BenchError(
+                            std::format("{} finished prematurely during prefill", case_prefix));
+                    }
+                    ++prefill_emitted;
+                    t_dec_start_ns = ev.timestamp_ns;
+                    t_dec_end_ns = ev.timestamp_ns;
+                    tracker.on_prefill_token(ev.timestamp_ns);
+                } else if (ev.token_id >= 0) {
+                    ++decode_emitted;
+                    t_dec_end_ns = std::max(t_dec_end_ns, ev.timestamp_ns);
+                    tracker.on_decode_token(ev.timestamp_ns, itl_out);
+                }
+                if (is_fin) {
+                    tracker.flush(itl_out);
+                    finished = true;
+                }
+            });
+
+        const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
+        }
+        if (prefill_emitted != 1 || decode_emitted != gen_tokens) {
+            throw BenchError(std::format("{} expected {} decode tokens, got {}", case_prefix,
+                                         gen_tokens, decode_emitted));
+        }
+        const uint64_t decode_steps = sat_sub_u64_local(after.decode_steps, before.decode_steps);
+        const double dec_sec = (t_dec_end_ns > t_dec_start_ns)
+                                   ? (static_cast<double>(t_dec_end_ns - t_dec_start_ns) / 1e9)
+                                   : 1e-12;
+        return CorpusPassStats{
+            .tok_s = static_cast<double>(decode_emitted) / std::max(dec_sec, 1e-12),
+            .steps_per_sec = static_cast<double>(decode_steps) / std::max(dec_sec, 1e-12),
+        };
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        (void)run_pass(static_cast<size_t>(i), nullptr, nullptr);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before Qwen4 L2 decode");
+
+    std::vector<double> tok_s_samples;
+    std::vector<double> steps_per_sec_samples;
+    std::vector<double> itl_samples;
+    tok_s_samples.reserve(static_cast<size_t>(rt.iters));
+    steps_per_sec_samples.reserve(static_cast<size_t>(rt.iters));
+    itl_samples.reserve(static_cast<size_t>(rt.iters) * static_cast<size_t>(gen_tokens));
+    MetricsDeltaAccumulator acc{};
+
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        const CorpusPassStats pass =
+            run_pass(static_cast<size_t>(rt.warmup + i), &itl_samples, &acc);
+        window.sample_peak();
+        tok_s_samples.push_back(pass.tok_s);
+        if (pass.steps_per_sec > 0.0) {
+            steps_per_sec_samples.push_back(pass.steps_per_sec);
+        }
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    BenchExtraMap extras = build_l2_case_extras(rt, acc, include_spec);
+    extras.emplace("prompt_tokens", static_cast<uint64_t>(prompts.front().size()));
+    check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+
+    const BenchStats tok_s_stats = compute_stats(tok_s_samples);
+    const BenchStats itl_stats = compute_stats(itl_samples);
+    const uint64_t active_kv_bytes_per_seq = compute_avg_active_kv_bytes_per_seq(
+        rt.model_info, rt.meta_info, static_cast<int>(prompts.front().size()), gen_tokens);
+    std::optional<double> mbu_pct;
+    if (!steps_per_sec_samples.empty()) {
+        const BenchStats steps_stats = compute_stats(steps_per_sec_samples);
+        if (steps_stats.p50 > 0.0) {
+            mbu_pct = compute_l2_decode_mbu_pct(steps_stats.p50, rt.gddr7_bw_gbs,
+                                                rt.model_info.active_weight_bytes_per_token,
+                                                active_kv_bytes_per_seq, 1);
+        }
+    }
+
+    out_cases.push_back(make_l2_case(std::format("l2_{}_tok_s", case_prefix), "decode_throughput",
+                                     "tok/s", "higher_is_better", tok_s_stats, telemetry,
+                                     pinned_mib, std::nullopt, mbu_pct, extras));
+    out_cases.push_back(make_l2_case(std::format("l2_{}_itl_ms", case_prefix), "itl", "ms",
+                                     "lower_is_better", itl_stats, telemetry, pinned_mib,
+                                     std::nullopt, std::nullopt, extras));
+}
+
+void reconfigure_qwen4_c_abi(L2BenchRuntime& rt, const BenchCliOptions& options, uint32_t max_batch,
+                             uint32_t max_context, warp_kv_codec_t kv_codec,
+                             warp_speculative_mode_t speculative, warp_vision_mode_t vision_mode) {
+    check_status(warp_cache_clear(rt.engine, rt.model_info.model_id), "warp_cache_clear");
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(warp_model_config_t);
+    cfg.flags = WARP_MODEL_FLAG_NONE;
+    cfg.model_id = rt.model_info.model_id;
+    cfg.model_path = nullptr;
+    cfg.max_batch = max_batch;
+    cfg.max_context_tokens = max_context;
+    cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
+    cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
+    cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    cfg.kv_codec = static_cast<uint32_t>(kv_codec);
+    cfg.speculative = static_cast<uint32_t>(speculative);
+    cfg.vision_mode = static_cast<uint32_t>(vision_mode);
+    cfg.ple_placement = static_cast<uint32_t>(options.l2_policy.ple_placement);
+    cfg.moe_vram_budget_bytes = options.moe_vram_budget_bytes;
+    check_status(warp_model_load(rt.engine, &cfg, nullptr), "warp_model_load(qwen4 reconfig)");
+
+    rt.model_info = query_model_info_by_id(rt.engine, rt.model_info.model_id);
+    rt.requested_speculative = speculative;
+}
+
+BenchResult run_l2_qwen4(const BenchCliOptions& options,
+                         const std::vector<std::string>& selected_cases) {
+    auto has_case = [&](std::string_view key) noexcept {
+        return std::ranges::find(selected_cases, key) != selected_cases.end();
+    };
+    const bool explicit_filter = !selected_cases.empty();
+    auto is_canonical = [&](std::string_view key) noexcept {
+        return !explicit_filter || has_case(key);
+    };
+
+    const bool want_pp4096 = is_canonical("pp4096");
+    const bool want_pp4096_cached = is_canonical("pp4096_cached");
+    const bool want_tg128_prose = is_canonical("tg128_b1_prose");
+    const bool want_tg512_b1 = is_canonical("tg512_b1");
+    const bool want_tg512_b2 = is_canonical("tg512_b2");
+    const bool want_tg512_b4 = is_canonical("tg512_b4");
+    const bool want_tg512_nvfp4 = is_canonical("tg512_b1_nvfp4");
+    const bool want_ctx32k = is_canonical("ctx_32k_tg128");
+    const bool want_vis4k = is_canonical("vision_4096_ttft");
+    const bool want_vis65k = is_canonical("vision_65536_ttft");
+    const bool want_suffix =
+        has_case("tg256_b1_code_suffix") || (!explicit_filter && options.speculative_explicit &&
+                                             (options.speculative == WARP_SPECULATIVE_SUFFIX_ONLY ||
+                                              options.speculative == WARP_SPECULATIVE_ENABLED));
+
+    const std::filesystem::path warp_path(options.file_path);
+    auto opened = WarpFile::open(warp_path);
+    if (!opened.ok()) {
+        throw BenchError(
+            std::format("failed to open .warp file '{}': {}", options.file_path, opened.error));
+    }
+    const WarpFile& warp_file = *opened.value;
+    const std::string model_sha256 = warp_file.header_sha256_hex();
+
+    auto meta_res = warp_file.read_section_text("meta");
+    if (!meta_res.ok()) {
+        throw BenchError(std::format("failed to read .warp meta section: {}", meta_res.error));
+    }
+    auto tok_res = warp_file.read_section_text("tokenizer");
+    if (!tok_res.ok()) {
+        throw BenchError(std::format("failed to read .warp tokenizer section: {}", tok_res.error));
+    }
+    const L2MetaInfo meta_info = parse_l2_meta_info(*meta_res.value, *tok_res.value);
+    const std::string canonical_model_id =
+        extract_meta_model_id(*meta_res.value).value_or(options.model_id);
+    const auto vocab_res = WarpVocabTable::load_from_warp(warp_file);
+    if (!vocab_res.ok()) {
+        throw BenchError(
+            std::format("failed to load Qwen4 vocab via load_from_warp: {}", vocab_res.error));
+    }
+    const auto vocab_size = static_cast<uint32_t>(vocab_res.value->vocab_size());
+    const std::vector<int32_t> token_pool = build_safe_token_pool(vocab_size, meta_info);
+    const std::vector<warp_logit_bias_t> eos_suppress_bias =
+        build_eos_suppress_bias(meta_info, vocab_size);
+
+    GpuBenchContext ctx(options.device_index);
+    BenchResult result = ctx.make_result();
+    result.model_id = canonical_model_id;
+    result.model_sha256 = model_sha256;
+    const double gddr7_bw_gbs = result.prober_roofline->gddr7_bw_gbs;
+
+    warp_engine_options_t engine_opts{};
+    engine_opts.struct_size = sizeof(warp_engine_options_t);
+    engine_opts.device_index = options.device_index;
+    engine_opts.preprobed_result = &ctx.probe_res;
+
+    warp_engine_t* raw_engine = nullptr;
+    check_status(warp_engine_create(&engine_opts, &raw_engine), "warp_engine_create");
+    const UniqueWarpEngine engine(raw_engine);
+
+    int event_fd = -1;
+    check_status(warp_engine_event_fd(engine.get(), WARP_PIPELINE_A, &event_fd),
+                 "warp_engine_event_fd");
+
+    const uint32_t load_max_batch = want_tg512_b4 ? 4U : (want_tg512_b2 ? 2U : 1U);
+    const uint32_t load_max_context = (want_ctx32k || want_vis65k)
+                                          ? static_cast<uint32_t>(kL2MaxContextTokens)
+                                          : kL2HotReconfigBaseCtx;
+    const warp_kv_codec_t base_kv_codec = (options.l2_policy.kv_codec != WARP_KV_CODEC_AUTO)
+                                              ? options.l2_policy.kv_codec
+                                              : WARP_KV_CODEC_INT8;
+    const warp_vision_mode_t load_vision_mode =
+        (want_vis4k || want_vis65k) ? WARP_VISION_MODE_AUTO : WARP_VISION_MODE_DISABLED;
+
+    warp_model_config_t model_cfg{};
+    model_cfg.struct_size = sizeof(warp_model_config_t);
+    model_cfg.flags = WARP_MODEL_FLAG_NONE;
+    model_cfg.model_id = canonical_model_id.c_str();
+    model_cfg.model_path = options.file_path.c_str();
+    model_cfg.max_batch = load_max_batch;
+    model_cfg.max_context_tokens = load_max_context;
+    model_cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
+    model_cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
+    model_cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    model_cfg.kv_codec = static_cast<uint32_t>(base_kv_codec);
+    model_cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED);
+    model_cfg.vision_mode = static_cast<uint32_t>(load_vision_mode);
+    model_cfg.ple_placement = static_cast<uint32_t>(options.l2_policy.ple_placement);
+    model_cfg.moe_vram_budget_bytes = options.moe_vram_budget_bytes;
+    check_status(warp_model_load(engine.get(), &model_cfg, nullptr), "warp_model_load(qwen4)");
+
+    const warp_model_info_t model_info = query_model_info_by_id(engine.get(), canonical_model_id);
+    L2BenchRuntime rt{
+        .ctx = ctx,
+        .engine = engine.get(),
+        .event_fd = event_fd,
+        .model_info = model_info,
+        .meta_info = meta_info,
+        .token_pool = token_pool,
+        .eos_suppress_bias = eos_suppress_bias,
+        .llg_tokenizer = nullptr,
+        .gddr7_bw_gbs = gddr7_bw_gbs,
+        .warmup = options.warmup,
+        .iters = options.iters,
+        .is_moe = (model_info.moe_total_experts > 0U),
+        .is_qwen4 = true,
+        .requested_speculative = WARP_SPECULATIVE_DISABLED,
+        .next_request_id = 1ULL,
+        .case_p50_tok_s = {},
+    };
+
+    if (want_pp4096) {
+        run_prefill_case(rt, 4096, result.cases);
+    }
+    if (want_pp4096_cached) {
+        run_cached_prefill_case(rt, result.cases);
+    }
+    if (want_tg128_prose) {
+        const std::vector<std::vector<int32_t>> prose_prompts =
+            build_qwen4_prose_prompts(warp_file, meta_info, rt.warmup + rt.iters);
+        run_qwen4_custom_decode_case(rt, "tg128_b1_prose", prose_prompts, 128,
+                                     /*include_spec=*/false, result.cases);
+    }
+    if (want_tg512_b1) {
+        run_decode_case(rt, DecodeWorkload{.key = "tg512_b1", .gen_tokens = 512, .batch_size = 1},
+                        result.cases);
+    }
+    if (want_tg512_b2) {
+        run_decode_case(rt, DecodeWorkload{.key = "tg512_b2", .gen_tokens = 512, .batch_size = 2},
+                        result.cases);
+    }
+    if (want_tg512_b4) {
+        run_decode_case(rt, DecodeWorkload{.key = "tg512_b4", .gen_tokens = 512, .batch_size = 4},
+                        result.cases);
+    }
+    if (want_ctx32k) {
+        const std::array<std::vector<int32_t>, 1U> prompt_32k{make_prompt_tokens(
+            rt.token_pool, rt.meta_info.bos_token_id, kQwen4Ctx32kPromptLen, 0x32768001ULL)};
+        run_qwen4_custom_decode_case(rt, "ctx_32k_tg128", prompt_32k, kQwen4Ctx32kGenTokens,
+                                     /*include_spec=*/false, result.cases);
+    }
+
+    const bool has_vision = (rt.model_info.has_vision != 0U);
+    if (explicit_filter && (want_vis4k || want_vis65k) && !has_vision) {
+        throw BenchError(
+            "qwen4 vision L2 cases (vision_4096_ttft, vision_65536_ttft) require a multimodal "
+            ".warp file with a vision section");
+    }
+    if (has_vision && want_vis4k) {
+        const std::vector<std::byte> rgb4k =
+            make_l2_media_rgb8(kQwen4Vision4096Side, kQwen4Vision4096Side);
+        const L2MultimodalPrompt p = build_qwen4_vision_prompt(
+            rt, kQwen4Vision4096Side, kQwen4Vision4096Side, kQwen4Vision4096SoftTokens, rgb4k);
+        run_multimodal_prefill_case(rt, "vision_4096", p, result.cases);
+        BenchExtraMap& ex = result.cases.back().extras;
+        ex.emplace("patches", uint64_t{4096ULL});
+        ex.emplace("image_width", static_cast<uint64_t>(kQwen4Vision4096Side));
+        ex.emplace("image_height", static_cast<uint64_t>(kQwen4Vision4096Side));
+        ex.emplace("vram_gdn_bytes", rt.model_info.vram_gdn_bytes);
+        ex.emplace("host_ple_bytes", rt.model_info.host_ple_bytes);
+    }
+    if (has_vision && want_vis65k) {
+        const std::vector<std::byte> rgb65k =
+            make_l2_media_rgb8(kQwen4Vision65536Side, kQwen4Vision65536Side);
+        const L2MultimodalPrompt p = build_qwen4_vision_prompt(
+            rt, kQwen4Vision65536Side, kQwen4Vision65536Side, kQwen4Vision65536SoftTokens, rgb65k);
+        run_multimodal_prefill_case(rt, "vision_65536", p, result.cases);
+        BenchExtraMap& ex = result.cases.back().extras;
+        ex.emplace("patches", uint64_t{65536ULL});
+        ex.emplace("image_width", static_cast<uint64_t>(kQwen4Vision65536Side));
+        ex.emplace("image_height", static_cast<uint64_t>(kQwen4Vision65536Side));
+        ex.emplace("vram_gdn_bytes", rt.model_info.vram_gdn_bytes);
+        ex.emplace("host_ple_bytes", rt.model_info.host_ple_bytes);
+    }
+
+    if (want_suffix) {
+        reconfigure_qwen4_c_abi(rt, options, 1U, kL2HotReconfigBaseCtx, base_kv_codec,
+                                WARP_SPECULATIVE_SUFFIX_ONLY, WARP_VISION_MODE_DISABLED);
+        const std::array<std::vector<int32_t>, 1U> code_prompt{
+            build_qwen4_suffix_code_prompt(warp_file, meta_info)};
+        run_qwen4_custom_decode_case(rt, "tg256_b1_code_suffix", code_prompt, kL2SpecGenTokens,
+                                     /*include_spec=*/true, result.cases);
+    }
+
+    if (want_tg512_nvfp4) {
+        reconfigure_qwen4_c_abi(rt, options, 1U, load_max_context, WARP_KV_CODEC_NVFP4_FWHT256,
+                                WARP_SPECULATIVE_DISABLED, WARP_VISION_MODE_DISABLED);
+        const std::array<std::vector<int32_t>, 1U> prompt{make_prompt_tokens(
+            rt.token_pool, rt.meta_info.bos_token_id, kL2DecodePromptLen, 0xDEC0DE44ULL)};
+        run_qwen4_custom_decode_case(rt, "tg512_b1_nvfp4", prompt, 512,
+                                     /*include_spec=*/false, result.cases);
     }
 
     finalize_result_telemetry(result);
@@ -3784,7 +4418,7 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     }
     const bool is_embg2 = is_embeddinggemma2_model_id(options.model_id);
     if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "gemma4:26b-a4b-it-qat" &&
-        options.model_id != "pplx-decider:4b" && !is_embg2) {
+        options.model_id != "pplx-decider:4b" && options.model_id != "qwen4:35b-a3b" && !is_embg2) {
         throw std::invalid_argument(std::format("unsupported L2 model '{}'", options.model_id));
     }
     if (options.file_path.empty()) {
@@ -3797,7 +4431,7 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     }
     const std::vector<std::string>& selected_cases = *filter_res.value;
     if (options.model_id == "pplx-decider:4b") {
-        if (options.coexist_file_path.empty() &&
+        if (options.l2_policy.coexist_file_path.empty() &&
             std::ranges::find(selected_cases, "coexist_12b_pplx") != selected_cases.end()) {
             throw std::invalid_argument(
                 "--cases 'coexist_12b_pplx' requires --coexist-file <path.warp>");
@@ -3805,14 +4439,21 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         return run_pplx_l2_bench(options, selected_cases);
     }
     if (is_embg2) {
-        if (options.coexist_file_path.empty() &&
+        if (options.l2_policy.coexist_file_path.empty() &&
             std::ranges::find(selected_cases, "coexist_p0_ultra_b1_s32") != selected_cases.end()) {
             throw std::invalid_argument(
                 "--cases 'coexist_p0_ultra_b1_s32' requires --coexist-file <path.warp>");
         }
         return run_l2_embeddinggemma2(options, selected_cases);
     }
-    if (!options.coexist_file_path.empty()) {
+    if (options.model_id == "qwen4:35b-a3b") {
+        if (!options.l2_policy.coexist_file_path.empty()) {
+            throw std::invalid_argument(
+                "--coexist-file is only accepted for --model pplx-decider:4b or embeddinggemma-2");
+        }
+        return run_l2_qwen4(options, selected_cases);
+    }
+    if (!options.l2_policy.coexist_file_path.empty()) {
         throw std::invalid_argument(
             "--coexist-file is only accepted for --model pplx-decider:4b or embeddinggemma-2");
     }
@@ -3901,8 +4542,8 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     // Always start with speculative=DISABLED so drafter/mtp uses 0 B VRAM during non-MTP cases.
     warp_model_config_t model_cfg{};
     model_cfg.struct_size = sizeof(warp_model_config_t);
-    model_cfg.flags =
-        options.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    model_cfg.flags = options.l2_policy.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD
+                                                          : WARP_MODEL_FLAG_NONE;
     model_cfg.model_id = options.model_id.c_str();
     model_cfg.model_path = options.file_path.c_str();
     model_cfg.max_batch = load_max_batch;
@@ -3934,7 +4575,7 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         (!is_26b && std::ranges::any_of(kLlgWorkloads,
                                         [&](const LlgWorkload& w) { return is_enabled(w.key); }));
     if (need_tokenizer) {
-        auto vocab_res = WarpVocabTable::parse_tokenizer_json(*tok_json_res.value);
+        auto vocab_res = WarpVocabTable::load_from_warp(warp_file);
         if (!vocab_res.ok()) {
             throw BenchError(std::format("failed to parse .warp tokenizer: {}", vocab_res.error));
         }
@@ -3996,7 +4637,7 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
             }
         }
         if (is_enabled("hot_reconfig")) {
-            run_hot_reconfig_case(rt, options.tied_bf16_lm_head, result.cases);
+            run_hot_reconfig_case(rt, options.l2_policy.tied_bf16_lm_head, result.cases);
         }
 
         const bool has_trimodal = (rt.model_info.has_vision != 0U && rt.model_info.has_audio != 0U);

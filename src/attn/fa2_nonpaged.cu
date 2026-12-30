@@ -300,6 +300,70 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefill
     warp::kernels::pdl_launch_dependents();
 }
 
+// K-chunk online-softmax continuation kernel for HD=80 -> unpadded 72 bidirectional varlen FA2.
+// Keeps full SM occupancy across Q-tiles while capping per-launch duration <= 150 us for P0-Ultra.
+__global__ void __launch_bounds__(Fa2PrefillLayout<80>::kThreads, kPrefillMinCtas<80>)
+    fa2_nonpaged_kchunk_hd80_unpad72_kernel(
+        const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, __nv_bfloat16* out,
+        size_t q_row_stride, size_t k_row_stride, size_t v_row_stride, size_t out_row_stride,
+        int total_q, int total_k, int group_size, float attn_scale,
+        const AttnNonPagedQTileDesc* d_tiles, int k_chunk_offset, int k_chunk_len,
+        int k_chunk_finalize, float* d_state_o, float* d_state_ml) {
+    warp::kernels::pdl_wait();
+
+    const AttnNonPagedQTileDesc desc = d_tiles[blockIdx.x];
+    if (desc.q_row_start < 0 || desc.q_row_count <= 0 || desc.q_row_start >= total_q) {
+        warp::kernels::pdl_launch_dependents();
+        return;
+    }
+    const int q_head = static_cast<int>(blockIdx.y);
+    const int kv_head = q_head / group_size;
+
+    const int q_tile_start = desc.q_row_start;
+    const int rem_q = total_q - q_tile_start;
+    const int capped_q = (desc.q_row_count < Fa2PrefillLayout<80>::kBr) ? desc.q_row_count
+                                                                        : Fa2PrefillLayout<80>::kBr;
+    const int q_row_end = q_tile_start + ((capped_q < rem_q) ? capped_q : rem_q);
+
+    const int s0_beg = (desc.span0_k_beg > 0) ? desc.span0_k_beg : 0;
+    const int s0_end = (desc.span0_k_end < total_k) ? desc.span0_k_end : total_k;
+
+    const int64_t chunk_beg64 = static_cast<int64_t>(s0_beg) + static_cast<int64_t>(k_chunk_offset);
+    const int64_t chunk_end64 = chunk_beg64 + static_cast<int64_t>(k_chunk_len);
+    const int chunk_beg =
+        (chunk_beg64 < static_cast<int64_t>(s0_end)) ? static_cast<int>(chunk_beg64) : s0_end;
+    const int chunk_end =
+        (chunk_end64 < static_cast<int64_t>(s0_end)) ? static_cast<int>(chunk_end64) : s0_end;
+
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    const ContiguousKvLoader<80> kv_loader{
+        .k_base = k,
+        .v_base = v,
+        .k_row_stride = k_row_stride,
+        .v_row_stride = v_row_stride,
+        .kv_head_off = static_cast<size_t>(kv_head) * static_cast<size_t>(80),
+    };
+    const UnpadStoreEpilogue<80, 72> epilogue{
+        .out = out,
+        .out_row_stride = out_row_stride,
+    };
+    const size_t cta_idx = (static_cast<size_t>(blockIdx.y) * static_cast<size_t>(gridDim.x)) +
+                           static_cast<size_t>(blockIdx.x);
+    const KChunkStateIo<80> state_io{
+        .state_o = d_state_o,
+        .state_ml = d_state_ml,
+        .cta_idx = cta_idx,
+        .load_prev = (k_chunk_offset > 0),
+        .finalize_out = (k_chunk_finalize != 0),
+    };
+
+    fa2_prefill_execute_tile<80, 1, NoMask>(smem_raw, q, q_row_stride, q_tile_start, q_row_end, 0,
+                                            0, 0, q_head, 0, attn_scale, chunk_beg, chunk_end, 0, 0,
+                                            kv_loader, epilogue, NoMask{}, state_io);
+
+    warp::kernels::pdl_launch_dependents();
+}
+
 // 1-warp-per-head HD=256 fused Q/K prep:
 //   - Q heads read [q_h | gate_h] with q_in_head_stride and write contiguous [q_rows, n_head, 256]
 //   - K heads read/write contiguous [k_rows, n_kv, 256] (in-place safe)
@@ -596,8 +660,16 @@ template <int kHeadDim, int kMaxSpans>
         }
     }
     if constexpr (kHeadDim == 80) {
-        return warp::kernels::prepare_dynamic_smem(
-            fa2_nonpaged_kernel<80, kMaxSpans, false, 72, NoMask>, kSmem);
+        if (const warp_status_t st = warp::kernels::prepare_dynamic_smem(
+                fa2_nonpaged_kernel<80, kMaxSpans, false, 72, NoMask>, kSmem);
+            st != WARP_OK) {
+            return st;
+        }
+        if constexpr (kMaxSpans == 1) {
+            return warp::kernels::prepare_dynamic_smem(fa2_nonpaged_kchunk_hd80_unpad72_kernel,
+                                                       kSmem);
+        }
+        return WARP_OK;
     }
     if constexpr (kHeadDim == 256) {
         return warp::kernels::prepare_dynamic_smem(
@@ -888,6 +960,34 @@ warp_status_t attn_nonpaged_bf16(const AttnNonPagedParams& params, cudaStream_t 
          params.total_q != params.total_k ||
          (params.unpadded_head_dim != 0 && params.unpadded_head_dim != params.cfg.head_dim))) {
         return WARP_ERR_INVALID_ARG;
+    }
+
+    if (params.k_chunk_len < 0 || params.k_chunk_offset < 0 ||
+        (params.k_chunk_len == 0 && params.k_chunk_offset != 0)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (params.k_chunk_len > 0) {
+        if (params.cfg.head_dim != 80 || params.unpadded_head_dim != 72 ||
+            params.cfg.mask != AttnNonPagedMask::BidirectionalVarlen || params.gate != nullptr ||
+            eff_window_size != 0 || (params.k_chunk_len % kPrefillBc) != 0 ||
+            (params.k_chunk_offset % kPrefillBc) != 0 || params.d_kchunk_state_o == nullptr ||
+            params.d_kchunk_state_ml == nullptr || !is_aligned(params.d_kchunk_state_o, 16U) ||
+            !is_aligned(params.d_kchunk_state_ml, 16U)) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        using L80 = Fa2PrefillLayout<80>;
+        const dim3 grid(static_cast<uint32_t>(params.num_q_tiles),
+                        static_cast<uint32_t>(params.cfg.n_head));
+        const dim3 block(static_cast<uint32_t>(L80::kThreads));
+        const int group_size = params.cfg.n_head / params.cfg.n_kv;
+        const AttnNonPagedQTileDesc* const tiles_ptr =
+            params.d_tiles + static_cast<size_t>(params.tile_offset);
+        return warp::kernels::launch_pdl(
+            fa2_nonpaged_kchunk_hd80_unpad72_kernel, grid, block, L80::kTotalBytes, stream,
+            params.q, params.k, params.v, params.out, q_stride, k_stride, v_stride, out_stride,
+            params.total_q, params.total_k, group_size, params.cfg.attn_scale, tiles_ptr,
+            params.k_chunk_offset, params.k_chunk_len, params.k_chunk_finalize ? 1 : 0,
+            params.d_kchunk_state_o, params.d_kchunk_state_ml);
     }
 
     if (params.cfg.head_dim == kAttnSplitDHeadDim) {

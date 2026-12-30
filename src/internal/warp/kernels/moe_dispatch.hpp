@@ -359,6 +359,13 @@ struct MoeNvfp4DispatchParams {
                                                           __nv_bfloat16* out_bf16,
                                                           cudaStream_t stream) noexcept;
 
+// Executes align + active expert compute into params.scratch[lay.slot_out_bf16_offset] without
+// finalizing, allowing multi-batch prefill streaming to populate all disjoint (token, top_k) rows
+// across batches and run a single deterministic ascending-k moe_weighted_finalize_* at the end.
+[[nodiscard]] warp_status_t moe_nvfp4_dispatch_slots_bf16(const MoeNvfp4DispatchParams& params,
+                                                          __nv_bfloat16** slot_out_bf16_out,
+                                                          cudaStream_t stream) noexcept;
+
 #endif
 
 } // namespace warp::kernels

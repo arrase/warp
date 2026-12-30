@@ -24,11 +24,10 @@ use warp_server::{
     ReasoningEffortDto, ResponseFormatDto, ServerMetrics, ServerRuntimeConfig, StopSequences,
     StreamOptionsDto, SubmitParams, ToolChoiceDto, Usage, build_router, serve_with_shutdown,
 };
-use warp_tokenizer::TokenizerError;
-use warp_tokenizer::gemma4::{
-    ChatMessage, CompiledGrammar, ContentPart, Gemma4Template, ImageUrlPart, InputAudioPart,
-    MessageContent, RenderOptions, ResponseFormat, ToolChoice, ToolDefinition,
-    ToolFunctionDefinition,
+use warp_tokenizer::gemma4::{Gemma4Template, RenderOptions};
+use warp_tokenizer::{
+    ChatMessage, CompiledGrammar, ContentPart, ImageUrlPart, InputAudioPart, MessageContent,
+    ResponseFormat, TokenizerError, ToolChoice, ToolDefinition, ToolFunctionDefinition,
 };
 
 struct StubModel {
@@ -104,13 +103,27 @@ impl ModelHandle for StubModel {
         input: &PrepareInput,
         _is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedPrompt, TokenizerError> {
+        let enable_thinking =
+            input
+                .enable_thinking
+                .unwrap_or_else(|| match input.reasoning_effort {
+                    Some(
+                        ReasoningEffortDto::Low
+                        | ReasoningEffortDto::Medium
+                        | ReasoningEffortDto::High
+                        | ReasoningEffortDto::Xhigh,
+                    ) => true,
+                    Some(ReasoningEffortDto::None | ReasoningEffortDto::Off) => false,
+                    None => input.reasoning_budget_tokens.is_some_and(|b| b > 0),
+                });
+        let preserve_thinking = input.preserve_thinking.unwrap_or(false);
         if let Some(tpl) = &self.custom_template {
             let _ = tpl.render(
                 &input.messages,
                 input.tools.as_deref(),
                 RenderOptions {
-                    enable_thinking: input.enable_thinking,
-                    preserve_thinking: input.preserve_thinking,
+                    enable_thinking,
+                    preserve_thinking,
                 },
             )?;
         }
@@ -119,13 +132,15 @@ impl ModelHandle for StubModel {
         }
         Ok(PreparedPrompt {
             prompt_tokens: vec![2, 10, 11, 12],
+            enable_thinking,
+            reasoning_effort: input.reasoning_effort,
             prompt_opens_thought: false,
             image_spans: Vec::new(),
             audio_spans: Vec::new(),
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,
-                grammar_after_thought: input.enable_thinking,
+                grammar_after_thought: enable_thinking,
                 extra_logit_biases: Vec::new(),
             },
         })
@@ -218,6 +233,11 @@ impl MockBackend {
             encoder_borrow_time_us: 8_900,
             audio_clips_total: 3,
             audio_encode_time_us: 4_567,
+            gdn_snapshots_evacuated_total: 11,
+            gdn_snapshots_restored_total: 9,
+            gdn_snapshots_live: 4,
+            gdn_snapshots_evicted_total: 2,
+            gdn_snapshots_pinned_bytes: 268_435_456,
             ..Default::default()
         };
         Arc::new(Self {
@@ -822,6 +842,11 @@ async fn ops_answer_now_404_models_and_metrics_render_all_23_engine_fields() {
         "warp_engine_encoder_borrow_time_us_total 8900",
         "warp_engine_audio_clips_total 3",
         "warp_engine_audio_encode_time_us_total 4567",
+        "warp_engine_gdn_snapshots_evacuated_total 11",
+        "warp_engine_gdn_snapshots_restored_total 9",
+        "warp_engine_gdn_snapshots_live 4",
+        "warp_engine_gdn_snapshots_evicted_total 2",
+        "warp_engine_gdn_snapshots_pinned_bytes 268435456",
         "warp_model_residency{model=\"gemma4:12b-it-qat\"} 1",
         "warp_model_vram_kv_budget_bytes{model=\"gemma4:12b-it-qat\"} 2684354560",
         "warp_model_vram_gdn_bytes{model=\"gemma4:12b-it-qat\"} 0",
@@ -1731,9 +1756,13 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
         }
     );
 
-    // ReasoningEffortDto::to_raw.
+    // ReasoningEffortDto::to_raw and case-insensitive deserialization.
     assert_eq!(
         ReasoningEffortDto::None.to_raw(),
+        sys::WARP_REASONING_EFFORT_NONE
+    );
+    assert_eq!(
+        ReasoningEffortDto::Off.to_raw(),
         sys::WARP_REASONING_EFFORT_NONE
     );
     assert_eq!(
@@ -1748,6 +1777,19 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
         ReasoningEffortDto::High.to_raw(),
         sys::WARP_REASONING_EFFORT_HIGH
     );
+    assert_eq!(
+        ReasoningEffortDto::Xhigh.to_raw(),
+        sys::WARP_REASONING_EFFORT_XHIGH
+    );
+    assert_eq!(
+        serde_json::from_str::<ReasoningEffortDto>("\"XHIGH\"").unwrap(),
+        ReasoningEffortDto::Xhigh
+    );
+    assert_eq!(
+        serde_json::from_str::<ReasoningEffortDto>("\"Off\"").unwrap(),
+        ReasoningEffortDto::Off
+    );
+    assert!(serde_json::from_str::<ReasoningEffortDto>("\"ultra\"").is_err());
 
     // StopSequences::into_vec.
     assert_eq!(
@@ -2053,7 +2095,11 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
     assert!(r.resolved_enable_thinking());
     r.reasoning_effort = Some(ReasoningEffortDto::None);
     assert!(!r.resolved_enable_thinking());
+    r.reasoning_effort = Some(ReasoningEffortDto::Off);
+    assert!(!r.resolved_enable_thinking());
     r.reasoning_effort = Some(ReasoningEffortDto::High);
+    assert!(r.resolved_enable_thinking());
+    r.reasoning_effort = Some(ReasoningEffortDto::Xhigh);
     assert!(r.resolved_enable_thinking());
     r.chat_template_kwargs = Some(ChatTemplateKwargsDto {
         enable_thinking: Some(false),
@@ -2535,8 +2581,10 @@ fn loaded_model_and_state_cpu_helpers_from_synthetic_warp() {
         tool_choice: None,
         parallel_tool_calls: true,
         response_format: None,
-        enable_thinking: false,
-        preserve_thinking: false,
+        enable_thinking: Some(false),
+        preserve_thinking: Some(false),
+        reasoning_effort: None,
+        reasoning_budget_tokens: None,
     };
     let prepared = loaded.prepare_request(&input, &|| false).unwrap();
     assert!(!prepared.prompt_tokens.is_empty());

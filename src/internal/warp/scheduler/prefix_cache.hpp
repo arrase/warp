@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <optional>
 #include <span>
@@ -14,25 +15,23 @@
 
 namespace warp::scheduler {
 
-struct PrefixHash {
-    uint64_t lo = 0ULL;
-    uint64_t hi = 0ULL;
-
-    [[nodiscard]] bool operator==(const PrefixHash&) const noexcept = default;
-};
-
-struct PrefixHashHasher {
-    [[nodiscard]] size_t operator()(const PrefixHash& hash) const noexcept {
-        return static_cast<size_t>(hash.lo ^ (hash.hi * 0x9E3779B97F4A7C15ULL));
-    }
-};
-
 [[nodiscard]] PrefixHash hash_prefix_super_block(PrefixHash parent,
                                                  std::span<const int32_t> tokens) noexcept;
 
 [[nodiscard]] PrefixHash
 hash_prefix_super_block(PrefixHash parent, std::span<const int32_t> tokens, int32_t block_start,
                         std::span<const MediaSpanDesc> media_spans) noexcept;
+
+struct RecurrentSnapshotOps {
+    std::function<bool(PrefixHash)> has_snapshot;
+    std::function<void(PrefixHash)> on_evicted;
+};
+
+struct PublishedPrefixInfo {
+    PrefixHash hash{};
+    int published_tokens = 0;
+    bool valid = false;
+};
 
 struct PrefixCacheConfig {
     int swa_layers = 0;
@@ -42,6 +41,9 @@ struct PrefixCacheConfig {
     int global_block_tokens = 64;
     int swa_ring_capacity_tokens = 1536;
     bool enabled = true;
+    bool vision_is_causal = false;
+    bool require_recurrent_snapshot = false;
+    RecurrentSnapshotOps snapshot_ops{};
 };
 
 struct SequenceKvState {
@@ -56,6 +58,7 @@ struct SequenceKvState {
     std::vector<std::optional<PrefixHash>> pinned_global_super;
     std::vector<std::optional<PrefixHash>> pinned_swa_super;
 
+    std::optional<PrefixHash> matched_prefix_hash;
     uint64_t cow_reallocations = 0ULL;
 };
 
@@ -98,7 +101,7 @@ struct PrefixCacheStats {
 // Pure-CPU Dual-Group Hash-Block Intersection Prefix Cache for hybrid SWA + Global KV arenas.
 class PrefixCache {
   public:
-    PrefixCache(const PrefixCacheConfig& config, KvArena& swa_arena, KvArena& global_arena);
+    PrefixCache(const PrefixCacheConfig& config, KvArena* swa_arena, KvArena* global_arena);
     ~PrefixCache() noexcept;
 
     PrefixCache(const PrefixCache&) = delete;
@@ -139,9 +142,11 @@ class PrefixCache {
                                                int committed_kv_len) noexcept;
 
     // Publishes completed align_tokens-aligned Global & live-window SWA super-blocks.
+    // When out_published is non-null, records the highest confirmed/newly published super-block.
     [[nodiscard]] warp_status_t
     publish_prefix_blocks(SequenceKvState& seq, std::span<const int32_t> tokens, int published_upto,
-                          std::span<const MediaSpanDesc> media_spans = {});
+                          std::span<const MediaSpanDesc> media_spans = {},
+                          PublishedPrefixInfo* out_published = nullptr);
 
     // Releases all blocks owned by seq and unpins its cache references (moving unpinned to LRU).
     void release_sequence(SequenceKvState& seq);
@@ -177,8 +182,8 @@ class PrefixCache {
     [[nodiscard]] int align_tokens() const noexcept { return geometry_.align_tokens; }
     [[nodiscard]] int swa_ring_blocks() const noexcept { return geometry_.swa_ring_blocks; }
     [[nodiscard]] PrefixCacheStats stats() const noexcept;
-    [[nodiscard]] const KvArena& swa_arena() const noexcept { return swa_arena_; }
-    [[nodiscard]] const KvArena& global_arena() const noexcept { return global_arena_; }
+    [[nodiscard]] const KvArena* swa_arena() const noexcept { return swa_arena_; }
+    [[nodiscard]] const KvArena* global_arena() const noexcept { return global_arena_; }
 
   private:
     friend struct PrefixCacheOps;
@@ -195,8 +200,8 @@ class PrefixCache {
     using GroupMap = std::unordered_map<PrefixHash, BlockGroupEntry, PrefixHashHasher>;
 
     PrefixCacheConfig config_{};
-    KvArena& swa_arena_;
-    KvArena& global_arena_;
+    KvArena* swa_arena_ = nullptr;
+    KvArena* global_arena_ = nullptr;
     PrefixCacheGeometry geometry_{};
 
     GroupMap global_map_;

@@ -30,6 +30,11 @@ from warp_bench.bench_serve import (
     GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
     GEMMA4_26B_MODEL_ID,
     PPLX_DECIDER_MODEL_ID,
+    QWEN4_35B_ACTIVE_WEIGHT_BYTES,
+    QWEN4_35B_MODEL_ID,
+    QWEN4_35B_QSA_INDEXER_BUDGET,
+    QWEN4_35B_QSA_INDEXER_K_BYTES_PER_TOKEN,
+    QWEN4_35B_QSA_KV_BYTES_PER_TOKEN,
     ServeBenchConfig,
     _MbuQuery,
     _resolve_active_weight_bytes,
@@ -44,6 +49,7 @@ from warp_bench.bench_serve import (
     calibrate_cold_word_budget,
     collect_batch_decode_itl_ms,
     compute_batch_decode_tok_s,
+    compute_gdn_cache_metrics_delta,
     compute_phase16_metrics_delta,
     compute_pipe_b_metrics_delta,
     compute_stats,
@@ -58,6 +64,8 @@ from warp_bench.bench_serve import (
     make_deterministic_wav_base64,
     make_deterministic_wav_bytes,
     make_prose_corpus_prompt,
+    merge_gdn_cache_extras,
+    parse_gdn_cache_metrics,
     parse_l3_case_filter,
     parse_phase16_metrics,
     parse_pipe_b_metrics,
@@ -146,6 +154,8 @@ class _MockSseServer:
     encoder_borrow_us_per_req: int = 0
     vram_vision_bytes: int = 0
     pinned_vision_bytes: int = 0
+    vision_images_per_req: int = 1
+    vision_images_total: int = 0
     vision_encode_us_total: int = 0
     audio_encode_us_total: int = 0
     audio_clips_total: int = 0
@@ -180,6 +190,17 @@ class _MockSseServer:
     green_ctx_active: int = 0
     green_ctx_p0_sms: int = 0
     green_ctx_backfill_sms: int = 0
+    expose_gdn_cache_metrics: bool = False
+    gdn_evacuated_per_req: int = 0
+    gdn_restored_per_req: int = 0
+    gdn_evicted_per_req: int = 0
+    gdn_evacuated_total: int = 0
+    gdn_restored_total: int = 0
+    gdn_live: int = 0
+    gdn_evicted_total: int = 0
+    gdn_pinned_bytes: int = 0
+    vram_gdn_bytes: int = 0
+    host_ple_bytes: int = 0
     vram_audio_bytes: int = 0
     pinned_audio_bytes: int = 0
     chat_chunks_emitted: int = 0
@@ -356,6 +377,7 @@ class _MockSseServer:
                     f'warp_model_has_vision{{model="{primary_id}"}} {self.model_has_vision}',
                     f'warp_model_vram_vision_bytes{{model="{primary_id}"}} {self.vram_vision_bytes}',
                     f'warp_model_pinned_vision_bytes{{model="{primary_id}"}} {self.pinned_vision_bytes}',
+                    f"warp_engine_vision_images_total {self.vision_images_total}",
                     f"warp_engine_vision_encode_time_us_total {self.vision_encode_us_total}",
                     f"warp_engine_encoder_borrow_count {self.encoder_borrow_total}",
                     f"warp_engine_encoder_borrow_time_us_total {self.encoder_borrow_us_total}",
@@ -387,6 +409,19 @@ class _MockSseServer:
                     f'warp_model_pinned_audio_bytes{{model="{primary_id}"}} {self.pinned_audio_bytes}',
                 ]
             )
+        if self.expose_gdn_cache_metrics:
+            primary_id = self.model_ids[0] if self.model_ids else QWEN4_35B_MODEL_ID
+            prom_lines.extend(
+                [
+                    f"warp_engine_gdn_snapshots_evacuated_total {self.gdn_evacuated_total}",
+                    f"warp_engine_gdn_snapshots_restored_total {self.gdn_restored_total}",
+                    f"warp_engine_gdn_snapshots_live {self.gdn_live}",
+                    f"warp_engine_gdn_snapshots_evicted_total {self.gdn_evicted_total}",
+                    f"warp_engine_gdn_snapshots_pinned_bytes {self.gdn_pinned_bytes}",
+                    f'warp_model_vram_gdn_bytes{{model="{primary_id}"}} {self.vram_gdn_bytes}',
+                    f'warp_model_host_ple_bytes{{model="{primary_id}"}} {self.host_ple_bytes}',
+                ]
+            )
         prom = ("\n".join(prom_lines) + "\n").encode()
         await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
 
@@ -413,6 +448,7 @@ class _MockSseServer:
             if isinstance(content, list) and any(
                 isinstance(part, dict) and part.get("type") == "image_url" for part in content
             ):
+                self.vision_images_total += self.vision_images_per_req
                 self.vision_encode_us_total += self.vision_encode_us_per_req
                 self.encoder_borrow_total += self.encoder_borrow_per_req
                 self.encoder_borrow_us_total += self.encoder_borrow_us_per_req
@@ -421,6 +457,10 @@ class _MockSseServer:
             ):
                 self.audio_clips_total += 1
                 self.audio_encode_us_total += self.audio_encode_us_per_req
+        if self.expose_gdn_cache_metrics:
+            self.gdn_evacuated_total += self.gdn_evacuated_per_req
+            self.gdn_restored_total += self.gdn_restored_per_req
+            self.gdn_evicted_total += self.gdn_evicted_per_req
         await self._send_sse_response(writer, payload)
 
     async def _handle_classify_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
@@ -3869,3 +3909,432 @@ def test_bench_serve_embgemma2_coexist_routing_and_l3_vs_l2_overhead() -> None:
         "l3_embed_trimodal_ms",
     ):
         assert expected_id in md
+
+
+def test_bench_serve_qwen4_cli_flags_forwarding_and_case_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    qwen_file = tmp_path / "qwen4.warp"
+    emb_file = tmp_path / "emb.warp"
+    warp_bin = tmp_path / "warp"
+    parsed = bench_serve.build_parser().parse_args(
+        [
+            "--warp-bin",
+            str(warp_bin),
+            "--model-path",
+            str(qwen_file),
+            "--extra-model-path",
+            str(emb_file),
+            "--model",
+            QWEN4_35B_MODEL_ID,
+            "--kv-codec",
+            "nvfp4_fwht256",
+            "--ple-placement",
+            "host_ram",
+        ]
+    )
+    assert parsed.kv_codec == "nvfp4_fwht256"
+    assert parsed.ple_placement == "host_ram"
+
+    with pytest.raises(ValueError, match="unsupported --kv-codec"):
+        _validate_serve_flags(ServeBenchConfig(url="http://127.0.0.1:8080", kv_codec="invalid"))
+    with pytest.raises(ValueError, match="unsupported --ple-placement"):
+        _validate_serve_flags(ServeBenchConfig(url="http://127.0.0.1:8080", ple_placement="disk"))
+    with pytest.raises(ValueError, match="requires --extra-model-path"):
+        _validate_serve_flags(
+            ServeBenchConfig(
+                warp_bin=warp_bin,
+                model_path=qwen_file,
+                cases=("coexist_qwen4_65k_vit_embgemma2",),
+            )
+        )
+
+    assert default_l3_cases(QWEN4_35B_MODEL_ID, include_vision=False) == (
+        "ttft",
+        "tg_b1",
+        "prefix_cached",
+        "tools_xml_sse",
+    )
+    assert default_l3_cases(QWEN4_35B_MODEL_ID, include_vision=True) == (
+        "ttft",
+        "tg_b1",
+        "prefix_cached",
+        "tools_xml_sse",
+        "vision_4096",
+    )
+    assert default_l3_cases(QWEN4_35B_MODEL_ID, has_extra_models=True, include_vision=True) == (
+        "ttft",
+        "tg_b1",
+        "prefix_cached",
+        "tools_xml_sse",
+        "vision_4096",
+        "coexist_qwen4_65k_vit_embgemma2",
+    )
+    assert parse_l3_case_filter("vision_4096,ttft", model_id=QWEN4_35B_MODEL_ID) == ("ttft", "vision_4096")
+    with pytest.raises(ValueError, match="unsupported --cases entry"):
+        parse_l3_case_filter("pp512", model_id=QWEN4_35B_MODEL_ID)
+
+    spawned_cmds: list[list[str]] = []
+
+    class _DummyPopen:
+        pid = 12345
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> Any:
+        spawned_cmds.append(cmd)
+        return _DummyPopen()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    with (tmp_path / "stderr.log").open("wb+") as err_f:
+        cfg = ServeBenchConfig(
+            warp_bin=warp_bin,
+            model_path=qwen_file,
+            extra_model_paths=(emb_file,),
+            kv_codec="int8",
+            ple_placement="nvme_iouring",
+            speculative="disabled",
+        )
+        _, url = bench_serve._launch_warp_server(cfg, stderr_file=err_f)
+    assert url == "http://127.0.0.1:8080"
+    assert len(spawned_cmds) == 1
+    cmd = spawned_cmds[0]
+    assert cmd[cmd.index("--kv-codec") + 1] == "int8"
+    assert cmd[cmd.index("--ple-placement") + 1] == "nvme_iouring"
+    assert cmd[cmd.index("--speculative") + 1] == "disabled"
+    assert str(emb_file.resolve()) in cmd
+
+
+def test_bench_serve_qwen4_gdn_cache_metrics_parsing() -> None:
+    snap_before = parse_gdn_cache_metrics(
+        "warp_engine_gdn_snapshots_evacuated_total 2\n"
+        "warp_engine_gdn_snapshots_restored_total 1\n"
+        "warp_engine_gdn_snapshots_live 3\n"
+        "warp_engine_gdn_snapshots_evicted_total 0\n"
+        "warp_engine_gdn_snapshots_pinned_bytes 197591040\n",
+        model_id=QWEN4_35B_MODEL_ID,
+    )
+    snap_after = parse_gdn_cache_metrics(
+        "warp_engine_gdn_snapshots_evacuated_total 5\n"
+        "warp_engine_gdn_snapshots_restored_total 4\n"
+        "warp_engine_gdn_snapshots_live 4\n"
+        "warp_engine_gdn_snapshots_evicted_total 1\n"
+        "warp_engine_gdn_snapshots_pinned_bytes 263454720\n"
+        f'warp_model_vram_gdn_bytes{{model="{QWEN4_35B_MODEL_ID}"}} 335544320\n'
+        f'warp_model_host_ple_bytes{{model="{QWEN4_35B_MODEL_ID}"}} 11703119872\n',
+        model_id=QWEN4_35B_MODEL_ID,
+    )
+    gdn_delta = compute_gdn_cache_metrics_delta(snap_before, snap_after)
+    merged = merge_gdn_cache_extras(None, gdn_delta)
+    assert merged["gdn_snapshots_evacuated"] == 3
+    assert merged["gdn_snapshots_restored"] == 3
+    assert merged["gdn_snapshots_live"] == 4
+    assert merged["gdn_snapshots_evicted"] == 1
+    assert merged["gdn_snapshots_pinned_bytes"] == 263454720
+    assert merged["vram_gdn_mib"] == pytest.approx(320.0)
+    assert merged["host_ple_mib"] == pytest.approx(11703119872 / (1024.0**2))
+
+
+def test_bench_serve_qwen4_all_l3_cases_and_gdn_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bench_serve, "_QWEN4_COEXIST_PROBE_INTERVAL_S", 0.01)
+
+    async def run_all() -> tuple[dict[str, Any], _MockSseServer]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.04,
+            embed_delay_s=0.0,
+            model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+            expose_phase16_metrics=True,
+            moe_gpu_us_per_req=1200,
+            moe_cpu_us_per_req=400,
+            moe_cold_per_req=3,
+            vram_moe_bytes=8 * 1024 * 1024 * 1024,
+            moe_hot_experts=100,
+            moe_total_experts=256,
+            expose_vision_metrics=True,
+            model_has_vision=1,
+            vision_encode_us_per_req=25000,
+            encoder_borrow_per_req=1,
+            encoder_borrow_us_per_req=800,
+            vram_vision_bytes=893_142_496,
+            expose_pipe_b_metrics=True,
+            pipe_a_preempt_yields_per_embed=2,
+            green_ctx_active=0,
+            expose_gdn_cache_metrics=True,
+            gdn_evacuated_per_req=1,
+            gdn_restored_per_req=1,
+            gdn_evicted_per_req=0,
+            gdn_live=2,
+            gdn_pinned_bytes=131_727_360,
+            vram_gdn_bytes=335_544_320,
+            host_ple_bytes=11_703_119_872,
+        )
+        url = await server.start()
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                model_id=QWEN4_35B_MODEL_ID,
+                coexist_model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                warmup=0,
+                passes=2,
+                max_tokens=8,
+                no_probe=True,
+                no_nvml=True,
+            )
+            doc, _ = await run_l3_bench_async(config)
+            return doc, server
+        finally:
+            await server.stop()
+
+    doc, server = asyncio.run(run_all())
+    assert is_schema_v1(doc)
+    assert doc["model_id"] == QWEN4_35B_MODEL_ID
+    assert [c["id"] for c in doc["cases"]] == [
+        "l3_qwen4_ttft_p50_ms",
+        "l3_qwen4_tg_b1_tok_s",
+        "l3_qwen4_prefix_cached_ttft_ms",
+        "l3_qwen4_tools_xml_sse_ms",
+        "l3_qwen4_vision_4096_ttft_ms",
+        "l3_coexist_qwen4_65k_vit_embgemma2_ms",
+    ]
+    by_id = {c["id"]: c for c in doc["cases"]}
+
+    # Verify all 5 GDN/PLE Prefix Cache metrics are captured on every Qwen4 L3 case.
+    for case in doc["cases"]:
+        extras = case["extras"]
+        for key in (
+            "gdn_snapshots_evacuated",
+            "gdn_snapshots_restored",
+            "gdn_snapshots_live",
+            "gdn_snapshots_evicted",
+            "gdn_snapshots_pinned_bytes",
+        ):
+            assert key in extras
+        assert extras["gdn_snapshots_live"] == 2
+        assert extras["gdn_snapshots_pinned_bytes"] == 131_727_360
+
+    assert by_id["l3_qwen4_prefix_cached_ttft_ms"]["extras"]["gdn_snapshots_restored"] == 2
+    assert by_id["l3_qwen4_vision_4096_ttft_ms"]["extras"]["patches"] == 4096
+
+    coexist = by_id["l3_coexist_qwen4_65k_vit_embgemma2_ms"]
+    assert coexist["sla_limit"] == 2.5
+    assert coexist["extras"]["patches"] == 65536
+    assert coexist["extras"]["image_size"] == 4096
+    assert coexist["extras"]["pipe_a_preempt_yields"] == 4
+    assert coexist["extras"]["embed_graph_launches"] == 2
+    assert coexist["extras"]["qwen4_vit_overlapping_probes"] == 2
+    assert coexist["extras"]["qwen4_vit_vision_images"] == 1
+
+    # Inspect decoded PNG IHDR dimensions sent for vision_4096 (1024x1024) and 65K coexist (4096x4096).
+    image_dims: set[tuple[int, int]] = set()
+    for req in server.requests_received:
+        content = req["messages"][0]["content"]
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if part.get("type") == "image_url":
+                b64 = part["image_url"]["url"].split(",", 1)[1]
+                raw_png = base64.b64decode(b64)
+                w, h = struct.unpack(">II", raw_png[16:24])
+                image_dims.add((w, h))
+    assert image_dims == {(1024, 1024), (4096, 4096)}
+    assert all(r["model"] == EMBEDDING_GEMMA2_MODEL_ID for r in server.embed_requests_received)
+
+    # Normalize nondeterministic mock HTTP wall-clock latency before self-comparing so busy
+    # CI runners never flake on the 2.5 ms real-hardware SLA gate.
+    assert coexist["p95"] > 0.0
+    deterministic_doc = copy.deepcopy(doc)
+    for case in deterministic_doc["cases"]:
+        if case["id"] == "l3_coexist_qwen4_65k_vit_embgemma2_ms":
+            case["p50"] = 1.0
+            case["p95"] = 1.5
+    report, violations = compare_runs(deterministic_doc, copy.deepcopy(deterministic_doc))
+    assert not violations
+    assert "Result: PASS (6 case(s))" in report
+
+
+def test_bench_serve_qwen4_overhead_gate_and_fallback_mbu() -> None:
+    # 1. Overhead gate enforces L3_DECODE_OVERHEAD_LIMIT_PCT (< 2.0%) on l3_qwen4_tg_b1_tok_s.
+    l2_doc = {
+        "cases": [
+            {
+                "id": "l2_tg128_b1_prose_tok_s",
+                "metric": "decode_throughput",
+                "unit": "tok/s",
+                "direction": "higher_is_better",
+                "p50": 100.0,
+            },
+            {
+                "id": "l2_pp4096_cached_ttft_ms",
+                "metric": "ttft_cached",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 45.0,
+            },
+        ]
+    }
+    good_l3 = {
+        "cases": [
+            {
+                "id": "l3_qwen4_tg_b1_tok_s",
+                "metric": "decode_throughput",
+                "unit": "tok/s",
+                "direction": "higher_is_better",
+                "p50": 98.5,
+            },
+            {
+                "id": "l3_qwen4_prefix_cached_ttft_ms",
+                "metric": "ttft_cached",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 46.0,
+            },
+        ]
+    }
+    ok_md, ok_violations = render_l3_vs_l2_overhead(l2_doc, good_l3)
+    assert not ok_violations
+    assert "l3_qwen4_tg_b1_tok_s" in ok_md
+    assert "| PASS |" in ok_md
+
+    bad_l3 = {
+        "cases": [
+            {
+                "id": "l3_qwen4_tg_b1_tok_s",
+                "metric": "decode_throughput",
+                "unit": "tok/s",
+                "direction": "higher_is_better",
+                "p50": 97.5,
+            },
+        ]
+    }
+    bad_md, bad_violations = render_l3_vs_l2_overhead(l2_doc, bad_l3)
+    assert len(bad_violations) == 1
+    assert "l3_qwen4_tg_b1_tok_s" in bad_violations[0]
+    assert "| FAIL |" in bad_md
+
+    # 2. Fallback MBU uses QWEN4_35B_ACTIVE_WEIGHT_BYTES and QSA indexer_budget=2048 + compressed indexer K.
+    ctx_qwen4 = _make_mbu_test_ctx(model_id=QWEN4_35B_MODEL_ID, gddr7_bw_gbs=448.0)
+    assert _resolve_active_weight_bytes(ctx_qwen4, "") == QWEN4_35B_ACTIVE_WEIGHT_BYTES
+
+    short_ctx = 512
+    assert _resolve_kv_bytes_per_seq(QWEN4_35B_MODEL_ID, short_ctx) == (
+        short_ctx * QWEN4_35B_QSA_KV_BYTES_PER_TOKEN + short_ctx * QWEN4_35B_QSA_INDEXER_K_BYTES_PER_TOKEN
+    )
+    long_ctx = 32_768
+    assert _resolve_kv_bytes_per_seq(QWEN4_35B_MODEL_ID, long_ctx) == (
+        QWEN4_35B_QSA_INDEXER_BUDGET * QWEN4_35B_QSA_KV_BYTES_PER_TOKEN
+        + long_ctx * QWEN4_35B_QSA_INDEXER_K_BYTES_PER_TOKEN
+    )
+
+    mbu = _resolve_case_mbu(
+        ctx_qwen4,
+        _MbuQuery(l2_case_id="l2_tg512_b1_tok_s", tok_s_p50=110.0, batch_size=1, prompt_tokens=128, gen_tokens=128),
+        "",
+    )
+    assert mbu is not None
+    expected_bytes = QWEN4_35B_ACTIVE_WEIGHT_BYTES + _resolve_kv_bytes_per_seq(QWEN4_35B_MODEL_ID, 192)
+    assert mbu == pytest.approx(((110.0 * expected_bytes) / (448.0 * 1e9)) * 100.0)
+
+
+def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bench_serve, "_QWEN4_COEXIST_ENTRY_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(bench_serve, "_QWEN4_COEXIST_ENTRY_POLL_S", 0.005)
+    monkeypatch.setattr(bench_serve, "_QWEN4_COEXIST_PROBE_INTERVAL_S", 0.005)
+
+    def run_coexist(server: _MockSseServer, *, passes: int = 2) -> dict[str, Any]:
+        async def _run() -> dict[str, Any]:
+            url = await server.start()
+            try:
+                config = ServeBenchConfig(
+                    url=url,
+                    model_id=QWEN4_35B_MODEL_ID,
+                    coexist_model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                    cases=("coexist_qwen4_65k_vit_embgemma2",),
+                    warmup=0,
+                    passes=passes,
+                    max_tokens=8,
+                    no_probe=True,
+                    no_nvml=True,
+                )
+                doc, _ = await run_l3_bench_async(config)
+                return doc
+            finally:
+                await server.stop()
+
+        return asyncio.run(_run())
+
+    # 1. Green Contexts active (green_ctx_active=1): waits entry timeout and succeeds with 0 preemption yields.
+    green_server = _MockSseServer(
+        chunked=True,
+        delay_per_token_s=0.04,
+        embed_delay_s=0.0,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_vision_metrics=True,
+        model_has_vision=1,
+        expose_pipe_b_metrics=True,
+        pipe_a_preempt_yields_per_embed=0,
+        green_ctx_active=1,
+        expose_gdn_cache_metrics=True,
+    )
+    green_doc = run_coexist(green_server, passes=5)
+    coexist_case = green_doc["cases"][0]
+    assert coexist_case["extras"]["qwen4_vit_overlapping_probes"] >= 1
+    assert coexist_case["extras"]["qwen4_vit_vision_images"] == 1
+    assert coexist_case["extras"]["green_ctx_active"] == 1
+
+    # 2. Negative red controls:
+    # (a) Background QwenViT HTTP 500 error fails loudly.
+    err_server = _MockSseServer(
+        chunked=True,
+        chat_status_code=500,
+        embed_delay_s=0.0,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_vision_metrics=True,
+        model_has_vision=1,
+        expose_pipe_b_metrics=True,
+    )
+    with pytest.raises(sse_client.HttpStatusError):
+        run_coexist(err_server)
+
+    # (b) QwenViT completes instantly before any measured probe overlaps -> fails loudly.
+    instant_server = _MockSseServer(
+        chunked=False,
+        delay_per_token_s=0.0,
+        embed_delay_s=0.005,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_vision_metrics=True,
+        model_has_vision=1,
+        expose_pipe_b_metrics=True,
+        pipe_a_preempt_yields_per_embed=1,
+    )
+    with pytest.raises(RuntimeError, match="zero /v1/embeddings probes overlapped"):
+        run_coexist(instant_server)
+
+    # (c) warp_engine_vision_images_total does not increment -> fails loudly.
+    no_vision_server = _MockSseServer(
+        chunked=True,
+        delay_per_token_s=0.04,
+        embed_delay_s=0.0,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_vision_metrics=True,
+        model_has_vision=1,
+        vision_images_per_req=0,
+        expose_pipe_b_metrics=True,
+        pipe_a_preempt_yields_per_embed=1,
+    )
+    with pytest.raises(RuntimeError, match="warp_engine_vision_images_total did not increment"):
+        run_coexist(no_vision_server)
+
+    # (d) Cooperative preemption mode (green_ctx_active=0) with zero yields -> fails loudly.
+    no_yield_server = _MockSseServer(
+        chunked=True,
+        delay_per_token_s=0.04,
+        embed_delay_s=0.0,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_vision_metrics=True,
+        model_has_vision=1,
+        expose_pipe_b_metrics=True,
+        pipe_a_preempt_yields_per_embed=0,
+        green_ctx_active=0,
+    )
+    with pytest.raises(RuntimeError, match="zero Pipeline A preemption yields"):
+        run_coexist(no_yield_server)
