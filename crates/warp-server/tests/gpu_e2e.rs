@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
-use warp_ffi::{AudioMode, VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
+use warp_ffi::{
+    AudioMode, PlePlacement, VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys,
+};
 use warp_security::SecurityConfig;
 use warp_server::{AppState, ModelLoadSpec, ServerRuntimeConfig, WarpRuntime, serve_with_shutdown};
 
@@ -58,6 +60,8 @@ impl LiveServer {
             moe_vram_budget_bytes: 0,
             vision_mode,
             audio_mode: AudioMode::Auto,
+            kv_codec: sys::WARP_KV_CODEC_AUTO,
+            ple_placement: PlePlacement::Auto,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(
@@ -1086,6 +1090,8 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
             audio_mode: AudioMode::Auto,
+            kv_codec: sys::WARP_KV_CODEC_AUTO,
+            ple_placement: PlePlacement::Auto,
         },
         ModelLoadSpec {
             path: classify_path,
@@ -1097,6 +1103,8 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
             audio_mode: AudioMode::Auto,
+            kv_codec: sys::WARP_KV_CODEC_AUTO,
+            ple_placement: PlePlacement::Auto,
         },
     ];
     let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
@@ -1899,6 +1907,8 @@ async fn gpu_e2e_11_trimodal_embeddings_mrl_base64_golden_and_red_controls() {
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
             audio_mode: AudioMode::Auto,
+            kv_codec: sys::WARP_KV_CODEC_AUTO,
+            ple_placement: PlePlacement::Auto,
         }],
         sys::WARP_ENGINE_FLAG_NONE,
         16,
@@ -2115,6 +2125,8 @@ async fn gpu_e2e_12_rerank_dense_cross_encoder_hybrid_and_gate_e3_ablation() {
                 moe_vram_budget_bytes: 0,
                 vision_mode: VisionMode::Auto,
                 audio_mode: AudioMode::Auto,
+                kv_codec: sys::WARP_KV_CODEC_AUTO,
+                ple_placement: PlePlacement::Auto,
             },
             ModelLoadSpec {
                 path: classify_path,
@@ -2126,6 +2138,8 @@ async fn gpu_e2e_12_rerank_dense_cross_encoder_hybrid_and_gate_e3_ablation() {
                 moe_vram_budget_bytes: 0,
                 vision_mode: VisionMode::Auto,
                 audio_mode: AudioMode::Auto,
+                kv_codec: sys::WARP_KV_CODEC_AUTO,
+                ple_placement: PlePlacement::Auto,
             },
         ],
         sys::WARP_ENGINE_FLAG_NONE,
@@ -2430,6 +2444,8 @@ async fn run_dual_pipeline_saturation_test(chat_path: PathBuf, label: &str) {
                 moe_vram_budget_bytes: 0,
                 vision_mode: VisionMode::Disabled,
                 audio_mode: AudioMode::Disabled,
+                kv_codec: sys::WARP_KV_CODEC_AUTO,
+                ple_placement: PlePlacement::Auto,
             },
             ModelLoadSpec {
                 path: embed_path,
@@ -2441,6 +2457,8 @@ async fn run_dual_pipeline_saturation_test(chat_path: PathBuf, label: &str) {
                 moe_vram_budget_bytes: 0,
                 vision_mode: VisionMode::Auto,
                 audio_mode: AudioMode::Auto,
+                kv_codec: sys::WARP_KV_CODEC_AUTO,
+                ple_placement: PlePlacement::Auto,
             },
         ],
         sys::WARP_ENGINE_FLAG_ENABLE_GREEN_CTX,

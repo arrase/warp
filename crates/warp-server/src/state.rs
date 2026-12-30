@@ -9,32 +9,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Semaphore, mpsc};
 use warp_ffi::{
     AudioMode, EmbedMediaItemWriteSpec, EventItem, EventReactor, LlgMatcherGuard,
-    MediaItemWriteSpec, MediaKind, ModelLoadError, OutputSlabGuard, RequestCancelGuard,
-    StagingLease, VisionMode, WarpEngine, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline,
-    WarpRequest, sys,
+    MediaItemWriteSpec, MediaKind, ModelLoadError, OutputSlabGuard, PlePlacement,
+    RequestCancelGuard, StagingLease, VisionMode, WarpEngine, WarpError, WarpFormatFile,
+    WarpModelConfig, WarpPipeline, WarpRequest, sys,
 };
 use warp_media_audio::{
     AudioOutputKind, AudioProfile, DEFAULT_AUDIO_SEQ_LENGTH, DEFAULT_MAX_SAMPLES_16K,
     MAX_CHAT_SAMPLES_16K, MEL_BINS, MEL_FFT_LENGTH, MEL_FRAME_LENGTH, MEL_HOP_LENGTH,
     PCM16K_SAMPLES_PER_TOKEN, ProcessedAudio, TARGET_SAMPLE_RATE,
 };
-use warp_media_image::{AlphaPolicy, ImageProfile, ProcessedImage, ResizePolicy};
+use warp_media_image::{AlphaPolicy, ImageProfile, ProcessedImage, Qwen4Profile, ResizePolicy};
 use warp_media_pool::MediaPool;
+use warp_parsers::ChatStreamParser;
+use warp_parsers::gemma4::{Gemma4ParserConfig, Gemma4StreamParser};
+use warp_parsers::qwen4::{Qwen4ParserConfig, Qwen4StreamParser, build_tool_param_schemas};
 use warp_security::ApiError;
 use warp_tokenizer::gemma4::{
-    ChatMessage, CompiledGrammar, EmbeddingGemma2Encoder, Gemma4GrammarCompiler, Gemma4Template,
-    Gemma4Tokenizer, MediaTokenSpan, RenderOptions, RenderedPrompt, ResponseFormat, ToolChoice,
-    ToolDefinition, prompt_tokens_open_thought,
+    self as gemma4_tok, EmbeddingGemma2Encoder, Gemma4GrammarCompiler, Gemma4Template,
+    Gemma4Tokenizer, RenderOptions,
+};
+use warp_tokenizer::qwen4::{
+    self as qwen4_tok, Qwen4ChatEncoder, Qwen4GrammarCompiler, Qwen4ReasoningEffort,
+    Qwen4RenderOptions, Qwen4Tokenizer,
 };
 use warp_tokenizer::qwen35::{DEFAULT_MAX_LENGTH, DeciderEncoder};
-use warp_tokenizer::{TokenizerError, TokenizerPool};
+use warp_tokenizer::{
+    ChatMessage, CompiledGrammar, MediaTokenSpan, RenderedPrompt, ResponseFormat, TokenizerError,
+    TokenizerPool, ToolChoice, ToolDefinition,
+};
 
 use crate::config::ServerRuntimeConfig;
+use crate::dto::ReasoningEffortDto;
 use crate::metrics::ServerMetrics;
 use crate::routes::embeddings::EmbedCoalescer;
 
 const MODELS_QUERY_CAPACITY: u32 = 16;
 const DEFAULT_HIDDEN_SIZE: u32 = 2816;
+const DEFAULT_QWEN4_HIDDEN_SIZE: u32 = 2048;
+const DEFAULT_GEMMA4_TOP_K: i32 = 64;
+const DEFAULT_QWEN4_TOP_K: i32 = 20;
 const DEFAULT_EMBED_HIDDEN_SIZE: u32 = 512;
 const DEFAULT_EMBED_DIM: u32 = 768;
 const DEFAULT_EMBED_MAX_BATCH: u32 = 64;
@@ -44,6 +57,7 @@ const MIN_PIPE_B_CONCURRENCY: usize = 64;
 const WARP_ARCH_GEMMA4_UNIFIED: u32 = 1;
 const WARP_ARCH_GEMMA4: u32 = 2;
 const WARP_ARCH_QWEN3_5: u32 = 3;
+const WARP_ARCH_QWEN4EXP: u32 = 4;
 const WARP_ARCH_EMBEDDING_GEMMA2: u32 = 5;
 
 #[derive(Debug, Clone)]
@@ -53,10 +67,12 @@ pub struct ModelLoadSpec {
     pub max_batch: u32,
     pub max_context_tokens: u32,
     pub flags: u32,
+    pub kv_codec: sys::warp_kv_codec_t,
     pub speculative: sys::warp_speculative_mode_t,
     pub moe_vram_budget_bytes: u64,
     pub vision_mode: VisionMode,
     pub audio_mode: AudioMode,
+    pub ple_placement: PlePlacement,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,12 +116,16 @@ pub struct PrepareInput {
     pub tool_choice: Option<ToolChoice>,
     pub parallel_tool_calls: bool,
     pub response_format: Option<ResponseFormat>,
-    pub enable_thinking: bool,
-    pub preserve_thinking: bool,
+    pub enable_thinking: Option<bool>,
+    pub preserve_thinking: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffortDto>,
+    pub reasoning_budget_tokens: Option<i32>,
 }
 
 pub struct PreparedPrompt {
     pub prompt_tokens: Vec<i32>,
+    pub enable_thinking: bool,
+    pub reasoning_effort: Option<ReasoningEffortDto>,
     pub prompt_opens_thought: bool,
     pub image_spans: Vec<MediaTokenSpan>,
     pub audio_spans: Vec<MediaTokenSpan>,
@@ -417,6 +437,21 @@ pub trait ModelHandle: Send + Sync + 'static {
     }
     fn hidden_size(&self) -> u32 {
         DEFAULT_HIDDEN_SIZE
+    }
+    fn media_embed_arena_bytes(&self) -> usize {
+        crate::media::MEDIA_EMBED_ARENA_VA_BYTES
+    }
+    fn create_stream_parser(
+        &self,
+        prompt_opens_thought: bool,
+        tools_enabled: bool,
+        tools: Option<&[ToolDefinition]>,
+    ) -> ChatStreamParser {
+        let _ = tools;
+        ChatStreamParser::Gemma4(Gemma4StreamParser::new(Gemma4ParserConfig {
+            prompt_opens_thought,
+            tools_enabled,
+        }))
     }
     fn prepare_request(
         &self,
@@ -839,6 +874,7 @@ impl LoadedEmbedModel {
 #[derive(Clone)]
 pub enum LoadedModelKind {
     Chat(Arc<LoadedChatModel>),
+    Qwen4(Arc<LoadedQwen4Model>),
     Classify(Arc<LoadedClassifyModel>),
     Embed(Arc<LoadedEmbedModel>),
 }
@@ -847,6 +883,7 @@ impl LoadedModelKind {
     pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
         match self {
             Self::Chat(m) => m.update_limits(max_context_tokens, max_batch),
+            Self::Qwen4(m) => m.update_limits(max_context_tokens, max_batch),
             Self::Classify(m) => m.update_limits(max_context_tokens, max_batch),
             Self::Embed(m) => m.update_limits(max_context_tokens, max_batch),
         }
@@ -855,6 +892,7 @@ impl LoadedModelKind {
     pub fn update_vision_mode(&self, vision_mode: u32) {
         match self {
             Self::Chat(m) => m.update_vision_mode(vision_mode),
+            Self::Qwen4(m) => m.update_vision_mode(vision_mode),
             Self::Classify(_) => {}
             Self::Embed(m) => m.update_media_modes(vision_mode, m.audio_mode()),
         }
@@ -866,6 +904,7 @@ impl LoadedModelKind {
                 m.update_vision_mode(vision_mode);
                 m.update_audio_mode(audio_mode);
             }
+            Self::Qwen4(m) => m.update_vision_mode(vision_mode),
             Self::Classify(_) => {}
             Self::Embed(m) => m.update_media_modes(vision_mode, audio_mode),
         }
@@ -874,6 +913,7 @@ impl LoadedModelKind {
     pub fn sync_from_model_info(&self, info: &sys::warp_model_info_t) {
         match self {
             Self::Chat(m) => m.sync_from_model_info(info),
+            Self::Qwen4(m) => m.sync_from_model_info(info),
             Self::Classify(m) => m.update_limits(info.max_context_tokens, info.max_batch),
             Self::Embed(m) => m.sync_from_model_info(info),
         }
@@ -1132,6 +1172,7 @@ impl ModelHandle for LoadedModel {
             return Err(TokenizerError::Cancelled);
         }
 
+        let (enable_thinking, preserve_thinking) = resolve_gemma4_thinking(input);
         let template_tools = if matches!(input.tool_choice, Some(ToolChoice::None)) {
             None
         } else {
@@ -1142,8 +1183,8 @@ impl ModelHandle for LoadedModel {
             &input.messages,
             template_tools,
             RenderOptions {
-                enable_thinking: input.enable_thinking,
-                preserve_thinking: input.preserve_thinking,
+                enable_thinking,
+                preserve_thinking,
             },
         )
     }
@@ -1160,22 +1201,25 @@ impl ModelHandle for LoadedModel {
             return Err(TokenizerError::Cancelled);
         }
 
+        let (enable_thinking, _) = resolve_gemma4_thinking(input);
         let encoded = self.tokenizer.encode_segments_multimodal(
             &rendered.segments,
             image_soft_token_counts,
             audio_soft_token_counts,
         )?;
-        let prompt_opens_thought =
-            rendered.prompt_opens_thought || prompt_tokens_open_thought(&encoded.tokens);
+        let prompt_opens_thought = rendered.prompt_opens_thought
+            || gemma4_tok::prompt_tokens_open_thought(&encoded.tokens);
 
         if is_cancelled() {
             return Err(TokenizerError::Cancelled);
         }
 
-        let grammar = compile_request_grammar(&self.grammar_compiler, input)?;
+        let grammar = compile_request_grammar(&self.grammar_compiler, input, enable_thinking)?;
 
         Ok(PreparedPrompt {
             prompt_tokens: encoded.tokens,
+            enable_thinking,
+            reasoning_effort: input.reasoning_effort,
             prompt_opens_thought,
             image_spans: encoded.image_spans,
             audio_spans: encoded.audio_spans,
@@ -1188,6 +1232,7 @@ impl ModelHandle for LoadedModel {
         input: &PrepareInput,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedPrompt, TokenizerError> {
+        let (enable_thinking, _) = resolve_gemma4_thinking(input);
         let rendered = self.render_prompt(input, is_cancelled)?;
 
         if is_cancelled() {
@@ -1196,16 +1241,18 @@ impl ModelHandle for LoadedModel {
 
         let prompt_tokens = self.tokenizer.encode_segments(&rendered.segments)?;
         let prompt_opens_thought =
-            rendered.prompt_opens_thought || prompt_tokens_open_thought(&prompt_tokens);
+            rendered.prompt_opens_thought || gemma4_tok::prompt_tokens_open_thought(&prompt_tokens);
 
         if is_cancelled() {
             return Err(TokenizerError::Cancelled);
         }
 
-        let grammar = compile_request_grammar(&self.grammar_compiler, input)?;
+        let grammar = compile_request_grammar(&self.grammar_compiler, input, enable_thinking)?;
 
         Ok(PreparedPrompt {
             prompt_tokens,
+            enable_thinking,
+            reasoning_effort: input.reasoning_effort,
             prompt_opens_thought,
             image_spans: Vec::new(),
             audio_spans: Vec::new(),
@@ -1222,14 +1269,420 @@ impl ModelHandle for LoadedModel {
     }
 }
 
+fn resolve_gemma4_thinking(input: &PrepareInput) -> (bool, bool) {
+    let enable_thinking = if let Some(explicit) = input.enable_thinking {
+        explicit
+    } else {
+        match input.reasoning_effort {
+            Some(
+                ReasoningEffortDto::Low
+                | ReasoningEffortDto::Medium
+                | ReasoningEffortDto::High
+                | ReasoningEffortDto::Xhigh,
+            ) => true,
+            Some(ReasoningEffortDto::None | ReasoningEffortDto::Off) => false,
+            None => input.reasoning_budget_tokens.is_some_and(|b| b > 0),
+        }
+    };
+    let preserve_thinking = input.preserve_thinking.unwrap_or(false);
+    (enable_thinking, preserve_thinking)
+}
+
 fn compile_request_grammar(
     compiler: &Gemma4GrammarCompiler,
     input: &PrepareInput,
+    enable_thinking: bool,
 ) -> Result<CompiledGrammar, TokenizerError> {
     if let Some(format) = &input.response_format
         && !matches!(format, ResponseFormat::Text)
     {
-        return compiler.compile_response_format(format, input.enable_thinking);
+        return compiler.compile_response_format(format, enable_thinking);
+    }
+
+    let tools = input.tools.as_deref().unwrap_or(&[]);
+    if let Some(choice) = &input.tool_choice {
+        return compiler.compile_tools(tools, choice, input.parallel_tool_calls, enable_thinking);
+    }
+
+    if !tools.is_empty() {
+        return compiler.compile_tools(
+            tools,
+            &ToolChoice::Auto,
+            input.parallel_tool_calls,
+            enable_thinking,
+        );
+    }
+
+    Ok(CompiledGrammar {
+        matcher: None,
+        lazy_tool_trigger: false,
+        grammar_after_thought: enable_thinking,
+        extra_logit_biases: Vec::new(),
+    })
+}
+
+pub struct LoadedQwen4Model {
+    pub model_id: String,
+    limits: AtomicModelLimits,
+    hidden_size: AtomicU32,
+    vision_profile: Option<ImageProfile>,
+    vision_enabled: AtomicBool,
+    pub default_temperature: f32,
+    pub default_top_k: i32,
+    pub default_top_p: f32,
+    // Drop grammar_compiler (holding LlgTokenizerHandle) before tokenizer.
+    pub grammar_compiler: Qwen4GrammarCompiler,
+    pub encoder: Qwen4ChatEncoder,
+    pub tokenizer: Qwen4Tokenizer,
+}
+
+impl LoadedQwen4Model {
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        model_id: impl Into<String>,
+        max_context_tokens: u32,
+        max_batch: u32,
+        hidden_size: u32,
+        vision_profile: Option<ImageProfile>,
+        default_temperature: f32,
+        default_top_k: i32,
+        default_top_p: f32,
+        tokenizer: Qwen4Tokenizer,
+        grammar_compiler: Qwen4GrammarCompiler,
+    ) -> Self {
+        let has_vision = vision_profile.is_some();
+        Self {
+            model_id: model_id.into(),
+            limits: AtomicModelLimits::new(max_context_tokens.max(1), max_batch.max(1)),
+            hidden_size: AtomicU32::new(hidden_size.max(1)),
+            vision_profile,
+            vision_enabled: AtomicBool::new(has_vision),
+            default_temperature,
+            default_top_k,
+            default_top_p,
+            grammar_compiler,
+            encoder: Qwen4ChatEncoder::new(),
+            tokenizer,
+        }
+    }
+
+    pub fn load_metadata_and_tokenizer(
+        path: &Path,
+        model_id_override: Option<&str>,
+    ) -> Result<Self, WarpError> {
+        let format_file = WarpFormatFile::open(path)?;
+        Self::load_from_format_file(path, &format_file, model_id_override)
+    }
+
+    fn load_from_format_file(
+        path: &Path,
+        format_file: &WarpFormatFile,
+        model_id_override: Option<&str>,
+    ) -> Result<Self, WarpError> {
+        let meta_text = format_file.read_section_text("meta")?;
+        let meta: serde_json::Value = serde_json::from_str(&meta_text).map_err(|err| {
+            WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                format!("invalid .warp meta JSON: {err}"),
+            )
+        })?;
+        let model_id = resolve_warp_model_id(path, &meta_text, model_id_override)?;
+        let (default_temperature, default_top_k, default_top_p) =
+            parse_generation_defaults(&meta, DEFAULT_QWEN4_TOP_K);
+        let hidden_size = parse_meta_hidden_size(&meta).unwrap_or(DEFAULT_QWEN4_HIDDEN_SIZE);
+        let vision_profile = parse_optional_vision_profile(&meta)?;
+        if let Some(profile) = vision_profile
+            && !matches!(profile.resize_policy, ResizePolicy::Qwen4SmartResize { .. })
+        {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                "qwen4 .warp meta requires vision_config.vision_arch == \"qwen_vit\"",
+            ));
+        }
+
+        let tokenizer_bytes = format_file.read_section("tokenizer")?;
+        let tokenizer = Qwen4Tokenizer::from_tiktoken_and_meta_json(
+            &tokenizer_bytes,
+            Some(meta_text.as_bytes()),
+        )
+        .map_err(|err| {
+            WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                format!("failed to load Qwen4 tiktoken tokenizer from .warp: {err}"),
+            )
+        })?;
+        let grammar_compiler = Qwen4GrammarCompiler::from_tokenizer(&tokenizer).map_err(|err| {
+            WarpError::with_detail(
+                sys::WARP_ERR_GRAMMAR,
+                format!("failed to initialize Qwen4 llguidance tokenizer: {err}"),
+            )
+        })?;
+
+        Ok(Self::from_parts(
+            model_id,
+            1_048_576,
+            4,
+            hidden_size,
+            vision_profile,
+            default_temperature,
+            default_top_k,
+            default_top_p,
+            tokenizer,
+            grammar_compiler,
+        ))
+    }
+
+    #[must_use]
+    pub fn max_context_tokens(&self) -> u32 {
+        self.limits.max_context_tokens()
+    }
+
+    #[must_use]
+    pub fn max_batch(&self) -> u32 {
+        self.limits.max_batch()
+    }
+
+    pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
+        self.limits.update(max_context_tokens, max_batch);
+    }
+
+    pub fn update_vision_mode(&self, vision_mode: u32) {
+        let active = vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
+        self.vision_enabled
+            .store(self.vision_profile.is_some() && active, Ordering::Release);
+    }
+
+    pub fn sync_from_model_info(&self, info: &sys::warp_model_info_t) {
+        self.update_limits(info.max_context_tokens, info.max_batch);
+        let vision_ok = self.vision_profile.is_some()
+            && info.has_vision != 0
+            && info.vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
+        self.vision_enabled.store(vision_ok, Ordering::Release);
+        if info.hidden_size > 0 {
+            self.hidden_size.store(info.hidden_size, Ordering::Release);
+        }
+    }
+}
+
+impl ModelHandle for LoadedQwen4Model {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn max_context_tokens(&self) -> u32 {
+        self.limits.max_context_tokens()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
+    fn default_temperature(&self) -> f32 {
+        self.default_temperature
+    }
+
+    fn default_top_k(&self) -> i32 {
+        self.default_top_k
+    }
+
+    fn default_top_p(&self) -> f32 {
+        self.default_top_p
+    }
+
+    fn vision_profile(&self) -> Option<&ImageProfile> {
+        if self.vision_enabled.load(Ordering::Acquire) {
+            self.vision_profile.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn hidden_size(&self) -> u32 {
+        self.hidden_size.load(Ordering::Acquire)
+    }
+
+    fn media_embed_arena_bytes(&self) -> usize {
+        compute_qwen4_media_embed_arena_bytes(self.vision_profile.as_ref(), self.hidden_size())
+    }
+
+    fn create_stream_parser(
+        &self,
+        prompt_opens_thought: bool,
+        tools_enabled: bool,
+        tools: Option<&[ToolDefinition]>,
+    ) -> ChatStreamParser {
+        let tool_param_schemas = if tools_enabled {
+            tools.map_or_else(Default::default, |defs| {
+                build_tool_param_schemas(
+                    defs.iter()
+                        .map(|t| (t.function.name.as_str(), t.function.parameters.as_ref())),
+                )
+            })
+        } else {
+            Default::default()
+        };
+        ChatStreamParser::Qwen4(Qwen4StreamParser::new(Qwen4ParserConfig {
+            prompt_opens_thought,
+            tools_enabled,
+            tool_param_schemas,
+        }))
+    }
+
+    fn render_prompt(
+        &self,
+        input: &PrepareInput,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<RenderedPrompt, TokenizerError> {
+        if is_cancelled() {
+            return Err(TokenizerError::Cancelled);
+        }
+
+        let qwen_effort = map_qwen4_reasoning_effort(input.reasoning_effort)?;
+        let template_tools = if matches!(input.tool_choice, Some(ToolChoice::None)) {
+            None
+        } else {
+            input.tools.as_deref()
+        };
+
+        self.encoder.render(
+            &input.messages,
+            template_tools,
+            Qwen4RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: input.enable_thinking,
+                reasoning_effort: qwen_effort,
+                preserve_thinking: input.preserve_thinking.unwrap_or(true),
+            },
+        )
+    }
+
+    fn finalize_multimodal_prompt(
+        &self,
+        input: &PrepareInput,
+        rendered: &RenderedPrompt,
+        image_soft_token_counts: &[u32],
+        audio_soft_token_counts: &[u32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedPrompt, TokenizerError> {
+        if is_cancelled() {
+            return Err(TokenizerError::Cancelled);
+        }
+        if !audio_soft_token_counts.is_empty() {
+            return Err(TokenizerError::BadRequest(
+                "audio slots are not supported by Qwen4Tokenizer".into(),
+            ));
+        }
+
+        let effective_effort = resolve_qwen4_thinking(input)?;
+        let encoded = self
+            .tokenizer
+            .encode_segments_multimodal(&rendered.segments, image_soft_token_counts)?;
+        let prompt_opens_thought =
+            rendered.prompt_opens_thought || qwen4_tok::prompt_tokens_open_thought(&encoded.tokens);
+
+        if is_cancelled() {
+            return Err(TokenizerError::Cancelled);
+        }
+
+        let grammar =
+            compile_qwen4_request_grammar(&self.grammar_compiler, input, prompt_opens_thought)?;
+
+        Ok(PreparedPrompt {
+            prompt_tokens: encoded.tokens,
+            enable_thinking: effective_effort != Qwen4ReasoningEffort::Off,
+            reasoning_effort: qwen4_effort_to_dto(effective_effort),
+            prompt_opens_thought,
+            image_spans: encoded.image_spans,
+            audio_spans: Vec::new(),
+            grammar,
+        })
+    }
+
+    fn prepare_request(
+        &self,
+        input: &PrepareInput,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedPrompt, TokenizerError> {
+        let effective_effort = resolve_qwen4_thinking(input)?;
+        let rendered = self.render_prompt(input, is_cancelled)?;
+
+        if is_cancelled() {
+            return Err(TokenizerError::Cancelled);
+        }
+
+        let prompt_tokens = self.tokenizer.encode_segments(&rendered.segments)?;
+        let prompt_opens_thought =
+            rendered.prompt_opens_thought || qwen4_tok::prompt_tokens_open_thought(&prompt_tokens);
+
+        if is_cancelled() {
+            return Err(TokenizerError::Cancelled);
+        }
+
+        let grammar =
+            compile_qwen4_request_grammar(&self.grammar_compiler, input, prompt_opens_thought)?;
+
+        Ok(PreparedPrompt {
+            prompt_tokens,
+            enable_thinking: effective_effort != Qwen4ReasoningEffort::Off,
+            reasoning_effort: qwen4_effort_to_dto(effective_effort),
+            prompt_opens_thought,
+            image_spans: Vec::new(),
+            audio_spans: Vec::new(),
+            grammar,
+        })
+    }
+
+    fn token_bytes(&self, token_id: i32) -> &[u8] {
+        self.tokenizer.token_bytes(token_id)
+    }
+
+    fn is_special_token(&self, token_id: i32) -> bool {
+        self.tokenizer.is_special_token(token_id)
+    }
+}
+
+fn map_qwen4_reasoning_effort(
+    effort: Option<ReasoningEffortDto>,
+) -> Result<Option<Qwen4ReasoningEffort>, TokenizerError> {
+    match effort {
+        None => Ok(None),
+        Some(ReasoningEffortDto::None | ReasoningEffortDto::Off) => {
+            Ok(Some(Qwen4ReasoningEffort::Off))
+        }
+        Some(ReasoningEffortDto::Low) => Ok(Some(Qwen4ReasoningEffort::Low)),
+        Some(ReasoningEffortDto::High) => Ok(Some(Qwen4ReasoningEffort::High)),
+        Some(ReasoningEffortDto::Xhigh) => Ok(Some(Qwen4ReasoningEffort::Xhigh)),
+        Some(ReasoningEffortDto::Medium) => Err(TokenizerError::BadRequest(
+            "unsupported reasoning_effort value: 'medium', expected one of ('xhigh', 'high', 'low', 'off')"
+                .into(),
+        )),
+    }
+}
+
+const fn qwen4_effort_to_dto(effort: Qwen4ReasoningEffort) -> Option<ReasoningEffortDto> {
+    match effort {
+        Qwen4ReasoningEffort::Off => None,
+        Qwen4ReasoningEffort::Low => Some(ReasoningEffortDto::Low),
+        Qwen4ReasoningEffort::High => Some(ReasoningEffortDto::High),
+        Qwen4ReasoningEffort::Xhigh => Some(ReasoningEffortDto::Xhigh),
+    }
+}
+
+fn resolve_qwen4_thinking(input: &PrepareInput) -> Result<Qwen4ReasoningEffort, TokenizerError> {
+    let qwen_effort = map_qwen4_reasoning_effort(input.reasoning_effort)?;
+    Qwen4ChatEncoder::normalize_thinking_controls(input.enable_thinking, qwen_effort)
+}
+
+fn compile_qwen4_request_grammar(
+    compiler: &Qwen4GrammarCompiler,
+    input: &PrepareInput,
+    prompt_opens_thought: bool,
+) -> Result<CompiledGrammar, TokenizerError> {
+    if let Some(format) = &input.response_format
+        && !matches!(format, ResponseFormat::Text)
+    {
+        return compiler.compile_response_format(format, prompt_opens_thought);
     }
 
     let tools = input.tools.as_deref().unwrap_or(&[]);
@@ -1238,7 +1691,7 @@ fn compile_request_grammar(
             tools,
             choice,
             input.parallel_tool_calls,
-            input.enable_thinking,
+            prompt_opens_thought,
         );
     }
 
@@ -1247,16 +1700,70 @@ fn compile_request_grammar(
             tools,
             &ToolChoice::Auto,
             input.parallel_tool_calls,
-            input.enable_thinking,
+            prompt_opens_thought,
         );
     }
 
     Ok(CompiledGrammar {
         matcher: None,
         lazy_tool_trigger: false,
-        grammar_after_thought: input.enable_thinking,
+        grammar_after_thought: prompt_opens_thought,
         extra_logit_biases: Vec::new(),
     })
+}
+
+fn compute_qwen4_media_embed_arena_bytes(
+    vision_profile: Option<&ImageProfile>,
+    hidden_size: u32,
+) -> usize {
+    let max_tokens = match vision_profile {
+        Some(ImageProfile {
+            resize_policy:
+                ResizePolicy::Qwen4SmartResize {
+                    factor, max_pixels, ..
+                },
+            ..
+        }) if *factor > 0 => {
+            let factor_area = u64::from(*factor) * u64::from(*factor);
+            (max_pixels / factor_area).max(1) as usize
+        }
+        _ => 0,
+    };
+    let single_image_bytes = max_tokens
+        .saturating_mul(hidden_size as usize)
+        .saturating_mul(2);
+    let align_2m = 2 * 1024 * 1024;
+    let rounded = single_image_bytes.div_ceil(align_2m) * align_2m;
+    crate::media::QWEN4_MEDIA_EMBED_ARENA_VA_BYTES.max(rounded)
+}
+
+fn parse_generation_defaults(meta: &serde_json::Value, fallback_top_k: i32) -> (f32, i32, f32) {
+    let gen_cfg = meta
+        .get("generation_config")
+        .and_then(serde_json::Value::as_object);
+
+    let default_temperature = gen_cfg
+        .and_then(|cfg| cfg.get("temperature"))
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0);
+
+    let default_top_k = gen_cfg
+        .and_then(|cfg| cfg.get("top_k"))
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(fallback_top_k);
+
+    let default_top_p = gen_cfg
+        .and_then(|cfg| cfg.get("top_p"))
+        .and_then(serde_json::Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .unwrap_or(0.95);
+
+    (default_temperature, default_top_k, default_top_p)
 }
 
 fn parse_warp_meta(
@@ -1292,30 +1799,8 @@ fn parse_warp_meta(
         })?
         .to_owned();
 
-    let gen_cfg = meta
-        .get("generation_config")
-        .and_then(serde_json::Value::as_object);
-
-    let default_temperature = gen_cfg
-        .and_then(|cfg| cfg.get("temperature"))
-        .and_then(serde_json::Value::as_f64)
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(1.0);
-
-    let default_top_k = gen_cfg
-        .and_then(|cfg| cfg.get("top_k"))
-        .and_then(serde_json::Value::as_i64)
-        .and_then(|v| i32::try_from(v).ok())
-        .filter(|&v| v >= 0)
-        .unwrap_or(64);
-
-    let default_top_p = gen_cfg
-        .and_then(|cfg| cfg.get("top_p"))
-        .and_then(serde_json::Value::as_f64)
-        .map(|v| v as f32)
-        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
-        .unwrap_or(0.95);
+    let (default_temperature, default_top_k, default_top_p) =
+        parse_generation_defaults(&meta, DEFAULT_GEMMA4_TOP_K);
 
     let vision_profile = parse_optional_vision_profile(&meta)?;
     let audio_profile = parse_chat_audio_profile(&meta)?;
@@ -1354,17 +1839,69 @@ fn parse_optional_vision_profile(
                 ".warp meta has capabilities.vision=true without vision_config object",
             )
         })?;
-    let patch_size = read_positive_u32(vc, "vision_config", "patch_size")?;
-    let pooling_kernel_size = read_positive_u32(vc, "vision_config", "pooling_kernel_size")?;
-    let max_soft_tokens = read_positive_u32(vc, "vision_config", "max_soft_tokens")?;
-    Ok(Some(ImageProfile {
-        alpha_policy: AlphaPolicy::CompositeWhite,
-        resize_policy: ResizePolicy::Gemma4AspectRatio {
-            patch_size,
-            pooling_kernel_size,
-            max_soft_tokens,
-        },
-    }))
+    let vision_arch = match vc.get("vision_arch") {
+        None | Some(serde_json::Value::Null) => "gemma4_vit",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                ".warp meta vision_config.vision_arch must be a string",
+            ));
+        }
+    };
+
+    match vision_arch {
+        "qwen_vit" => {
+            let patch_size = read_positive_u32(vc, "vision_config", "patch_size")?;
+            let spatial_merge_size = read_positive_u32(vc, "vision_config", "spatial_merge_size")?;
+            let factor = patch_size.checked_mul(spatial_merge_size).ok_or_else(|| {
+                WarpError::with_detail(
+                    sys::WARP_ERR_FORMAT,
+                    ".warp meta vision_config patch_size * spatial_merge_size overflow",
+                )
+            })?;
+            let min_pixels = read_optional_positive_u64(vc, "vision_config", "shortest_edge")?
+                .unwrap_or(Qwen4Profile::MIN_PIXELS);
+            let max_pixels = read_optional_positive_u64(vc, "vision_config", "longest_edge")?
+                .unwrap_or(Qwen4Profile::MAX_PIXELS);
+            if min_pixels > max_pixels {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_FORMAT,
+                    ".warp meta vision_config.shortest_edge exceeds longest_edge",
+                ));
+            }
+            let max_aspect_ratio =
+                read_optional_positive_u32(vc, "vision_config", "max_aspect_ratio")?
+                    .unwrap_or(Qwen4Profile::MAX_ASPECT_RATIO);
+            Ok(Some(ImageProfile {
+                alpha_policy: AlphaPolicy::DiscardRgb8,
+                resize_policy: ResizePolicy::Qwen4SmartResize {
+                    factor,
+                    min_pixels,
+                    max_pixels,
+                    max_aspect_ratio,
+                },
+            }))
+        }
+        "gemma4_vit" => {
+            let patch_size = read_positive_u32(vc, "vision_config", "patch_size")?;
+            let pooling_kernel_size =
+                read_positive_u32(vc, "vision_config", "pooling_kernel_size")?;
+            let max_soft_tokens = read_positive_u32(vc, "vision_config", "max_soft_tokens")?;
+            Ok(Some(ImageProfile {
+                alpha_policy: AlphaPolicy::CompositeWhite,
+                resize_policy: ResizePolicy::Gemma4AspectRatio {
+                    patch_size,
+                    pooling_kernel_size,
+                    max_soft_tokens,
+                },
+            }))
+        }
+        other => Err(WarpError::with_detail(
+            sys::WARP_ERR_FORMAT,
+            format!("unsupported .warp meta vision_config.vision_arch '{other}'"),
+        )),
+    }
 }
 
 fn parse_chat_audio_profile(meta: &serde_json::Value) -> Result<Option<AudioProfile>, WarpError> {
@@ -1548,6 +2085,8 @@ fn parse_meta_hidden_size(meta: &serde_json::Value) -> Option<u32> {
         meta.get("hf_config").and_then(|h| h.get("hidden_size")),
         meta.get("hidden_size"),
         meta.get("vision_config")
+            .and_then(|v| v.get("out_hidden_size")),
+        meta.get("vision_config")
             .and_then(|v| v.get("output_proj_dims")),
         meta.get("vision_config")
             .and_then(|v| v.get("vision_out_dim")),
@@ -1576,6 +2115,33 @@ fn read_positive_u32(
         })
 }
 
+fn read_optional_positive_u32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    section: &str,
+    key: &str,
+) -> Result<Option<u32>, WarpError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(_) => read_positive_u32(obj, section, key).map(Some),
+    }
+}
+
+fn read_optional_positive_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    section: &str,
+    key: &str,
+) -> Result<Option<u64>, WarpError> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v.as_u64().filter(|&n| n > 0).map(Some).ok_or_else(|| {
+            WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                format!(".warp meta {section}.{key} must be a positive integer"),
+            )
+        }),
+    }
+}
+
 pub struct WarpRuntime {
     // CRITICAL DROP ORDER (Rust drops struct fields top-to-bottom):
     // 1. Stop AsyncFd reactors (Pipeline B then Pipeline A) before destroying WarpEngine.
@@ -1589,6 +2155,7 @@ pub struct WarpRuntime {
 
 enum PreparedModel {
     Chat(Box<LoadedChatModel>),
+    Qwen4(Box<LoadedQwen4Model>),
     Classify(Box<LoadedClassifyModel>),
     Embed(Box<LoadedEmbedModel>),
 }
@@ -1597,6 +2164,7 @@ impl PreparedModel {
     fn model_id(&self) -> &str {
         match self {
             Self::Chat(m) => &m.model_id,
+            Self::Qwen4(m) => &m.model_id,
             Self::Classify(m) => &m.model_id,
             Self::Embed(m) => &m.model_id,
         }
@@ -1612,6 +2180,11 @@ impl PreparedModel {
                 m.update_vision_mode(load_result.vision_mode);
                 m.update_audio_mode(load_result.audio_mode);
                 LoadedModelKind::Chat(Arc::from(m))
+            }
+            Self::Qwen4(m) => {
+                m.update_limits(load_result.max_context_tokens, load_result.max_batch);
+                m.update_vision_mode(load_result.vision_mode);
+                LoadedModelKind::Qwen4(Arc::from(m))
             }
             Self::Classify(m) => {
                 m.update_limits(load_result.max_context_tokens, load_result.max_batch);
@@ -1653,6 +2226,15 @@ fn prepare_model_host_state(spec: &ModelLoadSpec) -> Result<PreparedModel, WarpE
             chat.update_vision_mode(spec.vision_mode.to_raw() as u32);
             chat.update_audio_mode(spec.audio_mode.to_raw() as u32);
             Ok(PreparedModel::Chat(Box::new(chat)))
+        }
+        WARP_ARCH_QWEN4EXP => {
+            let qwen4 = LoadedQwen4Model::load_from_format_file(
+                &spec.path,
+                &format_file,
+                spec.model_id_override.as_deref(),
+            )?;
+            qwen4.update_vision_mode(spec.vision_mode.to_raw() as u32);
+            Ok(PreparedModel::Qwen4(Box::new(qwen4)))
         }
         WARP_ARCH_QWEN3_5 => {
             let classify = LoadedClassifyModel::load_from_format_file(
@@ -1703,10 +2285,12 @@ impl WarpRuntime {
             model_cfg.flags = spec.flags;
             model_cfg.max_batch = spec.max_batch;
             model_cfg.max_context_tokens = spec.max_context_tokens;
+            model_cfg.kv_codec = spec.kv_codec;
             model_cfg.speculative = spec.speculative;
             model_cfg.moe_vram_budget_bytes = spec.moe_vram_budget_bytes;
             model_cfg.vision_mode = spec.vision_mode;
             model_cfg.audio_mode = spec.audio_mode;
+            model_cfg.ple_placement = spec.ple_placement;
 
             let load_result = engine.model_load(&model_cfg)?;
             models.insert(model_id, prepared.apply_load_result_and_wrap(&load_result));
@@ -1777,6 +2361,7 @@ impl InferenceBackend for WarpRuntime {
     fn get_model(&self, model_id: &str) -> Option<Arc<dyn ModelHandle>> {
         match self.models.get(model_id) {
             Some(LoadedModelKind::Chat(m)) => Some(Arc::clone(m) as Arc<dyn ModelHandle>),
+            Some(LoadedModelKind::Qwen4(m)) => Some(Arc::clone(m) as Arc<dyn ModelHandle>),
             _ => None,
         }
     }
@@ -1784,6 +2369,7 @@ impl InferenceBackend for WarpRuntime {
     fn get_chat_model(&self, model_id: &str) -> Result<Arc<dyn ModelHandle>, ModelLookupError> {
         match self.models.get(model_id) {
             Some(LoadedModelKind::Chat(m)) => Ok(Arc::clone(m) as Arc<dyn ModelHandle>),
+            Some(LoadedModelKind::Qwen4(m)) => Ok(Arc::clone(m) as Arc<dyn ModelHandle>),
             Some(LoadedModelKind::Classify(_) | LoadedModelKind::Embed(_)) => {
                 Err(ModelLookupError::UnsupportedCapability)
             }
@@ -1797,9 +2383,9 @@ impl InferenceBackend for WarpRuntime {
     ) -> Result<Arc<LoadedClassifyModel>, ModelLookupError> {
         match self.models.get(model_id) {
             Some(LoadedModelKind::Classify(m)) => Ok(Arc::clone(m)),
-            Some(LoadedModelKind::Chat(_) | LoadedModelKind::Embed(_)) => {
-                Err(ModelLookupError::UnsupportedCapability)
-            }
+            Some(
+                LoadedModelKind::Chat(_) | LoadedModelKind::Qwen4(_) | LoadedModelKind::Embed(_),
+            ) => Err(ModelLookupError::UnsupportedCapability),
             None => Err(ModelLookupError::NotFound),
         }
     }
@@ -1807,9 +2393,9 @@ impl InferenceBackend for WarpRuntime {
     fn get_embed_model(&self, model_id: &str) -> Result<Arc<LoadedEmbedModel>, ModelLookupError> {
         match self.models.get(model_id) {
             Some(LoadedModelKind::Embed(m)) => Ok(Arc::clone(m)),
-            Some(LoadedModelKind::Chat(_) | LoadedModelKind::Classify(_)) => {
-                Err(ModelLookupError::UnsupportedCapability)
-            }
+            Some(
+                LoadedModelKind::Chat(_) | LoadedModelKind::Qwen4(_) | LoadedModelKind::Classify(_),
+            ) => Err(ModelLookupError::UnsupportedCapability),
             None => Err(ModelLookupError::NotFound),
         }
     }
@@ -2163,7 +2749,9 @@ impl AppState {
             .values()
             .filter_map(|kind| match kind {
                 LoadedModelKind::Embed(m) => Some(m.max_batch() as usize),
-                LoadedModelKind::Chat(_) | LoadedModelKind::Classify(_) => None,
+                LoadedModelKind::Chat(_)
+                | LoadedModelKind::Qwen4(_)
+                | LoadedModelKind::Classify(_) => None,
             })
             .fold(0usize, usize::saturating_add);
         let backend: Arc<dyn InferenceBackend> = Arc::clone(&runtime) as Arc<dyn InferenceBackend>;
@@ -2523,6 +3111,36 @@ mod tests {
             }
         ));
 
+        let qwen_vis = parse_optional_vision_profile(&json!({
+            "capabilities": {"vision": true},
+            "vision_config": {
+                "vision_arch": "qwen_vit",
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "shortest_edge": 65536,
+                "longest_edge": 16777216
+            }
+        }))
+        .unwrap()
+        .expect("valid qwen_vit vision profile");
+        assert_eq!(qwen_vis.alpha_policy, AlphaPolicy::DiscardRgb8);
+        assert!(matches!(
+            qwen_vis.resize_policy,
+            ResizePolicy::Qwen4SmartResize {
+                factor: 32,
+                min_pixels: 65_536,
+                max_pixels: 16_777_216,
+                max_aspect_ratio: 200
+            }
+        ));
+        assert!(
+            parse_optional_vision_profile(&json!({
+                "capabilities": {"vision": true},
+                "vision_config": {"vision_arch": "unknown_vit"}
+            }))
+            .is_err()
+        );
+
         // Chat audio profile parsing
         assert!(parse_chat_audio_profile(&json!({})).unwrap().is_none());
         assert!(parse_chat_audio_profile(&json!({"capabilities": {"audio": true}})).is_err());
@@ -2783,10 +3401,12 @@ mod tests {
                 flags: 0,
                 max_batch: 0,
                 max_context_tokens: 0,
+                kv_codec: sys::WARP_KV_CODEC_AUTO,
                 speculative: sys::WARP_SPECULATIVE_AUTO,
                 moe_vram_budget_bytes: 0,
                 vision_mode: VisionMode::Auto,
                 audio_mode: AudioMode::Auto,
+                ple_placement: PlePlacement::Auto,
             })
             .is_err()
         );

@@ -2826,9 +2826,9 @@ TEST(WarpVerifyQwen4VisionTest, Valid333TensorQwenVitPassesAndTamperedVisionRedC
         return off;
     };
 
-    const uint64_t patch_off = append_vis_bf16(
-        "model.visual.patch_embed.proj.weight",
-        {kVisHidden, 3ULL, kTemporalPatch, kPatchSize, kPatchSize});
+    const uint64_t patch_off =
+        append_vis_bf16("model.visual.patch_embed.proj.weight",
+                        {kVisHidden, 3ULL, kTemporalPatch, kPatchSize, kPatchSize});
     (void)append_vis_bf16("model.visual.patch_embed.proj.bias", {kVisHidden});
     (void)append_vis_bf16("model.visual.pos_embed.weight", {kNumPosEmb, kVisHidden});
     const uint64_t non_layer_bytes = round_up_u64(vision_bytes.size(), kWarpPlaneAlign);

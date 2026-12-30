@@ -1092,11 +1092,21 @@ bool verify_meta_vision_config_scalars(const nlohmann::json& vc, std::vector<std
 
 bool verify_meta_qwen_vit_scalars(const nlohmann::json& vc, std::vector<std::string>& errors) {
     constexpr std::array<std::string_view, 15> kPosU64Keys = {
-        "num_layers",        "hidden_size",        "num_heads",
-        "head_dim",          "intermediate_size",  "out_hidden_size",
-        "patch_size",        "spatial_merge_size", "temporal_patch_size",
-        "num_position_embeddings", "non_layer_bytes", "max_layer_bytes",
-        "merger_offset",     "merger_bytes",       "encoder_borrow_pages",
+        "num_layers",
+        "hidden_size",
+        "num_heads",
+        "head_dim",
+        "intermediate_size",
+        "out_hidden_size",
+        "patch_size",
+        "spatial_merge_size",
+        "temporal_patch_size",
+        "num_position_embeddings",
+        "non_layer_bytes",
+        "max_layer_bytes",
+        "merger_offset",
+        "merger_bytes",
+        "encoder_borrow_pages",
     };
     bool ok = true;
     for (const std::string_view key : kPosU64Keys) {
@@ -2150,11 +2160,13 @@ void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const Verifi
     };
     const std::array<uint64_t, 1> hidden_1d{vm.hidden_size};
     const std::array<uint64_t, 2> pos_shape{vm.num_position_embeddings, vm.hidden_size};
-    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 3> kNonLayerSpecs{{
-        {"model.visual.patch_embed.proj.weight", patch_w_shape},
-        {"model.visual.patch_embed.proj.bias", hidden_1d},
-        {"model.visual.pos_embed.weight", pos_shape},
-    }};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 3> kNonLayerSpecs{
+        {
+            {"model.visual.patch_embed.proj.weight", patch_w_shape},
+            {"model.visual.patch_embed.proj.bias", hidden_1d},
+            {"model.visual.pos_embed.weight", pos_shape},
+        },
+    };
     for (const auto& [name, shape] : kNonLayerSpecs) {
         require_tensor(name, 0ULL, vm.non_layer_bytes, shape);
     }
@@ -2165,20 +2177,22 @@ void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const Verifi
     const std::array<uint64_t, 2> fc1_w{vm.intermediate_size, vm.hidden_size};
     const std::array<uint64_t, 1> fc1_b{vm.intermediate_size};
     const std::array<uint64_t, 2> fc2_w{vm.hidden_size, vm.intermediate_size};
-    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 12> kBlockSpecs{{
-        {"norm1.weight", hidden_1d},
-        {"norm1.bias", hidden_1d},
-        {"attn.qkv.weight", qkv_w},
-        {"attn.qkv.bias", qkv_b},
-        {"attn.proj.weight", proj_w},
-        {"attn.proj.bias", hidden_1d},
-        {"norm2.weight", hidden_1d},
-        {"norm2.bias", hidden_1d},
-        {"mlp.linear_fc1.weight", fc1_w},
-        {"mlp.linear_fc1.bias", fc1_b},
-        {"mlp.linear_fc2.weight", fc2_w},
-        {"mlp.linear_fc2.bias", hidden_1d},
-    }};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 12> kBlockSpecs{
+        {
+            {"norm1.weight", hidden_1d},
+            {"norm1.bias", hidden_1d},
+            {"attn.qkv.weight", qkv_w},
+            {"attn.qkv.bias", qkv_b},
+            {"attn.proj.weight", proj_w},
+            {"attn.proj.bias", hidden_1d},
+            {"norm2.weight", hidden_1d},
+            {"norm2.bias", hidden_1d},
+            {"mlp.linear_fc1.weight", fc1_w},
+            {"mlp.linear_fc1.bias", fc1_b},
+            {"mlp.linear_fc2.weight", fc2_w},
+            {"mlp.linear_fc2.bias", hidden_1d},
+        },
+    };
     for (uint64_t l = 0ULL; l < vm.num_layers; ++l) {
         const uint64_t lo = vm.layer_offsets[static_cast<size_t>(l)];
         const uint64_t hi = lo + vm.layer_sizes[static_cast<size_t>(l)];
@@ -2192,22 +2206,24 @@ void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const Verifi
     const std::array<uint64_t, 1> merger_fc1_b{merged_hidden};
     const std::array<uint64_t, 2> merger_fc2_w{vm.out_hidden_size, merged_hidden};
     const std::array<uint64_t, 1> merger_fc2_b{vm.out_hidden_size};
-    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 6> kMergerSpecs{{
-        {"model.visual.merger.norm.weight", hidden_1d},
-        {"model.visual.merger.norm.bias", hidden_1d},
-        {"model.visual.merger.linear_fc1.weight", merger_fc1_w},
-        {"model.visual.merger.linear_fc1.bias", merger_fc1_b},
-        {"model.visual.merger.linear_fc2.weight", merger_fc2_w},
-        {"model.visual.merger.linear_fc2.bias", merger_fc2_b},
-    }};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 6> kMergerSpecs{
+        {
+            {"model.visual.merger.norm.weight", hidden_1d},
+            {"model.visual.merger.norm.bias", hidden_1d},
+            {"model.visual.merger.linear_fc1.weight", merger_fc1_w},
+            {"model.visual.merger.linear_fc1.bias", merger_fc1_b},
+            {"model.visual.merger.linear_fc2.weight", merger_fc2_w},
+            {"model.visual.merger.linear_fc2.bias", merger_fc2_b},
+        },
+    };
     const uint64_t merger_hi = vm.merger_offset + vm.merger_bytes;
     for (const auto& [name, shape] : kMergerSpecs) {
         require_tensor(name, vm.merger_offset, merger_hi, shape);
     }
 
-    const size_t expected_count =
-        kNonLayerSpecs.size() + (static_cast<size_t>(vm.num_layers) * kBlockSpecs.size()) +
-        kMergerSpecs.size();
+    const size_t expected_count = kNonLayerSpecs.size() +
+                                  (static_cast<size_t>(vm.num_layers) * kBlockSpecs.size()) +
+                                  kMergerSpecs.size();
     if (actual_tensor_count != expected_count) {
         errors.push_back(
             std::format("vision section tensor count ({}) does not match expected qwen_vit "
@@ -2351,10 +2367,9 @@ void verify_vision_section(int fd, std::span<const SectionEntry> active_sections
         }
         if (desc.data_offset > vision_sec->size ||
             desc.data_size > vision_sec->size - desc.data_offset) {
-            errors.push_back(
-                std::format("vision tensor '{}' [{}, {}) lies outside vision section size {}",
-                            desc.name, desc.data_offset, desc.data_offset + desc.data_size,
-                            vision_sec->size));
+            errors.push_back(std::format(
+                "vision tensor '{}' [{}, {}) lies outside vision section size {}", desc.name,
+                desc.data_offset, desc.data_offset + desc.data_size, vision_sec->size));
         }
     }
     if (vision_tensor_count == 0U) {

@@ -402,8 +402,9 @@ struct SchedulerCoreOps {
         const int remaining = prompt_len - slot.prefilled_tokens;
         const int base_chunk_len = std::min(remaining, std::max(1, core.config_.max_chunk_tokens));
         const int q_offset = slot.prefilled_tokens;
-        int chunk_len = align_prefill_chunk_for_media_spans(
-            q_offset, base_chunk_len, slot.media.spans, core.prefix_cache_.config().vision_is_causal);
+        int chunk_len =
+            align_prefill_chunk_for_media_spans(q_offset, base_chunk_len, slot.media.spans,
+                                                core.prefix_cache_.config().vision_is_causal);
         if (chunk_len <= 0) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -814,8 +815,8 @@ struct SchedulerCoreOps {
             if (const int align = core.prefix_cache_.align_tokens();
                 align > 0 && (committed_kv_len / align) > (base_kv / align)) {
                 if (const warp_status_t st = core.prefix_cache_.publish_prefix_blocks(
-                        slot.kv_state, slot.committed_kv_tokens, committed_kv_len,
-                        slot.media.spans, &res_out.published_prefix);
+                        slot.kv_state, slot.committed_kv_tokens, committed_kv_len, slot.media.spans,
+                        &res_out.published_prefix);
                     st != WARP_OK) {
                     return st;
                 }

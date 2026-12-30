@@ -939,17 +939,17 @@ Result<bool> parse_qwen4_preprocessor_edges(const std::filesystem::path& input_d
         return Result<bool>::failure("preprocessor_config.json size must be a JSON object");
     }
     const nlohmann::json& sz = *size_it;
-    if (const auto it = sz.find("shortest_edge"); it != sz.end() && !it->is_null()) {
-        if (!parse_u64(*it, out_shortest_edge) || out_shortest_edge == 0ULL) {
-            return Result<bool>::failure(
-                "preprocessor_config.json size.shortest_edge must be a positive integer");
-        }
+    if (const auto it = sz.find("shortest_edge");
+        it != sz.end() && !it->is_null() &&
+        (!parse_u64(*it, out_shortest_edge) || out_shortest_edge == 0ULL)) {
+        return Result<bool>::failure(
+            "preprocessor_config.json size.shortest_edge must be a positive integer");
     }
-    if (const auto it = sz.find("longest_edge"); it != sz.end() && !it->is_null()) {
-        if (!parse_u64(*it, out_longest_edge) || out_longest_edge == 0ULL) {
-            return Result<bool>::failure(
-                "preprocessor_config.json size.longest_edge must be a positive integer");
-        }
+    if (const auto it = sz.find("longest_edge");
+        it != sz.end() && !it->is_null() &&
+        (!parse_u64(*it, out_longest_edge) || out_longest_edge == 0ULL)) {
+        return Result<bool>::failure(
+            "preprocessor_config.json size.longest_edge must be a positive integer");
     }
     if (out_shortest_edge > out_longest_edge) {
         return Result<bool>::failure(
@@ -1015,9 +1015,9 @@ Result<Qwen4VisionConfig> parse_qwen4_vision_config(const nlohmann::json& hf_con
             std::format("qwen4 vision_config.out_hidden_size ({}) must match text hidden_size ({})",
                         out.out_hidden_size, text_hidden_size));
     }
-    if (const auto ch_it = vc.find("in_channels"); ch_it != vc.end() && !ch_it->is_null() &&
-                                                   !read_pos_u32(vc, "in_channels",
-                                                                 out.in_channels)) {
+    if (const auto ch_it = vc.find("in_channels");
+        ch_it != vc.end() && !ch_it->is_null() &&
+        !read_pos_u32(vc, "in_channels", out.in_channels)) {
         return Result<Qwen4VisionConfig>::failure(
             "qwen4 vision_config.in_channels must be a positive integer");
     }
@@ -1040,18 +1040,16 @@ Result<Qwen4VisionConfig> parse_qwen4_vision_config(const nlohmann::json& hf_con
         }
     }
 
-    if (auto r = read_optional_token_id(hf_config, "vision_start_token_id",
-                                        out.vision_start_token_id);
-        !r.ok()) {
-        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
-    }
     if (auto r =
-            read_optional_token_id(hf_config, "vision_end_token_id", out.vision_end_token_id);
+            read_optional_token_id(hf_config, "vision_start_token_id", out.vision_start_token_id);
         !r.ok()) {
         return Result<Qwen4VisionConfig>::failure(std::move(r.error));
     }
-    if (auto r = read_optional_token_id(hf_config, "image_token_id", out.image_token_id);
+    if (auto r = read_optional_token_id(hf_config, "vision_end_token_id", out.vision_end_token_id);
         !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
+    }
+    if (auto r = read_optional_token_id(hf_config, "image_token_id", out.image_token_id); !r.ok()) {
         return Result<Qwen4VisionConfig>::failure(std::move(r.error));
     }
     if (auto r = parse_qwen4_preprocessor_edges(input_dir, out.shortest_edge, out.longest_edge);
@@ -1083,8 +1081,7 @@ uint32_t compute_qwen_vit_borrow_pages(const Qwen4VisionConfig& vcfg, uint64_t n
         uint64_t act_bytes = 0ULL;
         if (!checked_mul_u64(max_patches, static_cast<uint64_t>(vcfg.hidden_size) * 2ULL,
                              x_bytes) ||
-            !checked_mul_u64(max_patches,
-                             4ULL * static_cast<uint64_t>(vcfg.num_heads) * dp * 2ULL,
+            !checked_mul_u64(max_patches, 4ULL * static_cast<uint64_t>(vcfg.num_heads) * dp * 2ULL,
                              qkv_o_dp_bytes) ||
             !checked_mul_u64(m_chunk, 3ULL * static_cast<uint64_t>(vcfg.hidden_size) * 2ULL,
                              qkv_chunk_bytes) ||
@@ -1112,8 +1109,8 @@ Result<bool> plan_qwen4_vision_non_layer(const SafetensorsCheckpoint& ckpt,
         .tensors = &vis.tensors,
     };
     const std::array<uint64_t, 5> patch_w_shape{
-        vcfg.hidden_size, vcfg.in_channels, vcfg.temporal_patch_size, vcfg.patch_size,
-        vcfg.patch_size,
+        vcfg.hidden_size, vcfg.in_channels, vcfg.temporal_patch_size,
+        vcfg.patch_size,  vcfg.patch_size,
     };
     const std::array<uint64_t, 1> hidden_1d{vcfg.hidden_size};
     const std::array<uint64_t, 2> pos_shape{vcfg.num_position_embeddings, vcfg.hidden_size};
@@ -1160,24 +1157,26 @@ Result<bool> plan_qwen4_vision_block(const SafetensorsCheckpoint& ckpt, std::str
     const std::array<uint64_t, 1> fc1_b{vcfg.intermediate_size};
     const std::array<uint64_t, 2> fc2_w{vcfg.hidden_size, vcfg.intermediate_size};
 
-    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 12> kSpecs{{
-        {"norm1.weight", hidden_1d},
-        {"norm1.bias", hidden_1d},
-        {"attn.qkv.weight", qkv_w},
-        {"attn.qkv.bias", qkv_b},
-        {"attn.proj.weight", proj_w},
-        {"attn.proj.bias", hidden_1d},
-        {"norm2.weight", hidden_1d},
-        {"norm2.bias", hidden_1d},
-        {"mlp.linear_fc1.weight", fc1_w},
-        {"mlp.linear_fc1.bias", fc1_b},
-        {"mlp.linear_fc2.weight", fc2_w},
-        {"mlp.linear_fc2.bias", hidden_1d},
-    }};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 12> kSpecs{
+        {
+            {"norm1.weight", hidden_1d},
+            {"norm1.bias", hidden_1d},
+            {"attn.qkv.weight", qkv_w},
+            {"attn.qkv.bias", qkv_b},
+            {"attn.proj.weight", proj_w},
+            {"attn.proj.bias", hidden_1d},
+            {"norm2.weight", hidden_1d},
+            {"norm2.bias", hidden_1d},
+            {"mlp.linear_fc1.weight", fc1_w},
+            {"mlp.linear_fc1.bias", fc1_b},
+            {"mlp.linear_fc2.weight", fc2_w},
+            {"mlp.linear_fc2.bias", hidden_1d},
+        },
+    };
     for (const auto& [suffix, shape] : kSpecs) {
-        if (auto r = append_bf16_checked_tensor(ckpt, dst_p + std::string(suffix),
-                                                src_p + std::string(suffix), shape, sink,
-                                                layer_i32);
+        if (auto r =
+                append_bf16_checked_tensor(ckpt, dst_p + std::string(suffix),
+                                           src_p + std::string(suffix), shape, sink, layer_i32);
             !r.ok()) {
             return r;
         }
@@ -1207,18 +1206,19 @@ Result<bool> plan_qwen4_vision_merger(const SafetensorsCheckpoint& ckpt,
     const std::array<uint64_t, 2> fc2_w{vcfg.out_hidden_size, merged_hidden};
     const std::array<uint64_t, 1> fc2_b{vcfg.out_hidden_size};
 
-    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 6> kSpecs{{
-        {"norm.weight", hidden_1d},
-        {"norm.bias", hidden_1d},
-        {"linear_fc1.weight", fc1_w},
-        {"linear_fc1.bias", fc1_b},
-        {"linear_fc2.weight", fc2_w},
-        {"linear_fc2.bias", fc2_b},
-    }};
+    const std::array<std::pair<std::string_view, std::span<const uint64_t>>, 6> kSpecs{
+        {
+            {"norm.weight", hidden_1d},
+            {"norm.bias", hidden_1d},
+            {"linear_fc1.weight", fc1_w},
+            {"linear_fc1.bias", fc1_b},
+            {"linear_fc2.weight", fc2_w},
+            {"linear_fc2.bias", fc2_b},
+        },
+    };
     for (const auto& [suffix, shape] : kSpecs) {
-        if (auto r = append_bf16_checked_tensor(
-                ckpt, "model.visual.merger." + std::string(suffix), src_p + std::string(suffix),
-                shape, sink);
+        if (auto r = append_bf16_checked_tensor(ckpt, "model.visual.merger." + std::string(suffix),
+                                                src_p + std::string(suffix), shape, sink);
             !r.ok()) {
             return r;
         }

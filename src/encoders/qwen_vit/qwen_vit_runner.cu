@@ -57,9 +57,9 @@ inline constexpr size_t kPreemptH2DSliceBytes = 1024ULL * 1024ULL; // 1 MiB (~78
 [[nodiscard]] warp_status_t validate_config(const QwenViTConfig& cfg,
                                             uint32_t& out_pos_grid_side) noexcept {
     out_pos_grid_side = 0U;
-    if (cfg.num_layers == 0U || cfg.hidden_size == 0U || cfg.num_heads == 0U || cfg.head_dim == 0U ||
-        cfg.padded_head_dim < cfg.head_dim || (cfg.padded_head_dim % 16U) != 0U ||
-        (cfg.head_dim % 4U) != 0U ||
+    if (cfg.num_layers == 0U || cfg.hidden_size == 0U || cfg.num_heads == 0U ||
+        cfg.head_dim == 0U || cfg.padded_head_dim < cfg.head_dim ||
+        (cfg.padded_head_dim % 16U) != 0U || (cfg.head_dim % 4U) != 0U ||
         (static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim) != cfg.hidden_size ||
         cfg.intermediate_size == 0U || cfg.out_hidden_size == 0U || cfg.patch_size == 0U ||
         cfg.spatial_merge_size == 0U || cfg.temporal_patch_size == 0U ||
@@ -159,13 +159,11 @@ template <typename T> [[nodiscard]] T* va_as(VmmDevicePtr va) noexcept {
     }
 }
 
-[[nodiscard]] warp_status_t maybe_yield_for_pipe_b(const EncoderPreemptHooks* hooks,
-                                                   cudaStream_t compute_stream,
-                                                   bool compute_already_synced,
-                                                   StreamQuiescer* quiescer,
-                                                   StreamQuiescer::ExecutionGuard& exec_guard,
-                                                   uint64_t& yield_count_out,
-                                                   bool& did_yield_out) noexcept {
+[[nodiscard]] warp_status_t
+maybe_yield_for_pipe_b(const EncoderPreemptHooks* hooks, cudaStream_t compute_stream,
+                       bool compute_already_synced, StreamQuiescer* quiescer,
+                       StreamQuiescer::ExecutionGuard& exec_guard, uint64_t& yield_count_out,
+                       bool& did_yield_out) noexcept {
     did_yield_out = false;
     if (!is_preempt_enabled(hooks) ||
         hooks->pipe_b_pending->load(std::memory_order_acquire) == 0U) {
@@ -300,17 +298,15 @@ struct ActivationLayout {
     uint32_t merged_chunk_tokens = 0U;
 };
 
-[[nodiscard]] ActivationLayout plan_activations(const QwenViTConfig& cfg,
-                                                uint32_t effective_m_chunk, uint32_t total_patches,
-                                                uint32_t total_merged, uint32_t num_images,
-                                                uint32_t num_q_tiles, uint32_t max_coord,
-                                                size_t total_rgb8_bytes, int fa2_kchunk_q_tiles) noexcept {
+[[nodiscard]] ActivationLayout
+plan_activations(const QwenViTConfig& cfg, uint32_t effective_m_chunk, uint32_t total_patches,
+                 uint32_t total_merged, uint32_t num_images, uint32_t num_q_tiles,
+                 uint32_t max_coord, size_t total_rgb8_bytes, int fa2_kchunk_q_tiles) noexcept {
     ActivationLayout l{};
     const auto n = static_cast<size_t>(total_patches);
     const auto m_tot = static_cast<size_t>(total_merged);
     const auto e = static_cast<size_t>(cfg.hidden_size);
-    const auto h_dp =
-        static_cast<size_t>(cfg.num_heads) * static_cast<size_t>(cfg.padded_head_dim);
+    const auto h_dp = static_cast<size_t>(cfg.num_heads) * static_cast<size_t>(cfg.padded_head_dim);
     const auto ffn = static_cast<size_t>(cfg.intermediate_size);
     const auto merge_unit =
         static_cast<size_t>(cfg.spatial_merge_size) * static_cast<size_t>(cfg.spatial_merge_size);
@@ -338,13 +334,12 @@ struct ActivationLayout {
     l.off_h = push_p(n * e * bf16);
     l.off_pos_rc = push_p(n * 2U * sizeof(int32_t));
     l.off_q_tiles = push_p(static_cast<size_t>(num_q_tiles) * sizeof(attn::AttnNonPagedQTileDesc));
-    l.off_img_descs =
-        push_p(static_cast<size_t>(num_images) * sizeof(detail::QwenImagePatchDesc));
-    l.off_rope_cs = push_p(static_cast<size_t>(max_coord) *
-                           static_cast<size_t>(cfg.head_dim / 4U) * sizeof(float2));
+    l.off_img_descs = push_p(static_cast<size_t>(num_images) * sizeof(detail::QwenImagePatchDesc));
+    l.off_rope_cs = push_p(static_cast<size_t>(max_coord) * static_cast<size_t>(cfg.head_dim / 4U) *
+                           sizeof(float2));
     if (fa2_kchunk_q_tiles > 0) {
-        l.off_fa2_state_o = push_p(
-            attn::attn_nonpaged_kchunk_state_o_bytes(fa2_kchunk_q_tiles, static_cast<int>(cfg.num_heads)));
+        l.off_fa2_state_o = push_p(attn::attn_nonpaged_kchunk_state_o_bytes(
+            fa2_kchunk_q_tiles, static_cast<int>(cfg.num_heads)));
         l.off_fa2_state_ml = push_p(attn::attn_nonpaged_kchunk_state_ml_bytes(
             fa2_kchunk_q_tiles, static_cast<int>(cfg.num_heads)));
     }
@@ -428,20 +423,20 @@ warp_status_t QwenViT::prepare(const QwenViTConfig& cfg, CublasLtExecutor& cubla
     const uint64_t patch_area =
         static_cast<uint64_t>(cfg.patch_size) * static_cast<uint64_t>(cfg.patch_size);
     const uint64_t patch_k_folded = 3ULL * patch_area;
-    const uint64_t merge_unit =
-        static_cast<uint64_t>(cfg.spatial_merge_size) * static_cast<uint64_t>(cfg.spatial_merge_size);
+    const uint64_t merge_unit = static_cast<uint64_t>(cfg.spatial_merge_size) *
+                                static_cast<uint64_t>(cfg.spatial_merge_size);
     const uint64_t merged_dim = e * merge_unit;
 
     const uint32_t sm_target = (sm_count_target > 0) ? static_cast<uint32_t>(sm_count_target)
                                                      : cublas_state.sm_count_target();
     const std::array<CublasLtPrepareSpec, 7U> specs{{
-        {.key = make_bf16_key(e, patch_k_folded, sm_target)},          // patch_embed (folded HWC)
-        {.key = make_bf16_key(3ULL * e, e, sm_target)},                // attn.qkv
-        {.key = make_bf16_key(e, e, sm_target)},                       // attn.proj
-        {.key = make_bf16_key(ffn, e, sm_target)},                     // mlp.fc1
-        {.key = make_bf16_key(e, ffn, sm_target)},                     // mlp.fc2
+        {.key = make_bf16_key(e, patch_k_folded, sm_target)}, // patch_embed (folded HWC)
+        {.key = make_bf16_key(3ULL * e, e, sm_target)},       // attn.qkv
+        {.key = make_bf16_key(e, e, sm_target)},              // attn.proj
+        {.key = make_bf16_key(ffn, e, sm_target)},            // mlp.fc1
+        {.key = make_bf16_key(e, ffn, sm_target)},            // mlp.fc2
         {.key = make_bf16_key(merged_dim / 2ULL, merged_dim, sm_target)}, // merger.fc1 (2-chunk)
-        {.key = make_bf16_key(out_d, merged_dim, sm_target)},          // merger.fc2
+        {.key = make_bf16_key(out_d, merged_dim, sm_target)},             // merger.fc2
     }};
 
     return cublas.prepare(cublas_state, specs, stream);
@@ -460,8 +455,8 @@ warp_status_t QwenViT::validate_images(const QwenViTConfig& cfg,
 
     const uint64_t side_mult =
         static_cast<uint64_t>(cfg.patch_size) * static_cast<uint64_t>(cfg.spatial_merge_size);
-    const uint64_t merge_unit =
-        static_cast<uint64_t>(cfg.spatial_merge_size) * static_cast<uint64_t>(cfg.spatial_merge_size);
+    const uint64_t merge_unit = static_cast<uint64_t>(cfg.spatial_merge_size) *
+                                static_cast<uint64_t>(cfg.spatial_merge_size);
     uint64_t total_patches = 0ULL;
     uint64_t total_merged = 0ULL;
     uint64_t total_rgb_bytes = 0ULL;
@@ -502,18 +497,19 @@ warp_status_t QwenViT::validate_images(const QwenViTConfig& cfg,
     return WARP_OK;
 }
 
-warp_status_t QwenViT::encode(
-    const QwenViTConfig& cfg, const QwenViTWeightSource& weights,
-    std::span<const QwenVisionImageInput> images, __nv_bfloat16* d_out_embeds,
-    ScratchArena& scratch, CublasLtExecutor& cublas, CublasLtPipelineState& cublas_state,
-    cudaStream_t compute_stream, cudaStream_t copy_stream,
-    const EncoderPreemptHooks* preempt_hooks, cudaEvent_t rgb8_dma_done_event,
-    const QwenViTTraceHooks* trace, QwenViTRunStats* out_stats, ScratchArena* local_act_scratch) {
+warp_status_t QwenViT::encode(const QwenViTConfig& cfg, const QwenViTWeightSource& weights,
+                              std::span<const QwenVisionImageInput> images,
+                              __nv_bfloat16* d_out_embeds, ScratchArena& scratch,
+                              CublasLtExecutor& cublas, CublasLtPipelineState& cublas_state,
+                              cudaStream_t compute_stream, cudaStream_t copy_stream,
+                              const EncoderPreemptHooks* preempt_hooks,
+                              cudaEvent_t rgb8_dma_done_event, const QwenViTTraceHooks* trace,
+                              QwenViTRunStats* out_stats, ScratchArena* local_act_scratch) {
     uint32_t pos_grid_side = 0U;
     if (validate_config(cfg, pos_grid_side) != WARP_OK || d_out_embeds == nullptr ||
         !is_cublaslt_aligned(reinterpret_cast<const std::byte*>(d_out_embeds)) ||
-        weights.layers.size() != static_cast<size_t>(cfg.num_layers) ||
-        compute_stream == nullptr || (!weights.is_vram_resident && copy_stream == nullptr)) {
+        weights.layers.size() != static_cast<size_t>(cfg.num_layers) || compute_stream == nullptr ||
+        (!weights.is_vram_resident && copy_stream == nullptr)) {
         return WARP_ERR_INVALID_ARG;
     }
 
@@ -594,9 +590,8 @@ warp_status_t QwenViT::encode(
         const double inv_f = 1.0 / std::pow(static_cast<double>(cfg.rope_theta), exponent);
         for (uint32_t p = 0U; p < max_coord; ++p) {
             const double angle = static_cast<double>(p) * inv_f;
-            h_rope_cs[(static_cast<size_t>(p) * half_spatial) + i] =
-                make_float2(static_cast<float>(std::cos(angle)),
-                            static_cast<float>(std::sin(angle)));
+            h_rope_cs[(static_cast<size_t>(p) * half_spatial) + i] = make_float2(
+                static_cast<float>(std::cos(angle)), static_cast<float>(std::sin(angle)));
         }
     }
 
@@ -605,12 +600,10 @@ warp_status_t QwenViT::encode(
     const int total_q_tiles = static_cast<int>(h_q_tiles.size());
     int fa2_tile_batch = total_q_tiles;
     bool use_fa2_kchunk = false;
-    if (preempt_on &&
-        (max_img_patches > kPreemptFa2SmallMaxPatches ||
-         total_patches > kPreemptFa2SmallMaxPatches)) {
-        const int wave_q_tiles =
-            std::max(1, (kPreemptFa2CtasPerSm * preempt_hooks->sm_count) /
-                            static_cast<int>(cfg.num_heads));
+    if (preempt_on && (max_img_patches > kPreemptFa2SmallMaxPatches ||
+                       total_patches > kPreemptFa2SmallMaxPatches)) {
+        const int wave_q_tiles = std::max(1, (kPreemptFa2CtasPerSm * preempt_hooks->sm_count) /
+                                                 static_cast<int>(cfg.num_heads));
         if (max_img_patches <= kPreemptFa2SmallMaxPatches) {
             fa2_tile_batch = std::min(total_q_tiles, wave_q_tiles);
         } else if (max_img_patches <= kPreemptFa2MedMaxPatches) {
@@ -749,9 +742,9 @@ warp_status_t QwenViT::encode(
             size_t piece_off = 0U;
             while (piece_off < img_bytes) {
                 const size_t piece = std::min(kPreemptH2DSliceBytes, img_bytes - piece_off);
-                if (const cudaError_t err = cudaMemcpyAsync(
-                        d_rgb8 + rgb_off + piece_off, img.rgb8_host + piece_off, piece,
-                        cudaMemcpyHostToDevice, compute_stream);
+                if (const cudaError_t err =
+                        cudaMemcpyAsync(d_rgb8 + rgb_off + piece_off, img.rgb8_host + piece_off,
+                                        piece, cudaMemcpyHostToDevice, compute_stream);
                     err != cudaSuccess) {
                     return fail(cuda_to_warp(err));
                 }
@@ -855,11 +848,11 @@ warp_status_t QwenViT::encode(
     }
 
     if (trace != nullptr && trace->after_pos_embed != nullptr) {
-        if (const cudaError_t err = cudaMemcpyAsync(
-                trace->after_pos_embed, d_h,
-                static_cast<size_t>(total_patches) * static_cast<size_t>(cfg.hidden_size) *
-                    sizeof(__nv_bfloat16),
-                cudaMemcpyDeviceToDevice, compute_stream);
+        if (const cudaError_t err =
+                cudaMemcpyAsync(trace->after_pos_embed, d_h,
+                                static_cast<size_t>(total_patches) *
+                                    static_cast<size_t>(cfg.hidden_size) * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, compute_stream);
             err != cudaSuccess) {
             return fail(cuda_to_warp(err));
         }
@@ -1013,9 +1006,9 @@ warp_status_t QwenViT::encode(
                 return fail(status);
             }
 
-            if ((status = run_bf16_gemm(cublas, cublas_state, m, cfg.intermediate_size,
-                                        cfg.hidden_size, bw.mlp_fc1_w, d_norm2, d_mlp_mid,
-                                        compute_stream)) != WARP_OK) {
+            if ((status =
+                     run_bf16_gemm(cublas, cublas_state, m, cfg.intermediate_size, cfg.hidden_size,
+                                   bw.mlp_fc1_w, d_norm2, d_mlp_mid, compute_stream)) != WARP_OK) {
                 return fail(status);
             }
             if ((status = detail::launch_qwen_bias_gelu_tanh_bf16(
@@ -1052,18 +1045,18 @@ warp_status_t QwenViT::encode(
             const size_t h_bytes = static_cast<size_t>(total_patches) *
                                    static_cast<size_t>(cfg.hidden_size) * sizeof(__nv_bfloat16);
             if (l == 0U && trace->after_block0 != nullptr) {
-                if (const cudaError_t err = cudaMemcpyAsync(trace->after_block0, d_h, h_bytes,
-                                                            cudaMemcpyDeviceToDevice,
-                                                            compute_stream);
+                if (const cudaError_t err =
+                        cudaMemcpyAsync(trace->after_block0, d_h, h_bytes, cudaMemcpyDeviceToDevice,
+                                        compute_stream);
                     err != cudaSuccess) {
                     return fail(cuda_to_warp(err));
                 }
                 pdl_mark_plain_boundary();
             }
             if ((l + 1U) == cfg.num_layers && trace->after_last_block != nullptr) {
-                if (const cudaError_t err = cudaMemcpyAsync(trace->after_last_block, d_h, h_bytes,
-                                                            cudaMemcpyDeviceToDevice,
-                                                            compute_stream);
+                if (const cudaError_t err =
+                        cudaMemcpyAsync(trace->after_last_block, d_h, h_bytes,
+                                        cudaMemcpyDeviceToDevice, compute_stream);
                     err != cudaSuccess) {
                     return fail(cuda_to_warp(err));
                 }
@@ -1187,11 +1180,11 @@ warp_status_t QwenViT::encode(
     }
 
     if (trace != nullptr && trace->after_merger != nullptr) {
-        if (const cudaError_t err = cudaMemcpyAsync(
-                trace->after_merger, d_out_embeds,
-                static_cast<size_t>(total_merged) * static_cast<size_t>(cfg.out_hidden_size) *
-                    sizeof(__nv_bfloat16),
-                cudaMemcpyDeviceToDevice, compute_stream);
+        if (const cudaError_t err = cudaMemcpyAsync(trace->after_merger, d_out_embeds,
+                                                    static_cast<size_t>(total_merged) *
+                                                        static_cast<size_t>(cfg.out_hidden_size) *
+                                                        sizeof(__nv_bfloat16),
+                                                    cudaMemcpyDeviceToDevice, compute_stream);
             err != cudaSuccess) {
             return fail(cuda_to_warp(err));
         }

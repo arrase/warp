@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use warp_ffi::sys;
 use warp_security::ApiError;
-use warp_tokenizer::gemma4::{
+use warp_tokenizer::qwen35::ClassifyMode;
+use warp_tokenizer::{
     ChatMessage, ContentPart, MessageContent, ResponseFormat, ToolChoice, ToolDefinition,
 };
-use warp_tokenizer::qwen35::ClassifyMode;
 
 pub const MAX_STOP_SEQUENCES: usize = 4;
 pub const MAX_TOP_LOGPROBS: i64 = sys::WARP_MAX_TOP_LOGPROBS as i64;
@@ -150,23 +150,45 @@ impl StopSequences {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningEffortDto {
     None,
+    Off,
     Low,
     Medium,
     High,
+    Xhigh,
+}
+
+impl<'de> Deserialize<'de> for ReasoningEffortDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "off" => Ok(Self::Off),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            _ => Err(de::Error::custom(format!(
+                "unsupported reasoning_effort '{raw}': expected 'none', 'off', 'low', 'medium', 'high', or 'xhigh'"
+            ))),
+        }
+    }
 }
 
 impl ReasoningEffortDto {
     #[must_use]
     pub const fn to_raw(self) -> sys::warp_reasoning_effort_t {
         match self {
-            Self::None => sys::WARP_REASONING_EFFORT_NONE,
+            Self::None | Self::Off => sys::WARP_REASONING_EFFORT_NONE,
             Self::Low => sys::WARP_REASONING_EFFORT_LOW,
             Self::Medium => sys::WARP_REASONING_EFFORT_MEDIUM,
             Self::High => sys::WARP_REASONING_EFFORT_HIGH,
+            Self::Xhigh => sys::WARP_REASONING_EFFORT_XHIGH,
         }
     }
 }
@@ -295,8 +317,8 @@ impl ChatCompletionRequest {
             include_logprobs,
             top_logprobs,
             user_logit_biases,
-            enable_thinking: self.resolved_enable_thinking(),
-            preserve_thinking: self.resolved_preserve_thinking(),
+            enable_thinking: self.explicit_enable_thinking(),
+            preserve_thinking: self.explicit_preserve_thinking(),
             parallel_tool_calls: self.parallel_tool_calls.unwrap_or(true),
             stream: self.stream.unwrap_or(false),
             include_usage: self
@@ -307,33 +329,43 @@ impl ChatCompletionRequest {
     }
 
     #[must_use]
+    pub fn explicit_enable_thinking(&self) -> Option<bool> {
+        self.enable_thinking.or_else(|| {
+            self.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.enable_thinking)
+        })
+    }
+
+    #[must_use]
+    pub fn explicit_preserve_thinking(&self) -> Option<bool> {
+        self.preserve_thinking.or_else(|| {
+            self.chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.preserve_thinking)
+        })
+    }
+
+    #[must_use]
     pub fn resolved_enable_thinking(&self) -> bool {
-        if let Some(explicit) = self.enable_thinking {
-            return explicit;
-        }
-        if let Some(kwargs) = &self.chat_template_kwargs
-            && let Some(explicit) = kwargs.enable_thinking
-        {
+        if let Some(explicit) = self.explicit_enable_thinking() {
             return explicit;
         }
         match self.reasoning_effort {
             Some(
-                ReasoningEffortDto::Low | ReasoningEffortDto::Medium | ReasoningEffortDto::High,
+                ReasoningEffortDto::Low
+                | ReasoningEffortDto::Medium
+                | ReasoningEffortDto::High
+                | ReasoningEffortDto::Xhigh,
             ) => true,
-            Some(ReasoningEffortDto::None) => false,
+            Some(ReasoningEffortDto::None | ReasoningEffortDto::Off) => false,
             None => self.reasoning_budget_tokens.is_some_and(|b| b > 0),
         }
     }
 
     #[must_use]
     pub fn resolved_preserve_thinking(&self) -> bool {
-        self.preserve_thinking
-            .or_else(|| {
-                self.chat_template_kwargs
-                    .as_ref()
-                    .and_then(|k| k.preserve_thinking)
-            })
-            .unwrap_or(false)
+        self.explicit_preserve_thinking().unwrap_or(false)
     }
 
     #[must_use]
@@ -407,8 +439,8 @@ pub struct ValidatedRequestParams {
     pub include_logprobs: bool,
     pub top_logprobs: u32,
     pub user_logit_biases: Vec<sys::warp_logit_bias_t>,
-    pub enable_thinking: bool,
-    pub preserve_thinking: bool,
+    pub enable_thinking: Option<bool>,
+    pub preserve_thinking: Option<bool>,
     pub parallel_tool_calls: bool,
     pub stream: bool,
     pub include_usage: bool,

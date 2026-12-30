@@ -152,11 +152,15 @@ PipelineARuntime::create(const warp_prober_result_t& prober, int device_index,
     out->graphs_budget_ =
         std::make_unique<CudaGraphsPoolBudget>(out->tier_budget_.cuda_graphs_pool_bytes);
 
+    const uint64_t usable_vram_bytes = (prober.vram_usable_bytes > 0ULL)
+                                           ? prober.vram_usable_bytes
+                                           : out->tier_budget_.vram_usable_bytes;
     auto scratch_res = ScratchArena::create(
         *out->reservoir_, *out->quiescer_,
         ScratchArenaConfig{.slab_bytes = out->tier_budget_.va_scratch_bytes,
                            .encoder_region_bytes = kVmmDefaultEncoderRegionBytes,
-                           .persistent_bytes = kDefaultPersistentScratchBytes});
+                           .persistent_bytes =
+                               default_persistent_scratch_bytes_for_vram(usable_vram_bytes)});
     if (!scratch_res.ok()) {
         return Result<std::unique_ptr<PipelineARuntime>>::failure(
             std::format("failed to create ScratchArena: {}", scratch_res.error));

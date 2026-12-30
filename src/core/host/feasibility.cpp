@@ -643,8 +643,7 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
 }
 
 [[nodiscard]] uint32_t parse_vision_encoder_borrow_pages(const nlohmann::json& meta,
-                                                         uint64_t vision_bytes,
-                                                         uint32_t arch_id) {
+                                                         uint64_t vision_bytes, uint32_t arch_id) {
     if (vision_bytes == 0ULL) {
         return 0U;
     }
@@ -1146,17 +1145,12 @@ struct PersistentAndStagingSizes {
     qsa_cfg.mrope_section = {qsa_cfg.rotary_dim / 2U, 0U, 0U};
     qsa_cfg.mrope_interleaved = false;
     qsa_cfg.kv_codec = qsa::QsaKvCodec::Int8;
-    return align_up_u64(
-        static_cast<uint64_t>(qsa::compute_qsa_tail_state_bytes(
-            qsa_cfg, batch, spec.kv.global_layers, qsa::kQsaMaxSpecWindow)),
-        kStageFieldAlign);
+    return align_up_u64(static_cast<uint64_t>(qsa::compute_qsa_tail_state_bytes(
+                            qsa_cfg, batch, spec.kv.global_layers, qsa::kQsaMaxSpecWindow)),
+                        kStageFieldAlign);
 }
 
-[[nodiscard]] uint64_t compute_qwen4_ple_conv_persistent_bytes(const ModelFootprintSpec& spec,
-                                                               uint32_t batch) noexcept {
-    if (!spec.has_ple()) {
-        return 0ULL;
-    }
+[[nodiscard]] ple::PleConfig make_ple_config(const ModelFootprintSpec& spec) noexcept {
     ple::PleConfig ple_cfg{};
     if (spec.vocab_size > 0U) {
         ple_cfg.vocab_size = spec.vocab_size;
@@ -1164,6 +1158,15 @@ struct PersistentAndStagingSizes {
     if (spec.hidden_size > 0U) {
         ple_cfg.hidden_size = spec.hidden_size;
     }
+    return ple_cfg;
+}
+
+[[nodiscard]] uint64_t compute_qwen4_ple_conv_persistent_bytes(const ModelFootprintSpec& spec,
+                                                               uint32_t batch) noexcept {
+    if (!spec.has_ple()) {
+        return 0ULL;
+    }
+    const ple::PleConfig ple_cfg = make_ple_config(spec);
     return align_up_u64(ple::compute_ple_conv_state_bytes(ple_cfg, batch), kStageFieldAlign) +
            align_up_u64(ple::compute_ple_conv_stage_bytes(ple_cfg, batch, ple::kPleMaxSpecWindow),
                         kStageFieldAlign);
@@ -1831,8 +1834,13 @@ void compute_gdn_vram_and_pinned(const ModelFootprintSpec& spec, uint32_t max_ba
     out_gdn_vram = gdn::gdn_vram_bytes(static_cast<int>(spec.gdn.layers),
                                        static_cast<int>(max_batch), spec_steps, gdn_cfg);
     if (prefix_cache) {
-        out_gdn_pinned = gdn::gdn_snapshot_pinned_bytes(static_cast<int>(spec.gdn.layers),
-                                                        static_cast<int>(max_batch), gdn_cfg);
+        const int snap_slots = gdn::gdn_snapshot_pool_slots(static_cast<int>(max_batch));
+        out_gdn_pinned =
+            gdn::gdn_snapshot_pinned_bytes(static_cast<int>(spec.gdn.layers), snap_slots, gdn_cfg);
+        if (spec.has_ple() && snap_slots > 0) {
+            out_gdn_pinned += ple::compute_ple_conv_state_bytes(make_ple_config(spec),
+                                                                static_cast<uint32_t>(snap_slots));
+        }
     }
 }
 
@@ -3132,7 +3140,8 @@ BudgetSnapshot BudgetSnapshot::from_prober(const warp_prober_result_t& prober,
     snap.host.effective_host_total_bytes = (prober.effective_host_total_bytes > 0ULL)
                                                ? prober.effective_host_total_bytes
                                                : prober.host_mem_total_bytes;
-    snap.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+    snap.persistent_scratch_capacity_bytes =
+        default_persistent_scratch_bytes_for_vram(snap.vram_usable_bytes);
     return snap;
 }
 
@@ -3171,7 +3180,8 @@ BudgetSnapshot BudgetSnapshot::from_tier_and_host(const TierBudget& tier,
     snap.host.effective_host_total_bytes = (host.effective_host_total_bytes > 0ULL)
                                                ? host.effective_host_total_bytes
                                                : host.meminfo.mem_total_bytes;
-    snap.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+    snap.persistent_scratch_capacity_bytes =
+        default_persistent_scratch_bytes_for_vram(snap.vram_usable_bytes);
     return snap;
 }
 
@@ -3208,9 +3218,10 @@ BudgetSnapshot BudgetSnapshot::from_c(const warp_feasibility_budget_t& c_budget)
     snap.host.ram_used_by_models_bytes = c_budget.host_ram_used_by_models_bytes;
     snap.host.rlimit_memlock_remaining_bytes = c_budget.rlimit_memlock_remaining_bytes;
     snap.host.effective_host_total_bytes = c_budget.effective_host_total_bytes;
-    snap.persistent_scratch_capacity_bytes = (c_budget.persistent_scratch_capacity_bytes > 0ULL)
-                                                 ? c_budget.persistent_scratch_capacity_bytes
-                                                 : kDefaultPersistentScratchBytes;
+    snap.persistent_scratch_capacity_bytes =
+        (c_budget.persistent_scratch_capacity_bytes > 0ULL)
+            ? c_budget.persistent_scratch_capacity_bytes
+            : default_persistent_scratch_bytes_for_vram(snap.vram_usable_bytes);
     snap.persistent_scratch_used_bytes = c_budget.persistent_scratch_used_bytes;
     return snap;
 }

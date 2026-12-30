@@ -28,6 +28,7 @@ from warp_bench.bench_suite import (
     reference_matches,
     run_audio_dsp_bench,
     run_image_dsp_bench,
+    run_qwen4_tokenizer_bench,
     run_warp_bench,
 )
 
@@ -292,7 +293,11 @@ def _make_fake_subprocess(
         out_path.write_text(json.dumps(doc), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    dsp_bins = {"bench_image_dsp": "image_dsp", "bench_audio_dsp": "audio_dsp"}
+    dsp_bins = {
+        "bench_image_dsp": "image_dsp",
+        "bench_audio_dsp": "audio_dsp",
+        "bench_qwen4_tokenizer": "qwen4_tokenizer",
+    }
 
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         recorded_cmds.append(cmd)
@@ -348,6 +353,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_tokenizer.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref_gemma4_12b.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -414,6 +420,7 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
     (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_tokenizer.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref_gemma4_12b.json").write_text(
@@ -483,6 +490,7 @@ def test_check_passes_fresh_tmp_reference_when_reference_missing_or_corrupt(
     (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_tokenizer.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     if ref_state == "corrupt":
@@ -538,57 +546,23 @@ def test_check_fails_on_missing_baseline_or_diff_failure(
 
     baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
     baselines_dir.mkdir(parents=True)
-    (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_vmm = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
-    assert rc_missing_vmm == 1
-    assert "l1_vmm.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_vmm.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_attn = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
-    assert rc_missing_attn == 1
-    assert "l1_attn.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_attn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_gdn = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
-    assert rc_missing_gdn == 1
-    assert "l1_gdn.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_moe = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
-    assert rc_missing_moe == 1
-    assert "l1_moe_gpu.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_moe_cpu = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
-    assert rc_missing_moe_cpu == 1
-    assert "l1_moe_cpu.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_qwen4_prims = main(
-        ["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)]
+    independent_files = (
+        "l1_prober.json",
+        "l1_vmm.json",
+        "l1_attn.json",
+        "l1_gdn.json",
+        "l1_moe_gpu.json",
+        "l1_moe_cpu.json",
+        "l1_qwen4_prims.json",
+        "l1_image_dsp.json",
+        "l1_audio_dsp.json",
+        "l1_qwen4_tokenizer.json",
     )
-    assert rc_missing_qwen4_prims == 1
-    assert "l1_qwen4_prims.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_dsp = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
-    assert rc_missing_dsp == 1
-    assert "l1_image_dsp.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
-
-    rc_missing_audio_dsp = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
-    assert rc_missing_audio_dsp == 1
-    assert "l1_audio_dsp.json" in capsys.readouterr().err
-
-    (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    for filename in independent_files:
+        rc_missing_file = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
+        assert rc_missing_file == 1
+        assert filename in capsys.readouterr().err
+        (baselines_dir / filename).write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
 
     for failing_suite in (
         "prober",
@@ -600,6 +574,7 @@ def test_check_fails_on_missing_baseline_or_diff_failure(
         "qwen4_prims",
         "image_dsp",
         "audio_dsp",
+        "qwen4_tokenizer",
     ):
         monkeypatch.setattr(
             subprocess,
@@ -645,6 +620,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_prims.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_audio_dsp.json",
+        benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_tokenizer.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l2_gemma4_12b.json",
@@ -721,6 +697,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         "qwen4_prims",
         "image_dsp",
         "audio_dsp",
+        "qwen4_tokenizer",
         "io",
         "gemm_ref",
         "gemm_int4",
@@ -766,6 +743,7 @@ def test_update_refuses_to_write_any_json_when_throttled(
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_prims.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_audio_dsp.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_tokenizer.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l2_gemma4_12b.json").exists()
@@ -843,6 +821,7 @@ def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_i
     (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_tokenizer.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
 
     recorded: list[list[str]] = []
@@ -944,6 +923,7 @@ def test_check_runs_l2_when_baseline_present_and_respects_skip_l2(
     (baselines_dir / "l1_qwen4_prims.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_qwen4_tokenizer.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l2_gemma4_12b.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -1145,13 +1125,15 @@ def test_gemm_ref_filename_registry_fallback_and_validation() -> None:
     assert l2_baseline_filename("gemma4:12b-it-qat") == "l2_gemma4_12b.json"
     assert l2_baseline_filename("gemma4:26b-a4b-it-qat") == "l2_gemma4_26b.json"
     assert l2_baseline_filename("pplx-decider:4b") == "l2_pplx_decider_4b.json"
+    assert l2_baseline_filename("qwen4:35b-a3b") == "l2_qwen4_35b_a3b.json"
     assert bench_suite.l3_baseline_filename("gemma4:12b-it-qat") == "l3_gemma4_12b.json"
     assert bench_suite.l3_baseline_filename("gemma4:26b-a4b-it-qat") == "l3_gemma4_26b.json"
     assert bench_suite.l3_baseline_filename("pplx-decider:4b") == "l3_pplx_decider_4b.json"
+    assert bench_suite.l3_baseline_filename("qwen4:35b-a3b") == "l3_qwen4_35b_a3b.json"
     with pytest.raises(ValueError, match="unsupported L2 --model-id"):
-        l2_baseline_filename("qwen4:35b-a3b")
+        l2_baseline_filename("unknown:model")
     with pytest.raises(ValueError, match="unsupported L3 --model-id"):
-        bench_suite.l3_baseline_filename("qwen4:35b-a3b")
+        bench_suite.l3_baseline_filename("unknown:model")
 
 
 def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
@@ -1188,6 +1170,7 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
     assert (baselines_dir / "l1_qwen4_prims.json").is_file()
     assert (baselines_dir / "l1_image_dsp.json").is_file()
     assert (baselines_dir / "l1_audio_dsp.json").is_file()
+    assert (baselines_dir / "l1_qwen4_tokenizer.json").is_file()
     assert (baselines_dir / "l1_io.json").is_file()
     assert (baselines_dir / "l1_gemm_sm120a.json").is_file()
     assert (baselines_dir / "l2_pplx_decider_4b.json").is_file()
@@ -1335,6 +1318,7 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
         baselines_dir / "l1_qwen4_prims.json",
         baselines_dir / "l1_image_dsp.json",
         baselines_dir / "l1_audio_dsp.json",
+        baselines_dir / "l1_qwen4_tokenizer.json",
         baselines_dir / "l1_io.json",
         baselines_dir / "l1_gemm_int4.json",
         baselines_dir / "l1_gemm_sm120a.json",
@@ -1671,6 +1655,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "l1_qwen4_prims.json",
         "l1_image_dsp.json",
         "l1_audio_dsp.json",
+        "l1_qwen4_tokenizer.json",
         "l1_io.json",
         "l1_vision.json",
         "l2_gemma4_26b.json",
@@ -1828,6 +1813,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         baselines_dir / "l1_qwen4_prims.json",
         baselines_dir / "l1_image_dsp.json",
         baselines_dir / "l1_audio_dsp.json",
+        baselines_dir / "l1_qwen4_tokenizer.json",
         baselines_dir / "l1_io.json",
         baselines_dir / "l1_gemm_int4.json",
         baselines_dir / "l1_vision.json",
@@ -2880,3 +2866,227 @@ def test_qwen4_prims_standalone_and_qwen4_gemm_ref(
     out = capsys.readouterr().out
     assert "RUN l1_qwen4_prims" in out
     assert "SKIP l1_gemm_ref" in out
+
+
+def test_qwen4_tokenizer_suite_standalone_update_check_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert parse_suites_filter("qwen4_tokenizer,qwen_vit") == {"qwen4_tokenizer", "qwen_vit"}
+    benchmarks_dir = tmp_path / "benchmarks"
+    custom_tok_bin = tmp_path / "bin" / "bench_qwen4_tokenizer"
+
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--suites",
+            "qwen4_tokenizer",
+            "--qwen4-tokenizer-bin",
+            str(custom_tok_bin),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    tok_baseline = benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_qwen4_tokenizer.json"
+    assert tok_baseline.is_file()
+    assert not [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    tok_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "bench_qwen4_tokenizer"]
+    assert len(tok_cmds) == 1
+    assert tok_cmds[0][0] == str(custom_tok_bin.resolve())
+    assert tok_cmds[0][tok_cmds[0].index("--gpu-slug") + 1] == "rtx5060ti_16g"
+
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--suites",
+            "qwen4_tokenizer",
+            "--qwen4-tokenizer-bin",
+            str(custom_tok_bin),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l1_qwen4_tokenizer" in capsys.readouterr().out
+
+    recorded_err: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _make_fake_subprocess(bench_fail_suite="qwen4_tokenizer", recorded_cmds=recorded_err),
+    )
+    with pytest.raises(RuntimeError, match="bench_qwen4_tokenizer failed: qwen4_tokenizer boom"):
+        run_qwen4_tokenizer_bench(custom_tok_bin, "rtx5060ti_16g", tmp_path / "out.json")
+
+
+def _make_fake_subprocess_with_l3(recorded_cmds: list[list[str]]) -> Any:
+    base = _make_fake_subprocess(recorded_cmds=recorded_cmds)
+
+    def _run(cmd: list[str], **kwargs: Any) -> Any:
+        if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py":
+            recorded_cmds.append(cmd)
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            model_val = cmd[cmd.index("--model") + 1]
+            out_path.write_text(json.dumps(make_bench_doc(model_id=model_val)), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return base(cmd, **kwargs)
+
+    return _run
+
+
+def test_qwen4_35b_a3b_l1_l2_l3_update_with_embed_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    qwen4_warp = write_fake_warp(
+        tmp_path / "qwen4.warp",
+        b'{"model_id":"qwen4:35b-a3b"}',
+        extra_sections=[("vision", b"qwenvit27")],
+    )
+    embg2_warp = write_fake_warp(
+        tmp_path / "embeddinggemma-2.warp",
+        b'{"model_id":"embeddinggemma-2:latest"}',
+        extra_sections=[("vision", b"vit16")],
+    )
+    warp_bin = tmp_path / "warp"
+    warp_bin.write_bytes(b"")
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_with_l3(recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(qwen4_warp),
+            "--embed-file",
+            str(embg2_warp),
+            "--warp-bin",
+            str(warp_bin),
+            "--suites",
+            "qwen_vit,qwen4_tokenizer,l2,l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    for name in ("l1_qwen_vit.json", "l1_qwen4_tokenizer.json", "l2_qwen4_35b_a3b.json", "l3_qwen4_35b_a3b.json"):
+        assert (baselines_dir / name).is_file()
+    assert not (baselines_dir / "l1_vision.json").exists()
+
+    bench_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    vit_cmd = next(cmd for cmd in bench_cmds if cmd[cmd.index("--level") + 1] == "l1")
+    assert vit_cmd[vit_cmd.index("--suite") + 1] == "qwen_vit"
+    assert vit_cmd[vit_cmd.index("--file") + 1] == str(qwen4_warp)
+    assert vit_cmd[vit_cmd.index("--embed-file") + 1] == str(embg2_warp)
+
+    l2_cmd = next(cmd for cmd in bench_cmds if cmd[cmd.index("--level") + 1] == "l2")
+    assert l2_cmd[l2_cmd.index("--model") + 1] == "qwen4:35b-a3b"
+    assert l2_cmd[l2_cmd.index("--file") + 1] == str(qwen4_warp)
+
+    serve_cmds = [cmd for cmd in recorded_upd if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py"]
+    assert len(serve_cmds) == 1
+    assert serve_cmds[0][serve_cmds[0].index("--model") + 1] == "qwen4:35b-a3b"
+    assert serve_cmds[0][serve_cmds[0].index("--extra-model-path") + 1] == str(embg2_warp)
+    assert "--server-arg=--speculative" in serve_cmds[0]
+    assert "--server-arg=disabled" in serve_cmds[0]
+    assert "--server-arg=--disable-prefix-cache" not in serve_cmds[0]
+
+
+def test_qwen4_35b_a3b_check_auto_embed_and_zero_collision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    qwen4_warp = write_fake_warp(
+        tmp_path / "qwen4.warp",
+        b'{"model_id":"qwen4:35b-a3b"}',
+        extra_sections=[("vision", b"qwenvit27")],
+    )
+    embg2_warp = write_fake_warp(
+        tmp_path / "embeddinggemma-2.warp",
+        b'{"model_id":"embeddinggemma-2:latest"}',
+        extra_sections=[("vision", b"vit16")],
+    )
+    gemma4_26b_warp = write_fake_warp(
+        tmp_path / "gemma4_26b.warp",
+        b'{"model_id":"gemma4:26b-a4b-it-qat"}',
+        extra_sections=[("vision", b"vit27")],
+    )
+    warp_bin = tmp_path / "warp"
+    warp_bin.write_bytes(b"")
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+    baselines_dir.mkdir(parents=True)
+    for name, mid in (
+        ("l1_qwen_vit.json", "qwen4:35b-a3b"),
+        ("l1_qwen4_tokenizer.json", None),
+        ("l2_qwen4_35b_a3b.json", "qwen4:35b-a3b"),
+        ("l3_qwen4_35b_a3b.json", "qwen4:35b-a3b"),
+    ):
+        (baselines_dir / name).write_text(json.dumps(make_bench_doc(model_id=mid)), encoding="utf-8")
+
+    # Auto-detects embeddinggemma-2 from --warp-file for both qwen_vit --embed-file and L3 --extra-model-path.
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess_with_l3(recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(qwen4_warp),
+            "--warp-file",
+            str(embg2_warp),
+            "--model-id",
+            "qwen4:35b-a3b",
+            "--warp-bin",
+            str(warp_bin),
+            "--suites",
+            "qwen_vit,qwen4_tokenizer,l2,l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    out = capsys.readouterr().out
+    assert "RUN l1_qwen_vit" in out
+    assert "RUN l1_qwen4_tokenizer" in out
+    assert "RUN l2_qwen4_35b_a3b" in out
+    assert "RUN l3_qwen4_35b_a3b" in out
+    vit_cmd = next(
+        cmd for cmd in recorded_chk if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
+    )
+    assert vit_cmd[vit_cmd.index("--embed-file") + 1] == str(embg2_warp)
+    serve_cmd = next(cmd for cmd in recorded_chk if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py")
+    assert serve_cmd[serve_cmd.index("--extra-model-path") + 1] == str(embg2_warp)
+
+    # Gemma4 26B vision section must NOT satisfy qwen_vit (zero collision).
+    rc_bad = main(
+        [
+            "check",
+            "--warp-file",
+            str(gemma4_26b_warp),
+            "--suites",
+            "qwen_vit",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_bad == 1
+    assert "matched no provided --warp-file with a 'vision' section" in capsys.readouterr().err

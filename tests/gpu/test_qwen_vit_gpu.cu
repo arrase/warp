@@ -168,9 +168,9 @@ void finalize_packed_weights(PackedQwenWeights& out, cudaStream_t copy_stream) {
     // slice edges while satisfying CudaPinned::pin_range's kHugePageAlign2M alignment contract.
     constexpr size_t kAlign2M = static_cast<size_t>(kHugePageAlign2M);
     const size_t mapped = out.pinned.mapped_size();
-    const size_t slice_bytes =
-        (mapped > PinnedWarpLoader::kRegisterSliceBytes) ? PinnedWarpLoader::kRegisterSliceBytes
-                                                         : std::max<size_t>(kAlign2M, mapped / 2U);
+    const size_t slice_bytes = (mapped > PinnedWarpLoader::kRegisterSliceBytes)
+                                   ? PinnedWarpLoader::kRegisterSliceBytes
+                                   : std::max<size_t>(kAlign2M, mapped / 2U);
     const size_t step = ((slice_bytes + kAlign2M - 1U) / kAlign2M) * kAlign2M;
     for (size_t off = 0U; off < mapped; off += step) {
         const size_t len = std::min(step, mapped - off);
@@ -195,8 +195,8 @@ void finalize_packed_weights(PackedQwenWeights& out, cudaStream_t copy_stream) {
     out.pinned_folded = std::move(*pf_res.value);
     ASSERT_EQ(fold_qwen_patch_embed_weight_host(
                   out.cfg.hidden_size, out.cfg.temporal_patch_size, out.cfg.patch_size,
-                  reinterpret_cast<const __nv_bfloat16*>(
-                      out.host_src.host_base + out.host_src.non_layer.patch_embed_proj_w),
+                  reinterpret_cast<const __nv_bfloat16*>(out.host_src.host_base +
+                                                         out.host_src.non_layer.patch_embed_proj_w),
                   reinterpret_cast<__nv_bfloat16*>(out.pinned_folded.data())),
               WARP_OK);
     ASSERT_TRUE(out.pinned_folded.register_with_cuda(HostRegisterMode::Portable).ok());
@@ -229,7 +229,8 @@ void finalize_packed_weights(PackedQwenWeights& out, cudaStream_t copy_stream) {
 
     out.vram_src = out.host_src;
     out.vram_src.is_vram_resident = true;
-    out.vram_src.vram_base = static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out.vram.data()));
+    out.vram_src.vram_base =
+        static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out.vram.data()));
     out.vram_src.vram_total_bytes = out.vram.size();
     out.vram_src.host_base = nullptr;
     out.vram_src.host_total_bytes = 0U;
@@ -330,9 +331,8 @@ void pack_qwen_weights_from_reader(const Reader& reader, std::string_view prefix
 
     std::byte* const base = out.pinned.data();
     const std::string pfx(prefix);
-    ASSERT_NO_FATAL_FAILURE(
-        copy_bf16_tensor(reader, pfx + "patch_embed.proj.weight",
-                         base + nlo.patch_embed_proj_w, patch_w_bytes));
+    ASSERT_NO_FATAL_FAILURE(copy_bf16_tensor(reader, pfx + "patch_embed.proj.weight",
+                                             base + nlo.patch_embed_proj_w, patch_w_bytes));
     ASSERT_NO_FATAL_FAILURE(copy_bf16_tensor(reader, pfx + "patch_embed.proj.bias",
                                              base + nlo.patch_embed_proj_b, e_bytes));
     ASSERT_NO_FATAL_FAILURE(
@@ -341,8 +341,10 @@ void pack_qwen_weights_from_reader(const Reader& reader, std::string_view prefix
     for (uint32_t l = 0U; l < cfg.num_layers; ++l) {
         std::byte* const lb = base + blobs[static_cast<size_t>(l)].byte_offset;
         const std::string lp = std::format("{}blocks.{}.", pfx, l);
-        ASSERT_NO_FATAL_FAILURE(copy_bf16_tensor(reader, lp + "norm1.weight", lb + bo.norm1_w, e_bytes));
-        ASSERT_NO_FATAL_FAILURE(copy_bf16_tensor(reader, lp + "norm1.bias", lb + bo.norm1_b, e_bytes));
+        ASSERT_NO_FATAL_FAILURE(
+            copy_bf16_tensor(reader, lp + "norm1.weight", lb + bo.norm1_w, e_bytes));
+        ASSERT_NO_FATAL_FAILURE(
+            copy_bf16_tensor(reader, lp + "norm1.bias", lb + bo.norm1_b, e_bytes));
         ASSERT_NO_FATAL_FAILURE(
             copy_bf16_tensor(reader, lp + "attn.qkv.weight", lb + bo.qkv_w, 3U * ee_bytes));
         ASSERT_NO_FATAL_FAILURE(
@@ -351,8 +353,10 @@ void pack_qwen_weights_from_reader(const Reader& reader, std::string_view prefix
             copy_bf16_tensor(reader, lp + "attn.proj.weight", lb + bo.proj_w, ee_bytes));
         ASSERT_NO_FATAL_FAILURE(
             copy_bf16_tensor(reader, lp + "attn.proj.bias", lb + bo.proj_b, e_bytes));
-        ASSERT_NO_FATAL_FAILURE(copy_bf16_tensor(reader, lp + "norm2.weight", lb + bo.norm2_w, e_bytes));
-        ASSERT_NO_FATAL_FAILURE(copy_bf16_tensor(reader, lp + "norm2.bias", lb + bo.norm2_b, e_bytes));
+        ASSERT_NO_FATAL_FAILURE(
+            copy_bf16_tensor(reader, lp + "norm2.weight", lb + bo.norm2_w, e_bytes));
+        ASSERT_NO_FATAL_FAILURE(
+            copy_bf16_tensor(reader, lp + "norm2.bias", lb + bo.norm2_b, e_bytes));
         ASSERT_NO_FATAL_FAILURE(
             copy_bf16_tensor(reader, lp + "mlp.linear_fc1.weight", lb + bo.mlp_fc1_w, ffn_e_bytes));
         ASSERT_NO_FATAL_FAILURE(
@@ -468,8 +472,8 @@ void load_real_qwen_weights_from_warp(const std::filesystem::path& warp_path,
     for (uint32_t l = 0U; l < cfg.num_layers; ++l) {
         const uint64_t lo = cfg.layer_offsets[static_cast<size_t>(l)];
         const uint64_t ls = cfg.layer_sizes[static_cast<size_t>(l)];
-        src.layers.push_back({.byte_offset = static_cast<size_t>(lo),
-                              .byte_size = static_cast<size_t>(ls)});
+        src.layers.push_back(
+            {.byte_offset = static_cast<size_t>(lo), .byte_size = static_cast<size_t>(ls)});
         const std::string p = std::format("model.visual.blocks.{}.", l);
         auto rel = [&](std::string_view suffix, size_t& field) {
             const WarpTensorDesc* d = req(p + std::string(suffix));
@@ -518,8 +522,8 @@ void load_real_qwen_weights_from_warp(const std::filesystem::path& warp_path,
     out.pinned_folded = std::move(*pf_res.value);
     ASSERT_EQ(fold_qwen_patch_embed_weight_host(
                   cfg.hidden_size, cfg.temporal_patch_size, cfg.patch_size,
-                  reinterpret_cast<const __nv_bfloat16*>(
-                      src.host_base + src.non_layer.patch_embed_proj_w),
+                  reinterpret_cast<const __nv_bfloat16*>(src.host_base +
+                                                         src.non_layer.patch_embed_proj_w),
                   reinterpret_cast<__nv_bfloat16*>(out.pinned_folded.data())),
               WARP_OK);
     ASSERT_TRUE(out.pinned_folded.register_with_cuda(HostRegisterMode::Portable).ok());
@@ -531,10 +535,10 @@ void load_real_qwen_weights_from_warp(const std::filesystem::path& warp_path,
     auto vram_res = CudaDeviceArena::allocate(out.pinned.size());
     ASSERT_TRUE(vram_res.ok()) << vram_res.error;
     out.vram = std::move(*vram_res.value);
-    ASSERT_EQ(qwen_copy_h2d_async(
-                  static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out.vram.data())),
-                  src.host_base, src.host_total_bytes, src.pinned_ranges, copy_stream),
-              WARP_OK);
+    ASSERT_EQ(
+        qwen_copy_h2d_async(static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out.vram.data())),
+                            src.host_base, src.host_total_bytes, src.pinned_ranges, copy_stream),
+        WARP_OK);
 
     auto vf_res = CudaDeviceArena::allocate(folded_bytes);
     ASSERT_TRUE(vf_res.ok()) << vf_res.error;
@@ -549,7 +553,8 @@ void load_real_qwen_weights_from_warp(const std::filesystem::path& warp_path,
     out.host_src = std::move(src);
     out.vram_src = out.host_src;
     out.vram_src.is_vram_resident = true;
-    out.vram_src.vram_base = static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out.vram.data()));
+    out.vram_src.vram_base =
+        static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out.vram.data()));
     out.vram_src.vram_total_bytes = out.vram.size();
     out.vram_src.host_base = nullptr;
     out.vram_src.host_total_bytes = 0U;
@@ -691,9 +696,8 @@ TEST_F(QwenViTGpuTest, SyntheticStageByStageAndModeParity) {
         ASSERT_TRUE(d_fold_res.ok());
         auto* const d_fold = static_cast<__nv_bfloat16*>(d_fold_res.value->data());
         fill_bf16_sentinel(d_fold, folded_elems, compute_stream_);
-        const auto* const d_raw_w = reinterpret_cast<const __nv_bfloat16*>(
-            static_cast<uintptr_t>(packed.vram_src.vram_base +
-                                   packed.vram_src.non_layer.patch_embed_proj_w));
+        const auto* const d_raw_w = reinterpret_cast<const __nv_bfloat16*>(static_cast<uintptr_t>(
+            packed.vram_src.vram_base + packed.vram_src.non_layer.patch_embed_proj_w));
         ASSERT_EQ(fold_qwen_patch_embed_weight_gpu(cfg.hidden_size, cfg.temporal_patch_size,
                                                    cfg.patch_size, d_raw_w, d_fold,
                                                    compute_stream_),
@@ -752,8 +756,8 @@ TEST_F(QwenViTGpuTest, SyntheticStageByStageAndModeParity) {
                   WARP_OK);
 
         std::vector<double> got_pf;
-        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(
-            pf_ptr, 32U * 768U, compute_stream_, "patch_rows_folded", got_pf));
+        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(pf_ptr, 32U * 768U, compute_stream_,
+                                                                "patch_rows_folded", got_pf));
         ASSERT_NO_FATAL_FAILURE(check_golden(*golden_, "synth.patch_rows_folded_f32", got_pf,
                                              0.99999, 5.0e-3, "patch_rows_folded"));
     }
@@ -799,9 +803,8 @@ TEST_F(QwenViTGpuTest, SyntheticStageByStageAndModeParity) {
             const double inv_f = 1.0 / std::pow(10000.0, static_cast<double>(2 * i) / 36.0);
             for (int p = 0; p < 6; ++p) {
                 const double ang = static_cast<double>(p) * inv_f;
-                h_cs[(static_cast<size_t>(p) * 18U) + static_cast<size_t>(i)] =
-                    make_float2(static_cast<float>(std::cos(ang)),
-                                static_cast<float>(std::sin(ang)));
+                h_cs[(static_cast<size_t>(p) * 18U) + static_cast<size_t>(i)] = make_float2(
+                    static_cast<float>(std::cos(ang)), static_cast<float>(std::sin(ang)));
             }
         }
 
@@ -846,10 +849,10 @@ TEST_F(QwenViTGpuTest, SyntheticStageByStageAndModeParity) {
 
         std::vector<double> q_pad_f64;
         std::vector<double> k_pad_f64;
-        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(
-            q_ptr, pad_elems, compute_stream_, "rope_q_pad", q_pad_f64));
-        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(
-            k_ptr, pad_elems, compute_stream_, "rope_k_pad", k_pad_f64));
+        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(q_ptr, pad_elems, compute_stream_,
+                                                                "rope_q_pad", q_pad_f64));
+        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(k_ptr, pad_elems, compute_stream_,
+                                                                "rope_k_pad", k_pad_f64));
 
         std::vector<double> q_unpad;
         std::vector<double> k_unpad;
@@ -868,10 +871,10 @@ TEST_F(QwenViTGpuTest, SyntheticStageByStageAndModeParity) {
                 }
             }
         }
-        ASSERT_NO_FATAL_FAILURE(check_golden(*golden_, "synth.rope_q_out_bf16", q_unpad, 0.99999,
-                                             2.0e-2, "rope_q"));
-        ASSERT_NO_FATAL_FAILURE(check_golden(*golden_, "synth.rope_k_out_bf16", k_unpad, 0.99999,
-                                             2.0e-2, "rope_k"));
+        ASSERT_NO_FATAL_FAILURE(
+            check_golden(*golden_, "synth.rope_q_out_bf16", q_unpad, 0.99999, 2.0e-2, "rope_q"));
+        ASSERT_NO_FATAL_FAILURE(
+            check_golden(*golden_, "synth.rope_k_out_bf16", k_unpad, 0.99999, 2.0e-2, "rope_k"));
     }
 
     // 3. Full 2-image synthetic pipeline with stage-by-stage trace hooks & mode parity.
@@ -938,18 +941,18 @@ TEST_F(QwenViTGpuTest, SyntheticStageByStageAndModeParity) {
     std::vector<double> got_b1;
     std::vector<double> got_out;
     std::vector<double> got_mg;
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_pe, patch_elems, compute_stream_,
-                                                            "synth_pe", got_pe));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_pos, patch_elems, compute_stream_,
-                                                            "synth_pos", got_pos));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_b0, patch_elems, compute_stream_,
-                                                            "synth_b0", got_b0));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_b1, patch_elems, compute_stream_,
-                                                            "synth_b1", got_b1));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_out, out_elems, compute_stream_,
-                                                            "synth_out", got_out));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_mg, out_elems, compute_stream_,
-                                                            "synth_mg", got_mg));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_pe, patch_elems, compute_stream_, "synth_pe", got_pe));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_pos, patch_elems, compute_stream_, "synth_pos", got_pos));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_b0, patch_elems, compute_stream_, "synth_b0", got_b0));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_b1, patch_elems, compute_stream_, "synth_b1", got_b1));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_out, out_elems, compute_stream_, "synth_out", got_out));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_mg, out_elems, compute_stream_, "synth_mg", got_mg));
 
     ASSERT_NO_FATAL_FAILURE(
         check_golden(*golden_, "synth.patch_embed_out_f32", got_pe, 0.9999, 5.0e-2, "synth_vram"));
@@ -1011,9 +1014,8 @@ TEST_F(QwenViTGpuTest, RealHf27LayerGoldenAndMultiImageBitExactIsolation) {
         const std::string_view pfx =
             ckpt_res.value->contains("model.visual.patch_embed.proj.weight") ? "model.visual."
                                                                              : "visual.";
-        ASSERT_NO_FATAL_FAILURE(
-            pack_qwen_weights_from_reader(*ckpt_res.value, pfx, QwenViTConfig{}, real_w,
-                                          copy_stream_));
+        ASSERT_NO_FATAL_FAILURE(pack_qwen_weights_from_reader(*ckpt_res.value, pfx, QwenViTConfig{},
+                                                              real_w, copy_stream_));
     }
 
     const QwenViTConfig& cfg = real_w.cfg;
@@ -1084,14 +1086,14 @@ TEST_F(QwenViTGpuTest, RealHf27LayerGoldenAndMultiImageBitExactIsolation) {
     std::vector<double> got_b26;
     std::vector<double> got_vram_out;
     std::vector<uint16_t> batched_bits;
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_pe, patch_elems, compute_stream_,
-                                                            "hf_pe", got_pe));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_b0, patch_elems, compute_stream_,
-                                                            "hf_b0", got_b0));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_b13, patch_elems, compute_stream_,
-                                                            "hf_b13", got_b13));
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_b26, patch_elems, compute_stream_,
-                                                            "hf_b26", got_b26));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_pe, patch_elems, compute_stream_, "hf_pe", got_pe));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_b0, patch_elems, compute_stream_, "hf_b0", got_b0));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_b13, patch_elems, compute_stream_, "hf_b13", got_b13));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_b26, patch_elems, compute_stream_, "hf_b26", got_b26));
     ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(
         d_out, out_elems, compute_stream_, "hf_vram_out", got_vram_out, &batched_bits));
 
@@ -1107,8 +1109,8 @@ TEST_F(QwenViTGpuTest, RealHf27LayerGoldenAndMultiImageBitExactIsolation) {
         check_golden(*golden_, "hf_vit.blocks.13.out_f32", got_b13, 0.9995, 5.0, "hf_vram"));
     ASSERT_NO_FATAL_FAILURE(
         check_golden(*golden_, "hf_vit.blocks.26.out_f32", got_b26, 0.9992, 1024.0, "hf_vram"));
-    ASSERT_NO_FATAL_FAILURE(check_golden(*golden_, "hf_vit.last_hidden_state_f32", got_b26, 0.9992,
-                                         1024.0, "hf_vram"));
+    ASSERT_NO_FATAL_FAILURE(
+        check_golden(*golden_, "hf_vit.last_hidden_state_f32", got_b26, 0.9992, 1024.0, "hf_vram"));
     ASSERT_NO_FATAL_FAILURE(
         check_golden(*golden_, "hf_vit.merger_out_f32", got_vram_out, 0.9995, 0.1, "hf_vram"));
 
@@ -1124,8 +1126,8 @@ TEST_F(QwenViTGpuTest, RealHf27LayerGoldenAndMultiImageBitExactIsolation) {
         EXPECT_GT(enc_stats.borrowed_pages, 0U);
         EXPECT_EQ(scratch_->encoder_mapped_pages(), 0U);
         std::vector<double> enc_out;
-        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(
-            d_out, out_elems, compute_stream_, "hf_enc_2chunk", enc_out));
+        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_out, out_elems, compute_stream_,
+                                                                "hf_enc_2chunk", enc_out));
         const CompareReport rep = compare_tensors(got_vram_out, enc_out, out_shape);
         EXPECT_GT(rep.metrics.cosine_similarity, 0.999999);
     }
@@ -1187,8 +1189,8 @@ TEST_F(QwenViTGpuTest, RealHf27LayerGoldenAndMultiImageBitExactIsolation) {
                               *cublas_state_, compute_stream_, copy_stream_),
               WARP_OK);
     std::vector<double> inv_out;
-    ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_out, out_elems, compute_stream_,
-                                                            "hf_red_inv", inv_out));
+    ASSERT_NO_FATAL_FAILURE(
+        assert_no_sentinel_and_download(d_out, out_elems, compute_stream_, "hf_red_inv", inv_out));
     auto ref_res = golden_->read_f64("hf_vit.merger_out_f32");
     ASSERT_TRUE(ref_res.ok());
     const CompareReport bad_rep = compare_tensors(*ref_res.value, inv_out, out_shape);
@@ -1305,10 +1307,9 @@ TEST_F(QwenViTGpuTest, UltraHighRes65536EncoderRegionVramBorrowAndPreemptYield) 
 
     fill_bf16_sentinel(d_out, out_elems, compute_stream_);
     QwenViTRunStats vram_stats{};
-    const warp_status_t vram_st =
-        QwenViT::encode(cfg, vram_2l, imgs, d_out, *scratch_, *cublas_, *cublas_state_,
-                        compute_stream_, copy_stream_, &preempt_hooks, nullptr, nullptr,
-                        &vram_stats);
+    const warp_status_t vram_st = QwenViT::encode(cfg, vram_2l, imgs, d_out, *scratch_, *cublas_,
+                                                  *cublas_state_, compute_stream_, copy_stream_,
+                                                  &preempt_hooks, nullptr, nullptr, &vram_stats);
     stop_poker.store(true, std::memory_order_release);
     poker.join();
 
@@ -1316,7 +1317,8 @@ TEST_F(QwenViTGpuTest, UltraHighRes65536EncoderRegionVramBorrowAndPreemptYield) 
     EXPECT_GT(vram_stats.borrowed_pages, 380U)
         << "VRAM mode must fall back to activation-only ScopedEncoderBorrow when > VA_Scratch";
     EXPECT_EQ(scratch_->encoder_mapped_pages(), 0U);
-    EXPECT_GT(vram_stats.yield_count, 0ULL) << "cooperative yield must fire when pipe_b_pending > 0";
+    EXPECT_GT(vram_stats.yield_count, 0ULL)
+        << "cooperative yield must fire when pipe_b_pending > 0";
     EXPECT_EQ(pipe_a_yields.load(std::memory_order_acquire), vram_stats.yield_count);
 
     std::vector<double> vram_head;
@@ -1403,8 +1405,8 @@ TEST_F(QwenViTGpuTest, Fa2KChunkBitExactnessAndPreemptEncodeParity) {
         for (int t = 0; t < kTotalTokens; ++t) {
             const float ramp = 0.5F + (1.5F * static_cast<float>(t % 311) / 311.0F);
             for (int h = 0; h < kHeads; ++h) {
-                const size_t base = ((static_cast<size_t>(t) * kHeads) + static_cast<size_t>(h)) *
-                                    kPaddedHeadDim;
+                const size_t base =
+                    ((static_cast<size_t>(t) * kHeads) + static_cast<size_t>(h)) * kPaddedHeadDim;
                 for (int d = 0; d < kHeadDim; ++d) {
                     const double phase = (0.073 * static_cast<double>(t + 1)) +
                                          (0.31 * static_cast<double>(h + 1)) +
@@ -1422,7 +1424,8 @@ TEST_F(QwenViTGpuTest, Fa2KChunkBitExactnessAndPreemptEncodeParity) {
         auto d_q = CudaDeviceArena::allocate(qkv_elems * sizeof(__nv_bfloat16));
         auto d_k = CudaDeviceArena::allocate(qkv_elems * sizeof(__nv_bfloat16));
         auto d_v = CudaDeviceArena::allocate(qkv_elems * sizeof(__nv_bfloat16));
-        auto d_tiles = CudaDeviceArena::allocate(h_tiles.size() * sizeof(attn::AttnNonPagedQTileDesc));
+        auto d_tiles =
+            CudaDeviceArena::allocate(h_tiles.size() * sizeof(attn::AttnNonPagedQTileDesc));
         auto d_out_ref = CudaDeviceArena::allocate(out_elems * sizeof(__nv_bfloat16));
         auto d_out_kc = CudaDeviceArena::allocate(out_elems * sizeof(__nv_bfloat16));
         auto d_state_o =
@@ -1617,8 +1620,8 @@ TEST_F(QwenViTGpuTest, Fa2KChunkBitExactnessAndPreemptEncodeParity) {
                                   *cublas_state_, compute_stream_, copy_stream_),
                   WARP_OK);
         std::vector<double> solo_out;
-        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(
-            d_out, out_elems, compute_stream_, "kchunk_solo_ref", solo_out));
+        ASSERT_NO_FATAL_FAILURE(assert_no_sentinel_and_download(d_out, out_elems, compute_stream_,
+                                                                "kchunk_solo_ref", solo_out));
 
         // Preempt-active (K_chunk=2048 + M_chunk=1024 + 1 MiB H2D slice) in VRAM and EncoderRegion.
         std::atomic<uint32_t> pipe_b_pending{0U};
@@ -1731,9 +1734,9 @@ TEST_F(QwenViTGpuTest, NegativeRedControlsAndZeroDeviceSyncAudit) {
     // Verify sentinel output untouched and 0 leaked pages.
     EXPECT_EQ(scratch_->encoder_mapped_pages(), 0U);
     std::vector<__nv_bfloat16> check(kOutElems);
-    ASSERT_EQ(cudaMemcpy(check.data(), d_out, kOutElems * sizeof(__nv_bfloat16),
-                         cudaMemcpyDeviceToHost),
-              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(check.data(), d_out, kOutElems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost),
+        cudaSuccess);
     for (const __nv_bfloat16 v : check) {
         ASSERT_EQ(bf16_to_u16(v), kSentinelBf16Bits);
     }

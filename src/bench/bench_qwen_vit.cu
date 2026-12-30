@@ -124,8 +124,8 @@ struct LoadedQwenViTSection {
 };
 
 [[nodiscard]] std::pair<size_t, size_t>
-require_qwen_vis_tensor(const WarpTensorIndex& index, std::string_view name,
-                        uint64_t section_bytes, std::span<const uint64_t> expected_shape) {
+require_qwen_vis_tensor(const WarpTensorIndex& index, std::string_view name, uint64_t section_bytes,
+                        std::span<const uint64_t> expected_shape) {
     const WarpTensorDesc* desc = index.find(name);
     if (desc == nullptr) {
         throw BenchError(std::format("missing qwen_vit tensor '{}' in tensors.index", name));
@@ -290,7 +290,8 @@ require_qwen_vis_tensor(const WarpTensorIndex& index, std::string_view name,
         const auto [abs_off, sz] = require_qwen_vis_tensor(
             opened.index, "model.visual.merger." + std::string(suffix), sec_bytes, shape);
         if (abs_off < cfg.merger_offset || (abs_off - cfg.merger_offset) + sz > cfg.merger_bytes) {
-            throw BenchError(std::format("qwen_vit merger tensor '{}' outside merger blob", suffix));
+            throw BenchError(
+                std::format("qwen_vit merger tensor '{}' outside merger blob", suffix));
         }
         slot_off = static_cast<size_t>(abs_off - cfg.merger_offset);
     };
@@ -310,8 +311,8 @@ require_qwen_vis_tensor(const WarpTensorIndex& index, std::string_view name,
                                       "PinnedWarpArena::allocate_unregistered(folded)");
     warp_check(fold_qwen_patch_embed_weight_host(
                    cfg.hidden_size, cfg.temporal_patch_size, cfg.patch_size,
-                   reinterpret_cast<const __nv_bfloat16*>(
-                       src.host_base + src.non_layer.patch_embed_proj_w),
+                   reinterpret_cast<const __nv_bfloat16*>(src.host_base +
+                                                          src.non_layer.patch_embed_proj_w),
                    reinterpret_cast<__nv_bfloat16*>(out.pinned_folded.data())),
                "fold_qwen_patch_embed_weight_host");
     unwrap_result(out.pinned_folded.register_with_cuda(HostRegisterMode::Portable),
@@ -353,7 +354,8 @@ struct SyntheticQwenRgb {
 }
 
 [[nodiscard]] uint32_t side_px_for_patches(uint32_t num_patches, uint32_t patch_size) {
-    const auto grid = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(num_patches))));
+    const auto grid =
+        static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(num_patches))));
     if (grid * grid != num_patches) {
         throw BenchError(std::format("patch count {} is not a perfect square", num_patches));
     }
@@ -374,8 +376,8 @@ struct SyntheticQwenRgb {
         3.0 * static_cast<double>(cfg.patch_size) * static_cast<double>(cfg.patch_size);
 
     const double patch_flops = 2.0 * n * e * patch_k;
-    const double layer_gemm = (2.0 * n * (3.0 * e) * e) + (2.0 * n * e * e) +
-                              (2.0 * n * ffn * e) + (2.0 * n * e * ffn);
+    const double layer_gemm =
+        (2.0 * n * (3.0 * e) * e) + (2.0 * n * e * e) + (2.0 * n * ffn * e) + (2.0 * n * e * ffn);
     const double layer_attn =
         4.0 * static_cast<double>(cfg.num_heads) * static_cast<double>(cfg.head_dim) * n * n;
     const double merger_flops =
@@ -458,13 +460,13 @@ void benchmark_patch_rows_micro(const GpuBenchContext& ctx, const ProberRoofline
         env, true,
         [&]() {
             const PdlScope pdl;
-            warp_check(encoders::qwen_vit::detail::launch_qwen_patch_rows_bf16(
-                           static_cast<const uint8_t*>(d_rgb.ptr),
-                           static_cast<const encoders::qwen_vit::detail::QwenImagePatchDesc*>(d_desc.ptr), 1,
-                           static_cast<int>(cfg.patch_size),
-                           static_cast<int>(cfg.spatial_merge_size), 0, static_cast<int>(kPatches),
-                           static_cast<__nv_bfloat16*>(d_out.ptr), stream),
-                       "launch_qwen_patch_rows_bf16");
+            warp_check(
+                encoders::qwen_vit::detail::launch_qwen_patch_rows_bf16(
+                    static_cast<const uint8_t*>(d_rgb.ptr),
+                    static_cast<const encoders::qwen_vit::detail::QwenImagePatchDesc*>(d_desc.ptr),
+                    1, static_cast<int>(cfg.patch_size), static_cast<int>(cfg.spatial_merge_size),
+                    0, static_cast<int>(kPatches), static_cast<__nv_bfloat16*>(d_out.ptr), stream),
+                "launch_qwen_patch_rows_bf16");
         },
         tel);
     const BenchStats stats = compute_stats(samples);
@@ -560,9 +562,9 @@ void run_coexist_case(const GpuBenchContext& ctx, const ProberRoofline& roofline
                 vit_started.store(true, std::memory_order_release);
                 QwenViTRunStats st{};
                 const auto t0 = std::chrono::steady_clock::now();
-                const warp_status_t rc = QwenViT::encode(
-                    vision.cfg, src, imgs, d_out, scratch, cublas, cublas_state, compute_stream,
-                    copy_stream, &hooks, nullptr, nullptr, &st);
+                const warp_status_t rc =
+                    QwenViT::encode(vision.cfg, src, imgs, d_out, scratch, cublas, cublas_state,
+                                    compute_stream, copy_stream, &hooks, nullptr, nullptr, &st);
                 const auto t1 = std::chrono::steady_clock::now();
                 if (rc != WARP_OK) {
                     vit_err.store(static_cast<int>(rc), std::memory_order_release);
@@ -636,10 +638,10 @@ void run_coexist_case(const GpuBenchContext& ctx, const ProberRoofline& roofline
     if (!vit_ms_samples.empty()) {
         const BenchStats vstats = compute_stats(vit_ms_samples);
         const double flops = compute_qwen_vit_flops(vision.cfg, rgb.patches);
-        BenchCase vit_bc = make_l1_bench_case(
-            kSuiteName, std::format("{}_vit", case_id), "qwen_vit_coexist_latency", "ms",
-            "lower_is_better", vstats, tel, std::nullopt,
-            compute_bf16_mfu_pct(flops, vstats.p50, roofline));
+        BenchCase vit_bc =
+            make_l1_bench_case(kSuiteName, std::format("{}_vit", case_id),
+                               "qwen_vit_coexist_latency", "ms", "lower_is_better", vstats, tel,
+                               std::nullopt, compute_bf16_mfu_pct(flops, vstats.p50, roofline));
         vit_bc.pinned_ram_peak_mib = pinned_mib;
         vit_bc.extras.emplace("patches", static_cast<uint64_t>(rgb.patches));
         vit_bc.extras.emplace("peak_activation_bytes",
@@ -746,9 +748,8 @@ BenchResult run_qwen_vit_bench(const QwenViTBenchOptions& options) {
                "QwenViT::prepare");
 
     constexpr size_t kMaxOutTokens = 16384U;
-    const ScopedDeviceMem d_out_embeds(kMaxOutTokens *
-                                       static_cast<size_t>(vision.cfg.out_hidden_size) *
-                                       sizeof(__nv_bfloat16));
+    const ScopedDeviceMem d_out_embeds(
+        kMaxOutTokens * static_cast<size_t>(vision.cfg.out_hidden_size) * sizeof(__nv_bfloat16));
 
     // 0. Microbenchmark qwen_patch_rows_k at 65,536 patches.
     if (sel.want_baseline("qwen_patch_rows_65536")) {
@@ -764,8 +765,8 @@ BenchResult run_qwen_vit_bench(const QwenViTBenchOptions& options) {
     auto get_rgb = [&](uint32_t patches) -> const SyntheticQwenRgb& {
         auto ensure = [&](std::optional<SyntheticQwenRgb>& slot) -> const SyntheticQwenRgb& {
             if (!slot.has_value()) {
-                slot = make_synthetic_square_rgb(side_px_for_patches(patches, vision.cfg.patch_size),
-                                                 vision.cfg.patch_size);
+                slot = make_synthetic_square_rgb(
+                    side_px_for_patches(patches, vision.cfg.patch_size), vision.cfg.patch_size);
             }
             return *slot;
         };
@@ -803,11 +804,10 @@ BenchResult run_qwen_vit_bench(const QwenViTBenchOptions& options) {
         const std::vector<double> samples = measure_timed_case(
             env, false,
             [&]() {
-                warp_check(QwenViT::encode(vision.cfg, src, imgs,
-                                           static_cast<__nv_bfloat16*>(d_out_embeds.ptr), scratch,
-                                           cublas, cublas_state, compute_stream.stream,
-                                           copy_stream.stream, nullptr, nullptr, nullptr,
-                                           &run_stats),
+                warp_check(QwenViT::encode(
+                               vision.cfg, src, imgs, static_cast<__nv_bfloat16*>(d_out_embeds.ptr),
+                               scratch, cublas, cublas_state, compute_stream.stream,
+                               copy_stream.stream, nullptr, nullptr, nullptr, &run_stats),
                            "QwenViT::encode");
                 if (scratch.encoder_mapped_pages() != 0U) {
                     throw BenchError("QwenViT::encode left residual mapped EncoderRegion pages");
@@ -816,8 +816,8 @@ BenchResult run_qwen_vit_bench(const QwenViTBenchOptions& options) {
             tel);
         const BenchStats bstats = compute_stats(samples);
         const double flops = compute_qwen_vit_flops(vision.cfg, num_patches);
-        BenchCase bc = make_l1_bench_case(kSuiteName, std::string(id), "qwen_vit_27l_latency",
-                                          "ms", "lower_is_better", bstats, tel, std::nullopt,
+        BenchCase bc = make_l1_bench_case(kSuiteName, std::string(id), "qwen_vit_27l_latency", "ms",
+                                          "lower_is_better", bstats, tel, std::nullopt,
                                           compute_bf16_mfu_pct(flops, bstats.p50, roofline));
         bc.pinned_ram_peak_mib =
             static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
@@ -838,8 +838,9 @@ BenchResult run_qwen_vit_bench(const QwenViTBenchOptions& options) {
         sel.want_baseline("qwen_vit_vram_16384") || sel.want_baseline("qwen_vit_vram_65536");
 
     if (need_vram) {
-        CudaDeviceArena vram_weights = unwrap_result(CudaDeviceArena::allocate(vision.pinned.size()),
-                                                     "CudaDeviceArena::allocate(qwen_vit vram)");
+        CudaDeviceArena vram_weights =
+            unwrap_result(CudaDeviceArena::allocate(vision.pinned.size()),
+                          "CudaDeviceArena::allocate(qwen_vit vram)");
         CudaDeviceArena vram_folded =
             unwrap_result(CudaDeviceArena::allocate(vision.pinned_folded.size()),
                           "CudaDeviceArena::allocate(qwen_vit folded)");
@@ -851,11 +852,10 @@ BenchResult run_qwen_vit_bench(const QwenViTBenchOptions& options) {
                                        vision.host_src.host_total_bytes,
                                        vision.host_src.pinned_ranges, copy_stream.stream),
                    "qwen_copy_h2d_async(vram)");
-        warp_check(qwen_copy_h2d_async(folded_va, vision.pinned_folded.data(),
-                                       vision.pinned_folded.size(),
-                                       vision.host_src.folded_patch_embed_host_ranges,
-                                       copy_stream.stream),
-                   "qwen_copy_h2d_async(vram_folded)");
+        warp_check(
+            qwen_copy_h2d_async(folded_va, vision.pinned_folded.data(), vision.pinned_folded.size(),
+                                vision.host_src.folded_patch_embed_host_ranges, copy_stream.stream),
+            "qwen_copy_h2d_async(vram_folded)");
         cuda_check(cudaStreamSynchronize(copy_stream.stream), "sync(qwen_vit vram copy)");
 
         QwenViTWeightSource vram_src = vision.host_src;

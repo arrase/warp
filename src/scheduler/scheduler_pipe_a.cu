@@ -2059,9 +2059,9 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         warp_status_t restore_st = WARP_OK;
         {
             const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
-            restore_st = backend_->on_prefix_hit_restore(
-                plan.slot_idx, *slot.kv_state.matched_prefix_hash, slot.prefix_hit_tokens,
-                restored_delta, stream_);
+            restore_st =
+                backend_->on_prefix_hit_restore(plan.slot_idx, *slot.kv_state.matched_prefix_hash,
+                                                slot.prefix_hit_tokens, restored_delta, stream_);
             if (restore_st != WARP_OK) {
                 (void)cudaStreamSynchronize(stream_);
             }
@@ -2074,8 +2074,8 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             return restore_st;
         }
         if (!has_recurrent) {
-            restored_delta = compute_mrope_delta_for_prefix(
-                slot.media.spans, vis_caps, 0, 0, slot.prefix_hit_tokens);
+            restored_delta = compute_mrope_delta_for_prefix(slot.media.spans, vis_caps, 0, 0,
+                                                            slot.prefix_hit_tokens);
         }
         rt.prefix_hit_restored = true;
         rt.prefix_hit_mrope_delta = restored_delta;
@@ -2153,9 +2153,9 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
 
     const std::vector<attn::AttnBidirSpan> chunk_bidir_spans = collect_chunk_bidir_spans(
         slot.media.spans, plan.q_offset, plan.q_offset + plan.chunk_len, vis_caps.vision_is_causal);
-    const int32_t chunk_in_mrope_delta = compute_mrope_delta_for_prefix(
-        slot.media.spans, vis_caps, slot.prefix_hit_tokens, rt.prefix_hit_mrope_delta,
-        plan.q_offset);
+    const int32_t chunk_in_mrope_delta =
+        compute_mrope_delta_for_prefix(slot.media.spans, vis_caps, slot.prefix_hit_tokens,
+                                       rt.prefix_hit_mrope_delta, plan.q_offset);
 
     SampledSlotMeta meta{};
     meta.slot_idx = plan.slot_idx;
@@ -2321,9 +2321,9 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         }
     }
 
-    rt.mrope_position_delta = compute_mrope_delta_for_prefix(
-        slot.media.spans, vis_caps, slot.prefix_hit_tokens, rt.prefix_hit_mrope_delta,
-        plan.kv_len_after);
+    rt.mrope_position_delta =
+        compute_mrope_delta_for_prefix(slot.media.spans, vis_caps, slot.prefix_hit_tokens,
+                                       rt.prefix_hit_mrope_delta, plan.kv_len_after);
 
     const int saved_hit_tokens = slot.prefix_hit_tokens;
     const int32_t saved_hit_mrope_delta = rt.prefix_hit_mrope_delta;
@@ -2498,9 +2498,8 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         }
     }
 
-    bool launch_graph = plan.use_cuda_graph &&
-                        !(live_rows > static_cast<int>(slot_count) &&
-                          backend_->attn_geometry().has_recurrent_state);
+    bool launch_graph = plan.use_cuda_graph && !(live_rows > static_cast<int>(slot_count) &&
+                                                 backend_->attn_geometry().has_recurrent_state);
     std::vector<SampledSlotMeta> metas(slot_count);
     std::vector<sampling::SamplingTokenResult> sampled_results(slot_count);
     std::vector<uint32_t> slot_top_lp(slot_count, 0U);
@@ -2541,10 +2540,9 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         for (int r = 0; r < live_rows; ++r) {
             const auto ru = static_cast<size_t>(r);
             const int32_t seq_idx = plan.row_to_seq[ru];
-            const int32_t delta =
-                (seq_idx >= 0 && static_cast<size_t>(seq_idx) < slot_rt_.size())
-                    ? slot_rt_[static_cast<size_t>(seq_idx)].mrope_position_delta
-                    : 0;
+            const int32_t delta = (seq_idx >= 0 && static_cast<size_t>(seq_idx) < slot_rt_.size())
+                                      ? slot_rt_[static_cast<size_t>(seq_idx)].mrope_position_delta
+                                      : 0;
             tok_ids[r] = plan.token_ids[ru];
             positions[r] = plan.positions[ru] + delta;
             kv_lens[r] = plan.kv_lens[ru];
@@ -3335,10 +3333,9 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
         for (int r = 0; r < live_rows; ++r) {
             const auto ru = static_cast<size_t>(r);
             const int32_t seq_idx = plan.row_to_seq[ru];
-            const int32_t delta =
-                (seq_idx >= 0 && static_cast<size_t>(seq_idx) < slot_rt_.size())
-                    ? slot_rt_[static_cast<size_t>(seq_idx)].mrope_position_delta
-                    : 0;
+            const int32_t delta = (seq_idx >= 0 && static_cast<size_t>(seq_idx) < slot_rt_.size())
+                                      ? slot_rt_[static_cast<size_t>(seq_idx)].mrope_position_delta
+                                      : 0;
             tok_ids[r] = plan.token_ids[ru];
             positions[r] = plan.positions[ru] + delta;
             kv_lens[r] = plan.kv_lens[ru];
@@ -4245,16 +4242,16 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
         }
         backend_slot_guard.mark_allocated();
         if (hit_tokens > 0 && seq_kv.matched_prefix_hash.has_value()) {
-            if (const warp_status_t st = backend_->on_prefix_hit_restore(
-                    score_slot_idx, *seq_kv.matched_prefix_hash, hit_tokens, score_hit_mrope_delta,
-                    stream_);
+            if (const warp_status_t st =
+                    backend_->on_prefix_hit_restore(score_slot_idx, *seq_kv.matched_prefix_hash,
+                                                    hit_tokens, score_hit_mrope_delta, stream_);
                 st != WARP_OK) {
                 (void)cudaStreamSynchronize(stream_);
                 return st;
             }
             if (!has_recurrent) {
-                score_hit_mrope_delta = compute_mrope_delta_for_prefix(
-                    req.media_spans, vis_caps, 0, 0, hit_tokens);
+                score_hit_mrope_delta =
+                    compute_mrope_delta_for_prefix(req.media_spans, vis_caps, 0, 0, hit_tokens);
             }
         }
     }
@@ -4487,9 +4484,9 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                 }
                 if (pub.valid && pub.published_tokens > last_published_tokens &&
                     pub.published_tokens == (pos + 1)) {
-                    const int32_t pub_delta = compute_mrope_delta_for_prefix(
-                        req.media_spans, vis_caps, hit_tokens, score_hit_mrope_delta,
-                        pub.published_tokens);
+                    const int32_t pub_delta =
+                        compute_mrope_delta_for_prefix(req.media_spans, vis_caps, hit_tokens,
+                                                       score_hit_mrope_delta, pub.published_tokens);
                     const auto exec_guard =
                         backend_->runtime_refs().quiescer->acquire_execution_guard();
                     const warp_status_t st = backend_->on_prefix_publish_snapshot(
@@ -4710,9 +4707,9 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                 }
                 if (pub.valid && pub.published_tokens > last_published_tokens &&
                     pub.published_tokens == kv_len_after) {
-                    const int32_t pub_delta = compute_mrope_delta_for_prefix(
-                        req.media_spans, vis_caps, hit_tokens, score_hit_mrope_delta,
-                        pub.published_tokens);
+                    const int32_t pub_delta =
+                        compute_mrope_delta_for_prefix(req.media_spans, vis_caps, hit_tokens,
+                                                       score_hit_mrope_delta, pub.published_tokens);
                     const auto exec_guard =
                         backend_->runtime_refs().quiescer->acquire_execution_guard();
                     const warp_status_t st = backend_->on_prefix_publish_snapshot(
@@ -4744,11 +4741,12 @@ EngineMetrics SchedulerPipeA::metrics() const {
     const BackendRuntimeRefs rt = backend_->runtime_refs();
     EngineMetrics m = core_.metrics();
     m.vram_weights_bytes = backend_->model_info().vram_weights_bytes;
-    const uint64_t swa_mapped =
-        (rt.swa_kv_arena != nullptr) ? static_cast<uint64_t>(rt.swa_kv_arena->mapped_pages()) : 0ULL;
-    const uint64_t global_mapped =
-        (rt.global_kv_arena != nullptr) ? static_cast<uint64_t>(rt.global_kv_arena->mapped_pages())
-                                        : 0ULL;
+    const uint64_t swa_mapped = (rt.swa_kv_arena != nullptr)
+                                    ? static_cast<uint64_t>(rt.swa_kv_arena->mapped_pages())
+                                    : 0ULL;
+    const uint64_t global_mapped = (rt.global_kv_arena != nullptr)
+                                       ? static_cast<uint64_t>(rt.global_kv_arena->mapped_pages())
+                                       : 0ULL;
     m.vram_kv_bytes = (swa_mapped + global_mapped) * kVmmPageBytes;
     m.llg.validate_count = llg_validate_count_;
     m.llg.mask_count = llg_mask_count_;
@@ -4979,8 +4977,7 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
     if (chunk_changed || kv_codec_changed || !effective.enable_prefix_cache) {
         prefix_cache_.clear();
         backend_->clear_cache();
-    } else if (swa_mapped_pages > new_swa_max_pages ||
-               global_mapped_pages > new_global_max_pages) {
+    } else if (swa_mapped_pages > new_swa_max_pages || global_mapped_pages > new_global_max_pages) {
         (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
     }
 
@@ -5034,8 +5031,7 @@ warp_status_t SchedulerPipeA::on_before_park() {
     core_.clear_cache();
     backend_->clear_cache();
     const BackendRuntimeRefs rt = backend_->runtime_refs();
-    const size_t swa_mapped =
-        (rt.swa_kv_arena != nullptr) ? rt.swa_kv_arena->mapped_pages() : 0U;
+    const size_t swa_mapped = (rt.swa_kv_arena != nullptr) ? rt.swa_kv_arena->mapped_pages() : 0U;
     const size_t global_mapped =
         (rt.global_kv_arena != nullptr) ? rt.global_kv_arena->mapped_pages() : 0U;
     if (swa_mapped > 0U || global_mapped > 0U) {
@@ -5067,8 +5063,7 @@ size_t SchedulerPipeA::evict_unpinned_kv_pages(size_t target_pages) {
 warp_status_t SchedulerPipeA::set_kv_max_pages(size_t new_swa_max_pages,
                                                size_t new_global_max_pages) {
     const BackendRuntimeRefs rt = backend_->runtime_refs();
-    const size_t swa_mapped =
-        (rt.swa_kv_arena != nullptr) ? rt.swa_kv_arena->mapped_pages() : 0U;
+    const size_t swa_mapped = (rt.swa_kv_arena != nullptr) ? rt.swa_kv_arena->mapped_pages() : 0U;
     const size_t global_mapped =
         (rt.global_kv_arena != nullptr) ? rt.global_kv_arena->mapped_pages() : 0U;
     if (swa_mapped > new_swa_max_pages || global_mapped > new_global_max_pages) {
@@ -5106,9 +5101,9 @@ EngineMemorySnapshot SchedulerPipeA::memory_snapshot() const noexcept {
             : 0ULL;
     const uint64_t swa_max =
         (rt.swa_kv_arena != nullptr) ? static_cast<uint64_t>(rt.swa_kv_arena->max_pages()) : 0ULL;
-    const uint64_t global_max =
-        (rt.global_kv_arena != nullptr) ? static_cast<uint64_t>(rt.global_kv_arena->max_pages())
-                                        : 0ULL;
+    const uint64_t global_max = (rt.global_kv_arena != nullptr)
+                                    ? static_cast<uint64_t>(rt.global_kv_arena->max_pages())
+                                    : 0ULL;
     const uint64_t kv_budget = (swa_max + global_max) * kVmmPageBytes;
     const uint64_t persist_scratch = be_mem.persistent_scratch_bytes +
                                      static_cast<uint64_t>(stage_scratch_.size_bytes()) +

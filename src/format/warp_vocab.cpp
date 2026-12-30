@@ -319,7 +319,7 @@ Result<std::string> decode_base64_strict(std::string_view input) {
         const char c2 = input[i + 2U];
         const char c3 = input[i + 3U];
         if (is_last && pad == 2U) {
-            if (c2 != '=' || c3 != '=' || (v1 & 0x0F) != 0) {
+            if (c2 != '=' || c3 != '=' || (static_cast<unsigned int>(v1) & 0x0FU) != 0U) {
                 return Result<std::string>::failure(
                     "invalid base64 padding in tiktoken vocabulary");
             }
@@ -333,7 +333,7 @@ Result<std::string> decode_base64_strict(std::string_view input) {
             return Result<std::string>::failure("invalid base64 character in tiktoken vocabulary");
         }
         if (is_last && pad == 1U) {
-            if (c3 != '=' || (v2 & 0x03) != 0) {
+            if (c3 != '=' || (static_cast<unsigned int>(v2) & 0x03U) != 0U) {
                 return Result<std::string>::failure(
                     "invalid base64 padding in tiktoken vocabulary");
             }
@@ -480,8 +480,7 @@ Result<bool> collect_tiktoken_meta_entries(std::string_view meta_json_text,
                 "invalid token id in meta 'tokenizer_config.added_tokens_decoder'");
         }
         if (!item.is_object()) {
-            return Result<bool>::failure(
-                "entry in 'added_tokens_decoder' must be a JSON object");
+            return Result<bool>::failure("entry in 'added_tokens_decoder' must be a JSON object");
         }
         const auto content_it = item.find("content");
         if (content_it == item.end() || !content_it->is_string()) {
@@ -535,7 +534,8 @@ Result<WarpVocabTable> WarpVocabTable::parse_tiktoken(std::string_view tiktoken_
         return Result<WarpVocabTable>::failure(std::move(res.error));
     }
 
-    const auto count = static_cast<size_t>(std::max<uint64_t>(max_id + uint64_t{1}, meta_vocab_size));
+    const auto count =
+        static_cast<size_t>(std::max<uint64_t>(max_id + uint64_t{1}, meta_vocab_size));
     WarpVocabTable table;
     table.pieces_.resize(count);
     table.flags_.resize(count);

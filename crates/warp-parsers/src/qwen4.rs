@@ -22,13 +22,6 @@ const NL_PARAM_CLOSE_TAG: &str = "\n</parameter>";
 const MAX_TAG_HEADER_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Qwen4ToolStreamMode {
-    #[default]
-    HoldbackStreaming,
-    ParameterBuffered,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Qwen4ParamType {
     String,
     Integer,
@@ -141,7 +134,6 @@ pub struct Qwen4ParserConfig {
     pub prompt_opens_thought: bool,
     pub tools_enabled: bool,
     pub tool_param_schemas: Qwen4ToolParamSchemas,
-    pub stream_mode: Qwen4ToolStreamMode,
 }
 
 #[derive(Debug)]
@@ -618,9 +610,7 @@ impl Qwen4StreamParser {
             }
             let tail = buf[PARAM_OPEN_PREFIX.len() + gt_rel + 1..].to_owned();
             let param_type = self.lookup_param_type(&meta.name, &key);
-            let next_state = if self.cfg.stream_mode == Qwen4ToolStreamMode::HoldbackStreaming
-                && param_type == Qwen4ParamType::String
-            {
+            let next_state = if param_type == Qwen4ParamType::String {
                 append_json_key_prefix(args_out, &key, meta.param_count);
                 args_out.push('"');
                 meta.param_count += 1;
@@ -855,11 +845,6 @@ fn append_json_string(out: &mut String, s: &str) {
 }
 
 fn append_coerced_param_value(out: &mut String, raw: &str, param_type: Qwen4ParamType) {
-    if param_type == Qwen4ParamType::String {
-        append_json_string(out, raw);
-        return;
-    }
-
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         append_json_string(out, raw);
         return;
@@ -1230,29 +1215,23 @@ mod tests {
         ];
         let byte_tokens = split_text_tokens_byte_by_byte(&tokens);
 
-        for mode in [
-            Qwen4ToolStreamMode::HoldbackStreaming,
-            Qwen4ToolStreamMode::ParameterBuffered,
-        ] {
-            for stream in [&tokens, &byte_tokens] {
-                let cfg = Qwen4ParserConfig {
-                    prompt_opens_thought: false,
-                    tools_enabled: true,
-                    tool_param_schemas: sample_schemas(),
-                    stream_mode: mode,
-                };
-                let (parser, _, out) = run_stream(cfg, stream);
-                assert_eq!(parser.completed_tool_calls(), 1);
-                assert!(!parser.has_incomplete_tool_call());
-                let parsed: Value = serde_json::from_str(&out.tool_calls[&0].2).unwrap();
-                assert_eq!(
-                    parsed,
-                    json!({
-                        "code": code,
-                        "label": nested_xml,
-                    })
-                );
-            }
+        for stream in [&tokens, &byte_tokens] {
+            let cfg = Qwen4ParserConfig {
+                prompt_opens_thought: false,
+                tools_enabled: true,
+                tool_param_schemas: sample_schemas(),
+            };
+            let (parser, _, out) = run_stream(cfg, stream);
+            assert_eq!(parser.completed_tool_calls(), 1);
+            assert!(!parser.has_incomplete_tool_call());
+            let parsed: Value = serde_json::from_str(&out.tool_calls[&0].2).unwrap();
+            assert_eq!(
+                parsed,
+                json!({
+                    "code": code,
+                    "label": nested_xml,
+                })
+            );
         }
     }
 
@@ -1300,52 +1279,47 @@ mod tests {
             (TOKEN_IM_END, b"<|im_end|>"),
         ];
 
-        let cfg_stream = Qwen4ParserConfig {
-            prompt_opens_thought: false,
-            tools_enabled: true,
-            tool_param_schemas: sample_schemas(),
-            stream_mode: Qwen4ToolStreamMode::HoldbackStreaming,
-        };
-        let cfg_buf = Qwen4ParserConfig {
-            stream_mode: Qwen4ToolStreamMode::ParameterBuffered,
-            ..cfg_stream.clone()
-        };
+        let byte_tokens = split_text_tokens_byte_by_byte(tokens);
+        for stream in [tokens, byte_tokens.as_slice()] {
+            let cfg = Qwen4ParserConfig {
+                prompt_opens_thought: false,
+                tools_enabled: true,
+                tool_param_schemas: sample_schemas(),
+            };
+            let (parser, _, out) = run_stream(cfg, stream);
 
-        let (p_s, _, out_s) = run_stream(cfg_stream, tokens);
-        let (p_b, _, out_b) = run_stream(cfg_buf, tokens);
+            assert_eq!(parser.completed_tool_calls(), 3);
+            assert!(!parser.has_incomplete_tool_call());
 
-        assert_eq!(p_s.completed_tool_calls(), 3);
-        assert_eq!(p_b.completed_tool_calls(), 3);
-        assert_eq!(out_s, out_b);
-
-        assert_eq!(
-            serde_json::from_str::<Value>(&out_s.tool_calls[&0].2).unwrap(),
-            json!({
-                "code": "123",
-                "label": "true",
-                "timeout_s": 42,
-                "ratio": 3.25,
-                "strict": true,
-                "tags": ["a", "b"],
-                "meta": {"k": "v", "n": 1},
-                "empty_val": null,
-            })
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&out_s.tool_calls[&1].2).unwrap(),
-            json!({
-                "zip_code": "00123",
-                "count": 10,
-                "mode": "123",
-            })
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&out_s.tool_calls[&2].2).unwrap(),
-            json!({
-                "timeout_s": "not_an_int",
-                "strict": "42",
-            })
-        );
+            assert_eq!(
+                serde_json::from_str::<Value>(&out.tool_calls[&0].2).unwrap(),
+                json!({
+                    "code": "123",
+                    "label": "true",
+                    "timeout_s": 42,
+                    "ratio": 3.25,
+                    "strict": true,
+                    "tags": ["a", "b"],
+                    "meta": {"k": "v", "n": 1},
+                    "empty_val": null,
+                })
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&out.tool_calls[&1].2).unwrap(),
+                json!({
+                    "zip_code": "00123",
+                    "count": 10,
+                    "mode": "123",
+                })
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&out.tool_calls[&2].2).unwrap(),
+                json!({
+                    "timeout_s": "not_an_int",
+                    "strict": "42",
+                })
+            );
+        }
     }
 
     #[test]
@@ -1354,7 +1328,6 @@ mod tests {
             prompt_opens_thought: false,
             tools_enabled: true,
             tool_param_schemas: sample_schemas(),
-            stream_mode: Qwen4ToolStreamMode::HoldbackStreaming,
         };
         let mut parser = Qwen4StreamParser::new(cfg);
         let mut step = Vec::new();
@@ -1438,7 +1411,7 @@ mod tests {
     }
 
     #[test]
-    fn holdback_and_buffered_exact_equivalence_across_edge_values_and_byte_chunking() {
+    fn holdback_streaming_edge_values_and_byte_chunking_equivalence() {
         let edge_cases: &[(&str, &str)] = &[
             ("empty_double_nl", "<parameter=code>\n\n</parameter>"),
             ("empty_single_nl", "<parameter=code>\n</parameter>"),
@@ -1482,36 +1455,22 @@ mod tests {
             let byte_chunked = split_text_tokens_byte_by_byte(&single_chunk);
 
             let mut results = Vec::new();
-            for mode in [
-                Qwen4ToolStreamMode::HoldbackStreaming,
-                Qwen4ToolStreamMode::ParameterBuffered,
-            ] {
-                for stream in [&single_chunk, &byte_chunked] {
-                    let cfg = Qwen4ParserConfig {
-                        prompt_opens_thought: false,
-                        tools_enabled: true,
-                        tool_param_schemas: sample_schemas(),
-                        stream_mode: mode,
-                    };
-                    let (parser, _, out) = run_stream(cfg, stream);
-                    assert_eq!(
-                        parser.completed_tool_calls(),
-                        1,
-                        "case={case_name} mode={mode:?}"
-                    );
-                    assert!(!parser.has_incomplete_tool_call());
-                    let parsed: Value = serde_json::from_str(&out.tool_calls[&0].2).unwrap();
-                    assert_eq!(
-                        parsed,
-                        json!({"code": *exp_val}),
-                        "case={case_name} mode={mode:?}"
-                    );
-                    results.push(out.tool_calls[&0].2.clone());
-                }
+            for stream in [&single_chunk, &byte_chunked] {
+                let cfg = Qwen4ParserConfig {
+                    prompt_opens_thought: false,
+                    tools_enabled: true,
+                    tool_param_schemas: sample_schemas(),
+                };
+                let (parser, _, out) = run_stream(cfg, stream);
+                assert_eq!(parser.completed_tool_calls(), 1, "case={case_name}");
+                assert!(!parser.has_incomplete_tool_call());
+                let parsed: Value = serde_json::from_str(&out.tool_calls[&0].2).unwrap();
+                assert_eq!(parsed, json!({"code": *exp_val}), "case={case_name}");
+                results.push(out.tool_calls[&0].2.clone());
             }
-            assert!(
-                results.windows(2).all(|w| w[0] == w[1]),
-                "JSON stream mismatch between HoldbackStreaming and ParameterBuffered for '{case_name}': {results:?}"
+            assert_eq!(
+                results[0], results[1],
+                "JSON stream mismatch between full and byte-chunked streaming for '{case_name}'"
             );
         }
     }
@@ -1546,7 +1505,6 @@ mod tests {
             prompt_opens_thought: true,
             tools_enabled: true,
             tool_param_schemas: sample_schemas(),
-            stream_mode: Qwen4ToolStreamMode::HoldbackStreaming,
         };
         let (parser, _, out) = run_stream(cfg, &tokens);
         assert_eq!(out.reasoning, "think \u{1f680}");
@@ -1564,7 +1522,6 @@ mod tests {
             prompt_opens_thought: false,
             tools_enabled: true,
             tool_param_schemas: sample_schemas(),
-            stream_mode: Qwen4ToolStreamMode::HoldbackStreaming,
         };
 
         // Truncated inside function header.
@@ -1655,7 +1612,6 @@ mod tests {
             prompt_opens_thought: false,
             tools_enabled: true,
             tool_param_schemas: BTreeMap::new(),
-            stream_mode: Qwen4ToolStreamMode::HoldbackStreaming,
         };
         let body = concat!(
             "\n<function=ad_hoc>\n",

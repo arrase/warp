@@ -4,9 +4,11 @@
 #include "gemma4_12b/gemma4_12b_engine.hpp"
 #include "gemma4_26b/gemma4_26b_runner.hpp"
 #include "pplx_decider/pplx_decider_engine.hpp"
+#include "qwen4_35b/qwen4_35b_engine.hpp"
 #include "warp/checked_math.hpp"
 #include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/core/pipeline_b_runtime.hpp"
+#include "warp/gdn/gdn_state_pool.hpp"
 #include "warp/host_memory.hpp"
 #include "warp/noexcept_mutex_lock.hpp"
 #include "warp/pinned_host_memory.hpp"
@@ -194,6 +196,8 @@ struct LoadResultOverrides {
     std::optional<warp_residency_t> residency = std::nullopt;
     std::optional<uint64_t> vram_weights = std::nullopt;
     std::optional<uint64_t> vram_kv_budget = std::nullopt;
+    std::optional<uint64_t> vram_gdn = std::nullopt;
+    std::optional<uint64_t> vram_gdn_slot = std::nullopt;
     std::optional<uint64_t> pinned_ram = std::nullopt;
     std::optional<warp_vision_mode_t> vision_mode = std::nullopt;
     std::optional<uint64_t> vram_vision = std::nullopt;
@@ -230,6 +234,13 @@ make_load_result_from_plan(const LoadPlanOutcome& plan,
         actual.ple_placement.value_or(plan.resolved.ple_placement);
     const uint64_t host_ple = actual.host_ple_bytes.value_or(
         (res == WARP_RESIDENCY_UNLOADED) ? 0ULL : plan.feasibility.host_ple_bytes);
+    warp_feasibility_t feasibility = plan.feasibility;
+    if (actual.vram_gdn.has_value()) {
+        feasibility.vram_gdn_bytes = *actual.vram_gdn;
+    }
+    if (actual.vram_gdn_slot.has_value() && *actual.vram_gdn_slot > 0ULL) {
+        feasibility.vram_gdn_slot_bytes = *actual.vram_gdn_slot;
+    }
 
     return warp_model_load_result_t{
         .struct_size = sizeof(warp_model_load_result_t),
@@ -245,7 +256,7 @@ make_load_result_from_plan(const LoadPlanOutcome& plan,
         .vram_weights_bytes = vram_weights,
         .vram_kv_budget_bytes = vram_kv_budget,
         .pinned_ram_bytes = pinned_ram,
-        .feasibility = plan.feasibility,
+        .feasibility = feasibility,
         .vision_mode = static_cast<uint32_t>(vis_mode),
         .audio_mode = static_cast<uint32_t>(aud_mode),
         .vram_vision_bytes = vram_vision,
@@ -354,6 +365,21 @@ make_c_config_from_resolved(const std::string& model_id, const ResolvedModelConf
     return 0U;
 }
 
+[[nodiscard]] uint64_t facade_vram_gdn_bytes(const scheduler::EngineMemorySnapshot& mem,
+                                             const gdn::GdnStatePool* gdn) noexcept {
+    if (gdn != nullptr && gdn->valid()) {
+        return gdn->metrics().vram_bytes;
+    }
+    return mem.vram_gdn_bytes;
+}
+
+[[nodiscard]] uint64_t facade_vram_gdn_slot_bytes(const gdn::GdnStatePool* gdn) noexcept {
+    if (gdn != nullptr && gdn->valid()) {
+        return static_cast<uint64_t>(gdn->metrics().slot_pages) * kVmmPageBytes;
+    }
+    return 0ULL;
+}
+
 [[nodiscard]] uint64_t
 facade_total_vram_weights_bytes(const scheduler::PipeAEngineFacade& facade,
                                 const scheduler::EngineMemorySnapshot& mem) noexcept {
@@ -410,11 +436,24 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
     const scheduler::EngineModelInfo& info = facade.model_info();
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
     const MoeArena* moe = facade.moe_arena();
+    const gdn::GdnStatePool* gdn = facade.gdn_state_pool();
     const uint64_t live_moe_bytes = facade_vram_moe_bytes(mem, moe);
     const uint32_t live_moe_total = facade_moe_total_experts(mem, moe);
     const bool is_moe = (moe != nullptr || live_moe_total > 0U || live_moe_bytes > 0ULL);
 
-    spec.arch_id = static_cast<uint32_t>(is_moe ? WarpArchId::GEMMA4 : WarpArchId::GEMMA4_UNIFIED);
+    if (gdn != nullptr && gdn->valid()) {
+        spec.arch_id = static_cast<uint32_t>(WarpArchId::QWEN4EXP);
+        spec.kv_codec_mask = WARP_KV_CODEC_MASK_INT8 | WARP_KV_CODEC_MASK_NVFP4_FWHT256;
+        const gdn::GdnConfig gcfg = gdn->config();
+        spec.gdn.layers = static_cast<uint32_t>(std::max(0, gdn->metrics().n_layers));
+        spec.gdn.k_heads = static_cast<uint32_t>(std::max(0, gcfg.n_k_heads));
+        spec.gdn.v_heads = static_cast<uint32_t>(std::max(0, gcfg.n_v_heads));
+        spec.gdn.head_dim = static_cast<uint32_t>(std::max(0, gcfg.head_v_dim));
+        spec.gdn.conv_kernel = static_cast<uint32_t>(std::max(0, gcfg.conv_kernel));
+    } else {
+        spec.arch_id =
+            static_cast<uint32_t>(is_moe ? WarpArchId::GEMMA4 : WarpArchId::GEMMA4_UNIFIED);
+    }
     spec.stateless_readout = false;
     spec.default_priority = WARP_MODEL_PRIORITY_P1;
     spec.default_max_batch = (cfg.max_batch > 0U) ? cfg.max_batch : kDefaultMaxBatch;
@@ -670,7 +709,8 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
         const scheduler::EngineMemorySnapshot mem = entry.chat_facade->memory_snapshot();
         rec.vram_kv_mapped_bytes = mem.kv_swa_mapped_bytes + mem.kv_global_mapped_bytes;
     }
-    rec.vram_gdn_bytes = (state != ModelLifecycleState::RamParked) ? entry.mem.vram_gdn_bytes : 0ULL;
+    rec.vram_gdn_bytes =
+        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_gdn_bytes : 0ULL;
     rec.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
     rec.vision.vram_bytes =
         (state != ModelLifecycleState::RamParked) ? entry.mem.vision.vram_bytes : 0ULL;
@@ -808,21 +848,12 @@ class CudaPinnedStagingBacking final : public StagingBacking {
     };
 }
 
-template <typename OptionsT, typename CreateFn>
-[[nodiscard]] ModelLoadOutcome
-load_pipe_a_gemma4_model(const std::filesystem::path& model_path, const warp_model_config_t& cfg,
-                         const scheduler::SchedulerConfig& sched_cfg,
-                         const warp_prober_result_t& prober, PipelineARuntime& runtime,
-                         const CreateFn& create_engine) {
-    OptionsT opts{};
-    opts.warp_path = model_path;
-    opts.force_tied_bf16_lm_head = (cfg.flags & WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD) != 0U;
-    opts.scheduler = sched_cfg;
-    opts.runtime = &runtime;
-
+template <typename CreateFn>
+[[nodiscard]] ModelLoadOutcome run_pipe_a_generate_loader(const warp_prober_result_t& prober,
+                                                          const CreateFn& create_engine) {
     const uint64_t pinned_before =
         PinnedHostMemory::global(prober.max_pinned_ram_budget_bytes).active_pinned_bytes();
-    Result<std::unique_ptr<scheduler::PipeAEngineFacade>> engine_res = create_engine(opts);
+    Result<std::unique_ptr<scheduler::PipeAEngineFacade>> engine_res = create_engine();
     if (!engine_res.ok()) {
         return ModelLoadOutcome::failure(WARP_ERR_CUDA, std::move(engine_res.error));
     }
@@ -839,6 +870,21 @@ load_pipe_a_gemma4_model(const std::filesystem::path& model_path, const warp_mod
         .status = WARP_OK,
         .error = {},
     };
+}
+
+template <typename OptionsT, typename CreateFn>
+[[nodiscard]] ModelLoadOutcome
+load_pipe_a_gemma4_model(const std::filesystem::path& model_path, const warp_model_config_t& cfg,
+                         const scheduler::SchedulerConfig& sched_cfg,
+                         const warp_prober_result_t& prober, PipelineARuntime& runtime,
+                         const CreateFn& create_engine) {
+    OptionsT opts{};
+    opts.warp_path = model_path;
+    opts.force_tied_bf16_lm_head = (cfg.flags & WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD) != 0U;
+    opts.scheduler = sched_cfg;
+    opts.runtime = &runtime;
+    return run_pipe_a_generate_loader(prober,
+                                      [&opts, &create_engine] { return create_engine(opts); });
 }
 
 template <typename GetPipeBRuntimeFn>
@@ -947,6 +993,14 @@ default_model_loader(const warp_model_config_t& cfg, const scheduler::SchedulerC
         return load_pipe_a_gemma4_model<models::gemma4_26b::Gemma4_26bOptions>(
             model_path, cfg, sched_cfg, prober, runtime,
             [](const auto& opts) { return models::gemma4_26b::create_gemma4_26b_engine(opts); });
+    }
+    if (arch_id == static_cast<uint32_t>(WarpArchId::QWEN4EXP)) {
+        models::qwen4_35b::Qwen4_35bOptions opts{};
+        opts.warp_path = model_path;
+        opts.scheduler = sched_cfg;
+        opts.runtime = &runtime;
+        return run_pipe_a_generate_loader(
+            prober, [&opts] { return models::qwen4_35b::create_qwen4_35b_engine(opts); });
     }
     if (arch_id != static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED)) {
         return ModelLoadOutcome::failure(WARP_ERR_UNSUPPORTED,
@@ -1979,10 +2033,10 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     } else if (plan.feasibility.vram_kv_budget_bytes > 0ULL) {
         entry.mem.vram_kv_budget_bytes = plan.feasibility.vram_kv_budget_bytes;
     }
+    const gdn::GdnStatePool* gdn = entry.chat_facade->gdn_state_pool();
+    const uint64_t live_gdn_vram = facade_vram_gdn_bytes(mem, gdn);
     entry.mem.vram_gdn_bytes =
-        (mem.vram_gdn_bytes > 0ULL || entry.chat_facade->gdn_state_pool() != nullptr)
-            ? mem.vram_gdn_bytes
-            : plan.feasibility.vram_gdn_bytes;
+        (live_gdn_vram > 0ULL || gdn != nullptr) ? live_gdn_vram : plan.feasibility.vram_gdn_bytes;
     entry.mem.host.pinned_gdn_snapshot_bytes = mem.pinned_gdn_snapshot_bytes;
     if (mem.host_ple_bytes > 0ULL) {
         entry.mem.host.ple_bytes = mem.host_ple_bytes;
@@ -2185,8 +2239,10 @@ void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept
     const scheduler::MediaCapabilities media_caps = facade.media_capabilities();
     entry.mem.vision.vram_bytes = mem.vram_vision_bytes;
     entry.mem.vision.pinned_bytes = mem.pinned_vision_bytes;
-    if (mem.vram_gdn_bytes > 0ULL || facade.gdn_state_pool() != nullptr) {
-        entry.mem.vram_gdn_bytes = mem.vram_gdn_bytes;
+    const gdn::GdnStatePool* gdn = facade.gdn_state_pool();
+    if (const uint64_t live_gdn_vram = facade_vram_gdn_bytes(mem, gdn);
+        live_gdn_vram > 0ULL || gdn != nullptr) {
+        entry.mem.vram_gdn_bytes = live_gdn_vram;
     }
     sync_gdn_pinned_ram_delta(entry.mem.host, mem.pinned_gdn_snapshot_bytes);
     if (mem.host_ple_bytes > 0ULL) {
@@ -2249,7 +2305,7 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
         entry.mem.vram_graphs_bytes = 0ULL;
         entry.mem.vision.vram_bytes = 0ULL;
         entry.mem.vision.pinned_bytes = mem.pinned_vision_bytes;
-        entry.mem.host.pinned_gdn_snapshot_bytes = mem.pinned_gdn_snapshot_bytes;
+        sync_gdn_pinned_ram_delta(entry.mem.host, mem.pinned_gdn_snapshot_bytes);
         if (mem.host_ple_bytes > 0ULL) {
             entry.mem.host.ple_bytes = mem.host_ple_bytes;
         }
@@ -3114,15 +3170,22 @@ struct ModelLifecycleOps {
         WarpEngine* engine = nullptr;
         std::string model_id;
 
-        template <typename Fn, typename Fallback> auto with_chat(Fn&& fn, Fallback fallback) const {
+        template <typename Fn, typename Fallback>
+        auto with_entry(Fn&& fn, Fallback fallback) const {
             return engine->run_on_worker_a_safepoint(
                 [engine = engine, &model_id = model_id, &fn, fallback] {
                     const auto it = engine->models_.find(model_id);
                     if (it == engine->models_.end() || it->second.chat_facade == nullptr) {
                         return fallback;
                     }
-                    return fn(*it->second.chat_facade);
+                    return fn(it->second);
                 });
+        }
+
+        template <typename Fn, typename Fallback> auto with_chat(Fn&& fn, Fallback fallback) const {
+            return with_entry(
+                [&fn](const detail::LoadedModelEntry& entry) { return fn(*entry.chat_facade); },
+                fallback);
         }
 
         template <typename Fn, typename Fallback> auto with_moe(Fn&& fn, Fallback fallback) const {
@@ -3240,20 +3303,22 @@ struct ModelLifecycleOps {
             live_weights = facade_total_vram_weights_bytes(facade, mem);
             live_moe_bytes = facade_vram_moe_bytes(mem, moe);
             live_vision_vram = mem.vram_vision_bytes;
-            live_gdn_vram = (mem.vram_gdn_bytes > 0ULL || facade.gdn_state_pool() != nullptr)
-                                ? mem.vram_gdn_bytes
-                                : entry.mem.vram_gdn_bytes;
+            const gdn::GdnStatePool* gdn = facade.gdn_state_pool();
+            const uint64_t facade_gdn_vram = facade_vram_gdn_bytes(mem, gdn);
+            live_gdn_vram = (facade_gdn_vram > 0ULL || gdn != nullptr) ? facade_gdn_vram
+                                                                       : entry.mem.vram_gdn_bytes;
             live_moe_hot = facade_moe_hot_experts(mem, moe);
             live_spec = facade.active_speculative_mode();
             agg.vram_weights_bytes += live_weights;
             agg_vram_moe_bytes += live_moe_bytes;
         }
 
+        const bool gdn_vram_changed = (entry.mem.vram_gdn_bytes != live_gdn_vram);
         const bool live_changed = (entry.mem.moe.vram_bytes != live_moe_bytes) ||
                                   (entry.mem.moe.hot_experts != live_moe_hot) ||
                                   (entry.mem.moe.total_experts != live_moe_total) ||
                                   (entry.mem.vram_weights_bytes != live_weights) ||
-                                  (entry.mem.vram_gdn_bytes != live_gdn_vram) ||
+                                  gdn_vram_changed ||
                                   (entry.mem.host.pinned_gdn_snapshot_bytes != live_gdn_pinned) ||
                                   (entry.mem.host.ple_bytes != live_ple_host) ||
                                   (entry.mem.vision.vram_bytes != live_vision_vram) ||
@@ -3274,6 +3339,9 @@ struct ModelLifecycleOps {
         entry.active_config.speculative = live_spec;
         entry.active_config.vision_mode = live_vis_mode;
         sync_entry_media_presence(entry, media_caps);
+        if (gdn_vram_changed) {
+            sync_va_gdn_arena(entry);
+        }
         if (live_changed) {
             sync_governor_live_generate_footprint(id, entry, active);
         }
@@ -3445,9 +3513,62 @@ struct ModelLifecycleOps {
         (void)eng.rt_.governor.register_arena(kv_desc);
     }
 
+    void sync_va_gdn_arena(const detail::LoadedModelEntry& stored) {
+        if (stored.kind != ModelKind::Generate || stored.chat_facade == nullptr) {
+            return;
+        }
+        const std::string arena_id = stored.model_id + ":va_gdn";
+        (void)eng.rt_.governor.unregister_arena(arena_id);
+
+        const gdn::GdnStatePool* pool = stored.chat_facade->gdn_state_pool();
+        const uint64_t facade_gdn_bytes =
+            facade_vram_gdn_bytes(stored.chat_facade->memory_snapshot(), pool);
+        const bool has_gdn = (pool != nullptr) || (facade_gdn_bytes > 0ULL) ||
+                             (stored.mem.vram_gdn_bytes > 0ULL) || stored.spec.has_gdn_state();
+        if (!has_gdn) {
+            return;
+        }
+
+        const bool active = (stored.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+        const uint64_t active_gdn_bytes = (facade_gdn_bytes > 0ULL || pool != nullptr)
+                                              ? facade_gdn_bytes
+                                              : stored.mem.vram_gdn_bytes;
+        auto ctx = std::make_shared<SafePointChatLookup>(
+            SafePointChatLookup{.engine = &eng, .model_id = stored.model_id});
+
+        GovernorArenaDescriptor gdn_desc{};
+        gdn_desc.arena_id = arena_id;
+        gdn_desc.owner_model_id = stored.model_id;
+        gdn_desc.accounting_class = ArenaAccountingClass::VramGdnState;
+        gdn_desc.concurrency_scaled = true;
+        gdn_desc.fixed_bytes = active ? active_gdn_bytes : 0ULL;
+        gdn_desc.page_bytes = kVmmPageBytes;
+        gdn_desc.callbacks.mapped_pages_fn = [ctx] {
+            return ctx->with_entry(
+                [](const detail::LoadedModelEntry& entry) {
+                    if (const gdn::GdnStatePool* gdn = entry.chat_facade->gdn_state_pool();
+                        gdn != nullptr && gdn->valid()) {
+                        return gdn->metrics().mapped_pages;
+                    }
+                    if (entry.residency != WARP_RESIDENCY_VRAM_ACTIVE) {
+                        return size_t{0U};
+                    }
+                    const uint64_t bytes = entry.chat_facade->memory_snapshot().vram_gdn_bytes;
+                    return static_cast<size_t>((bytes > 0ULL ? bytes : entry.mem.vram_gdn_bytes) /
+                                               kVmmPageBytes);
+                },
+                size_t{0U});
+        };
+        (void)eng.rt_.governor.register_arena(gdn_desc);
+    }
+
     void publish_settled_model_state(const WarpEngine::LoadedModelEntry& entry,
                                      ModelLifecycleState settled_state) {
         using enum ModelLifecycleState;
+        if (entry.kind == ModelKind::Generate) {
+            sync_va_gdn_arena(entry);
+            maybe_grow_staging_pool_for_vision(entry);
+        }
         const uint64_t ts =
             (entry.admission != nullptr) ? entry.admission->last_active_ns.load() : monotonic_ns();
         (void)eng.rt_.governor.update_model_footprint(
@@ -3489,6 +3610,7 @@ struct ModelLifecycleOps {
         if (eng.rt_.residency_manager != nullptr) {
             (void)eng.rt_.residency_manager->prepare_unload(owned_id, 0U);
         }
+        (void)eng.rt_.governor.unregister_arena(owned_id + ":va_gdn");
         (void)eng.rt_.governor.unregister_arena(owned_id + ":va_moe");
         (void)eng.rt_.governor.unregister_arena(owned_id + ":va_kv");
         (void)eng.rt_.governor.unregister_model(owned_id);
@@ -3738,15 +3860,20 @@ struct ModelLifecycleOps {
         }
 
         commit_reconfigured_entry(entry, plan);
-        maybe_grow_staging_pool_for_vision(entry);
         publish_settled_model_state(entry, residency_to_settled_lifecycle(entry.residency));
 
         const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+        const uint64_t gdn_slot_bytes =
+            (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr)
+                ? facade_vram_gdn_slot_bytes(entry.chat_facade->gdn_state_pool())
+                : 0ULL;
         payload->result = make_load_result_from_plan(
             plan, LoadResultOverrides{
                       .residency = entry.residency,
                       .vram_weights = active ? entry.mem.vram_weights_bytes : 0ULL,
                       .vram_kv_budget = active ? entry.mem.vram_kv_budget_bytes : 0ULL,
+                      .vram_gdn = active ? entry.mem.vram_gdn_bytes : 0ULL,
+                      .vram_gdn_slot = gdn_slot_bytes,
                       .pinned_ram = entry.mem.host.pinned_ram_bytes,
                       .vision_mode = entry.active_config.vision_mode,
                       .vram_vision = active ? entry.mem.vision.vram_bytes : 0ULL,
@@ -4102,15 +4229,20 @@ struct ModelLifecycleOps {
         WarpEngine::LoadedModelEntry& stored = inserted_it->second;
         register_va_kv_arena(stored);
         register_va_moe_arena(stored);
+        sync_va_gdn_arena(stored);
 
         ModelLifecycleState initial_state = ModelLifecycleState::VramActive;
         if (const warp_status_t res_st = finalize_installed_residency(stored, plan, initial_state);
             res_st != WARP_OK) {
+            (void)eng.rt_.governor.unregister_arena(stored.model_id + ":va_gdn");
             (void)eng.rt_.governor.unregister_arena(stored.model_id + ":va_moe");
             (void)eng.rt_.governor.unregister_arena(stored.model_id + ":va_kv");
             (void)eng.rt_.residency_manager->prepare_unload(stored.model_id, 0U);
             eng.models_.erase(inserted_it);
             return res_st;
+        }
+        if (initial_state == ModelLifecycleState::RamParked) {
+            sync_va_gdn_arena(stored);
         }
 
         sync_snapshot_from_entry_locked(snap, stored, initial_state);
@@ -4125,11 +4257,17 @@ struct ModelLifecycleOps {
         refresh_cached_metrics();
 
         const bool active = (stored.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+        const uint64_t gdn_slot_bytes =
+            (stored.kind == ModelKind::Generate && stored.chat_facade != nullptr)
+                ? facade_vram_gdn_slot_bytes(stored.chat_facade->gdn_state_pool())
+                : 0ULL;
         payload->result = make_load_result_from_plan(
             plan, LoadResultOverrides{
                       .residency = stored.residency,
                       .vram_weights = active ? stored.mem.vram_weights_bytes : 0ULL,
                       .vram_kv_budget = active ? stored.mem.vram_kv_budget_bytes : 0ULL,
+                      .vram_gdn = active ? stored.mem.vram_gdn_bytes : 0ULL,
+                      .vram_gdn_slot = gdn_slot_bytes,
                       .pinned_ram = stored.mem.host.pinned_ram_bytes,
                       .vision_mode = stored.active_config.vision_mode,
                       .vram_vision = active ? stored.mem.vision.vram_bytes : 0ULL,
@@ -5348,6 +5486,7 @@ struct EngineWorker {
         // can ever dangle during shutdown.
         for (const auto& [id, entry] : eng.models_) {
             (void)entry;
+            (void)eng.rt_.governor.unregister_arena(id + ":va_gdn");
             (void)eng.rt_.governor.unregister_arena(id + ":va_moe");
             (void)eng.rt_.governor.unregister_arena(id + ":va_kv");
             (void)eng.rt_.governor.unregister_model(id);

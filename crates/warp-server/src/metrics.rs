@@ -452,6 +452,36 @@ fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
         "gauge",
         m.green_ctx_backfill_sms,
     );
+    write_metric_u64(
+        out,
+        "warp_engine_gdn_snapshots_evacuated_total",
+        "counter",
+        m.gdn_snapshots_evacuated_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_gdn_snapshots_restored_total",
+        "counter",
+        m.gdn_snapshots_restored_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_gdn_snapshots_live",
+        "gauge",
+        m.gdn_snapshots_live,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_gdn_snapshots_evicted_total",
+        "counter",
+        m.gdn_snapshots_evicted_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_gdn_snapshots_pinned_bytes",
+        "gauge",
+        m.gdn_snapshots_pinned_bytes,
+    );
 }
 
 fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {

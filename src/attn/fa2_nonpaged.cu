@@ -321,9 +321,8 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<80>::kThreads, kPrefillMinCta
 
     const int q_tile_start = desc.q_row_start;
     const int rem_q = total_q - q_tile_start;
-    const int capped_q = (desc.q_row_count < Fa2PrefillLayout<80>::kBr)
-                             ? desc.q_row_count
-                             : Fa2PrefillLayout<80>::kBr;
+    const int capped_q = (desc.q_row_count < Fa2PrefillLayout<80>::kBr) ? desc.q_row_count
+                                                                        : Fa2PrefillLayout<80>::kBr;
     const int q_row_end = q_tile_start + ((capped_q < rem_q) ? capped_q : rem_q);
 
     const int s0_beg = (desc.span0_k_beg > 0) ? desc.span0_k_beg : 0;

@@ -4596,15 +4596,14 @@ TEST(WarpConvertQwen4Test, EndToEndFp8PagePackedShardedPleTiktokenAnd2DExperts) 
 
 void append_synthetic_qwen_vit_tensors(std::vector<SyntheticTensor>& tensors,
                                        std::string_view vis_prefix, uint32_t depth,
-                                       uint64_t vis_hidden, uint64_t vis_inter,
-                                       uint64_t out_hidden, uint64_t patch_size,
-                                       uint64_t merge_size, uint64_t temporal_patch,
-                                       uint64_t num_pos_emb) {
+                                       uint64_t vis_hidden, uint64_t vis_inter, uint64_t out_hidden,
+                                       uint64_t patch_size, uint64_t merge_size,
+                                       uint64_t temporal_patch, uint64_t num_pos_emb) {
     const uint64_t merged_hidden = vis_hidden * merge_size * merge_size;
     const std::string vp(vis_prefix);
-    tensors.push_back(make_bf16_tensor(
-        vp + "patch_embed.proj.weight", {vis_hidden, 3ULL, temporal_patch, patch_size, patch_size},
-        2000U));
+    tensors.push_back(make_bf16_tensor(vp + "patch_embed.proj.weight",
+                                       {vis_hidden, 3ULL, temporal_patch, patch_size, patch_size},
+                                       2000U));
     tensors.push_back(make_bf16_tensor(vp + "patch_embed.proj.bias", {vis_hidden}, 2001U));
     tensors.push_back(make_bf16_tensor(vp + "pos_embed.weight", {num_pos_emb, vis_hidden}, 2002U));
 
@@ -4654,8 +4653,8 @@ TEST(WarpConvertQwen4Test, MultimodalQwenVit333TensorsPrefixNormalizationAndNega
     constexpr uint64_t kTemporalPatch = 2ULL;
     constexpr uint64_t kNumPosEmb = 16ULL;
 
-    auto write_multimodal_qwen4 = [&](const std::filesystem::path& dir,
-                                      std::string_view vis_prefix, bool with_preprocessor_cfg,
+    auto write_multimodal_qwen4 = [&](const std::filesystem::path& dir, std::string_view vis_prefix,
+                                      bool with_preprocessor_cfg,
                                       std::string_view drop_tensor_suffix = "") {
         SyntheticQwen4Config cfg{};
         cfg.include_mtp = false;
@@ -4875,9 +4874,8 @@ TEST(WarpConvertQwen4Test, MultimodalQwenVit333TensorsPrefixNormalizationAndNega
     {
         const auto bad_dir = tmp.path / "qwen4_mm_bad_preprocessor_edges";
         write_multimodal_qwen4(bad_dir, "model.visual.", false);
-        write_text_file(
-            bad_dir / "preprocessor_config.json",
-            R"({"size":{"shortest_edge":524288,"longest_edge":65536},"patch_size":2})");
+        write_text_file(bad_dir / "preprocessor_config.json",
+                        R"({"size":{"shortest_edge":524288,"longest_edge":65536},"patch_size":2})");
 
         MockCpuQuantBackend mock;
         const ConvertQuantBackend ops = mock.make_ops();

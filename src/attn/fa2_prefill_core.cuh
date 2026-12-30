@@ -647,8 +647,8 @@ template <int kHeadDim> struct KChunkStateIo {
     load(float (&o_acc)[Fa2PrefillLayout<kHeadDim>::kWarpOBlocks][4], float& m0, float& m1,
          float& l0, float& l1, int tid) const noexcept {
         using L = Fa2PrefillLayout<kHeadDim>;
-        const auto* const ml_ptr =
-            reinterpret_cast<const float4*>(state_ml) + (cta_idx * static_cast<size_t>(L::kThreads));
+        const auto* const ml_ptr = reinterpret_cast<const float4*>(state_ml) +
+                                   (cta_idx * static_cast<size_t>(L::kThreads));
         const float4 ml = ml_ptr[tid];
         m0 = ml.x;
         m1 = ml.y;

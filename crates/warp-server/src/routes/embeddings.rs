@@ -14,8 +14,8 @@ use warp_ffi::sys;
 use warp_media_audio::AudioProfile;
 use warp_media_image::ImageProfile;
 use warp_security::{ApiError, map_body_or_json_rejection};
-use warp_tokenizer::TokenizerError;
-use warp_tokenizer::gemma4::{EMBED_VALID_DIMENSIONS, EmbedContentPart, InputAudioPart};
+use warp_tokenizer::gemma4::{EMBED_VALID_DIMENSIONS, EmbedContentPart};
+use warp_tokenizer::{InputAudioPart, MediaTokenSpan, TokenizerError};
 
 use crate::dto::{
     EmbeddingDataDto, EmbeddingRequest, EmbeddingResponse, EmbeddingUsageDto, EmbeddingVectorDto,
@@ -743,6 +743,7 @@ async fn handle_embeddings(
                 validated_media.vision_profile,
                 validated_media.audio_profile,
                 model.hidden_size(),
+                media::MEDIA_EMBED_ARENA_VA_BYTES,
             )
             .await?
         } else {
@@ -836,8 +837,8 @@ async fn handle_embeddings(
 
 struct EncodedItemSpans {
     tokens: Vec<i32>,
-    image_spans: Vec<warp_tokenizer::gemma4::MediaTokenSpan>,
-    audio_spans: Vec<warp_tokenizer::gemma4::MediaTokenSpan>,
+    image_spans: Vec<MediaTokenSpan>,
+    audio_spans: Vec<MediaTokenSpan>,
 }
 
 fn encode_parsed_embed_items(

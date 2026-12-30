@@ -294,6 +294,14 @@ warp_add_gpu_test(
 set_tests_properties(test_gemma4_26b_vision PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
+  NAME test_qwen4_35b_runner_gpu
+  SOURCES test_qwen4_35b_runner_gpu.cu
+  LIBS warp_model_qwen4_35b warp_golden nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_qwen4_35b_runner_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_attn_nonpaged_embgemma2
   SOURCES test_attn_nonpaged_embgemma2.cu
   LIBS warp_attn_nonpaged

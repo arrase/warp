@@ -55,7 +55,8 @@ constexpr uint64_t gib(uint64_t n) noexcept {
     b.host.rlimit_memlock_remaining_bytes = gib(host_avail_gib);
     b.host.effective_host_total_bytes =
         gib((host_total_gib > 0ULL) ? host_total_gib : host_avail_gib);
-    b.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+    b.persistent_scratch_capacity_bytes =
+        default_persistent_scratch_bytes_for_vram(b.vram_usable_bytes);
     return b;
 }
 
@@ -320,11 +321,31 @@ TEST(FeasibilityExactLayoutTest, ZeroDriftKvPagesGdnBytesAndPersistentScratchOve
               expected_gdn_slot_bytes);
     warp_model_config_t q4_unloaded_cfg = q4_cfg;
     q4_unloaded_cfg.target_residency = WARP_TARGET_RESIDENCY_UNLOADED;
-    EXPECT_EQ(
-        MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_unloaded_cfg).vram_gdn_slot_bytes,
-        expected_gdn_slot_bytes);
-    const uint64_t expected_snap = gdn::gdn_snapshot_pinned_bytes(30, 2, gdn_cfg);
-    EXPECT_GE(q4_f.pinned_ram_bytes, expected_snap);
+    EXPECT_EQ(MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_unloaded_cfg).vram_gdn_slot_bytes,
+              expected_gdn_slot_bytes);
+    const int q4_snap_slots = gdn::gdn_snapshot_pool_slots(2);
+    const uint64_t expected_gdn_snap = gdn::gdn_snapshot_pinned_bytes(30, q4_snap_slots, gdn_cfg);
+    ple::PleConfig q4_ple_cfg{};
+    q4_ple_cfg.vocab_size = q4.vocab_size;
+    q4_ple_cfg.hidden_size = q4.hidden_size;
+    const uint64_t expected_ple_snap =
+        ple::compute_ple_conv_state_bytes(q4_ple_cfg, static_cast<uint32_t>(q4_snap_slots));
+    EXPECT_EQ(expected_ple_snap, static_cast<uint64_t>(q4_snap_slots) * 147456ULL);
+
+    warp_model_config_t q4_no_pc_cfg = q4_cfg;
+    q4_no_pc_cfg.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+    const warp_feasibility_t q4_f_no_pc =
+        MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_no_pc_cfg);
+    EXPECT_EQ(q4_f.pinned_ram_bytes - q4_f_no_pc.pinned_ram_bytes,
+              expected_gdn_snap + expected_ple_snap);
+
+    ModelFootprintSpec q4_no_ple = q4;
+    q4_no_ple.ple = PleSpec{};
+    const warp_feasibility_t q4_no_ple_pc =
+        MemoryGovernorCore::evaluate_feasibility(q4_no_ple, b, &q4_cfg);
+    const warp_feasibility_t q4_no_ple_no_pc =
+        MemoryGovernorCore::evaluate_feasibility(q4_no_ple, b, &q4_no_pc_cfg);
+    EXPECT_EQ(q4_no_ple_pc.pinned_ram_bytes - q4_no_ple_no_pc.pinned_ram_bytes, expected_gdn_snap);
 
     // 0 B drift against libwarp_qsa_host.a (INT8 = 56 tok/blk -> 11.43 GiB @ 1Mi x 10L;
     // NVFP4+FWHT256 = 96 tok/blk -> 6.67 GiB @ 1Mi x 10L).
@@ -392,13 +413,15 @@ TEST(FeasibilityExactLayoutTest, ZeroDriftKvPagesGdnBytesAndPersistentScratchOve
 
     // Verify 24 MiB persistent VA_Scratch overflow rejection (B=128, ctx=262144 on 96 GB GPU!).
     const BudgetSnapshot b96 = make_budget(94000ULL, 1376ULL, 128ULL, 64ULL);
+    EXPECT_EQ(b96.persistent_scratch_capacity_bytes, kHighVramPersistentScratchBytes);
+    EXPECT_EQ(b.persistent_scratch_capacity_bytes, kDefaultPersistentScratchBytes);
     warp_model_config_t overflow_cfg{};
     overflow_cfg.struct_size = sizeof(overflow_cfg);
     overflow_cfg.max_batch = 128U;
     overflow_cfg.max_context_tokens = 262144U;
     const uint64_t pers_bytes =
         MemoryGovernorCore::estimate_persistent_scratch_bytes(gemma, 128U, 262144U, 512U, 64U);
-    EXPECT_GT(pers_bytes, kDefaultPersistentScratchBytes);
+    EXPECT_GT(pers_bytes, b96.persistent_scratch_capacity_bytes);
     const warp_feasibility_t ov_f =
         MemoryGovernorCore::evaluate_feasibility(gemma, b96, &overflow_cfg);
     EXPECT_EQ(ov_f.feasible, 0U);
@@ -2424,6 +2447,19 @@ TEST(FeasibilityPlePlacementAndQwen4MetaTest,
 
         const BudgetSnapshot b_from_c = BudgetSnapshot::from_c(c_budget);
         EXPECT_EQ(b_from_c.host.effective_host_total_bytes, gib(64ULL));
+        EXPECT_EQ(b_from_c.persistent_scratch_capacity_bytes, kDefaultPersistentScratchBytes);
+
+        warp_prober_result_t prober96 = prober;
+        prober96.tier = static_cast<uint32_t>(WARP_TIER_96G);
+        prober96.vram_total_bytes = gib(96ULL);
+        prober96.vram_usable_bytes = mib(94000ULL);
+        prober96.vram_budget_for_arenas_bytes = mib(94000ULL - 1376ULL);
+        const BudgetSnapshot b96_prober = BudgetSnapshot::from_prober(prober96);
+        EXPECT_EQ(b96_prober.persistent_scratch_capacity_bytes, kHighVramPersistentScratchBytes);
+        warp_feasibility_budget_t c_budget96 = b96_prober.to_c();
+        c_budget96.persistent_scratch_capacity_bytes = 0ULL;
+        EXPECT_EQ(BudgetSnapshot::from_c(c_budget96).persistent_scratch_capacity_bytes,
+                  kHighVramPersistentScratchBytes);
 
         TierBudget tier{};
         tier.tier = WARP_TIER_16G;
@@ -2437,6 +2473,13 @@ TEST(FeasibilityPlePlacementAndQwen4MetaTest,
         const BudgetSnapshot b_th =
             BudgetSnapshot::from_tier_and_host(tier, hms, 36U, gib(16ULL), gib(1ULL));
         EXPECT_EQ(b_th.host.effective_host_total_bytes, gib(48ULL));
+        EXPECT_EQ(b_th.persistent_scratch_capacity_bytes, kDefaultPersistentScratchBytes);
+        TierBudget tier96 = tier;
+        tier96.tier = WARP_TIER_96G;
+        tier96.vram_usable_bytes = mib(94000ULL);
+        EXPECT_EQ(BudgetSnapshot::from_tier_and_host(tier96, hms, 128U, gib(96ULL), gib(1ULL))
+                      .persistent_scratch_capacity_bytes,
+                  kHighVramPersistentScratchBytes);
 
         const warp_feasibility_model_spec_t c_q4 = q4.to_c();
         warp_feasibility_t out{};
@@ -2494,8 +2537,7 @@ TEST(FeasibilityQwen4Phase22FixesTest,
         const BudgetSnapshot b96 = make_budget(94000ULL, 1376ULL, 128ULL, 64ULL, 128ULL);
         const BudgetSnapshot b256 = make_budget(250000ULL, 1376ULL, 256ULL, 128ULL, 256ULL);
         for (const uint32_t batch : {1U, 4U, 8U, 16U}) {
-            for (const warp_kv_codec_t codec :
-                 {WARP_KV_CODEC_INT8, WARP_KV_CODEC_NVFP4_FWHT256}) {
+            for (const warp_kv_codec_t codec : {WARP_KV_CODEC_INT8, WARP_KV_CODEC_NVFP4_FWHT256}) {
                 warp_model_config_t cfg{};
                 cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
                 cfg.max_batch = batch;
@@ -2546,8 +2588,8 @@ TEST(FeasibilityQwen4Phase22FixesTest,
         int8_b16.max_context_tokens = 1048576U;
         int8_b16.kv_codec = WARP_KV_CODEC_INT8;
         int8_b16.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
-        EXPECT_GT(MemoryGovernorCore::estimate_persistent_scratch_bytes(
-                      q4, 16U, 1048576U, 512U, 64U, WARP_KV_CODEC_INT8),
+        EXPECT_GT(MemoryGovernorCore::estimate_persistent_scratch_bytes(q4, 16U, 1048576U, 512U,
+                                                                        64U, WARP_KV_CODEC_INT8),
                   8ULL * kMiB);
         const warp_feasibility_t f_8m =
             MemoryGovernorCore::evaluate_feasibility(q4, explicit_8m, &int8_b16);
@@ -2623,8 +2665,7 @@ TEST(FeasibilityQwen4Phase22FixesTest,
 
         // Overflow guard: near-UINT64_MAX head_dim in qwen_vit clamps cleanly to 680 pages.
         nlohmann::json overflow_hd_meta = qwen_vis_meta;
-        overflow_hd_meta["vision_config"]["head_dim"] =
-            std::numeric_limits<uint64_t>::max() - 4ULL;
+        overflow_hd_meta["vision_config"]["head_dim"] = std::numeric_limits<uint64_t>::max() - 4ULL;
         const auto parsed_ov = ModelFootprintSpec::from_warp_meta_json(
             static_cast<uint32_t>(WarpArchId::QWEN4EXP), overflow_hd_meta.dump());
         ASSERT_TRUE(parsed_ov.ok()) << parsed_ov.error;

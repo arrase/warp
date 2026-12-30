@@ -18,11 +18,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use warp_ffi::sys;
 use warp_media_audio::AudioProfile;
 use warp_media_image::ImageProfile;
-use warp_parsers::ParsedDelta;
-use warp_parsers::gemma4::{Gemma4ParserConfig, Gemma4StreamParser};
+use warp_parsers::{ChatStreamParser, ParsedDelta};
 use warp_security::{ApiError, ErrorEnvelope, map_body_or_json_rejection};
-use warp_tokenizer::TokenizerError;
-use warp_tokenizer::gemma4::{PromptSegment, RenderedPrompt};
+use warp_tokenizer::{PromptSegment, RenderedPrompt, TokenizerError, ToolChoice};
 
 use crate::dto::{
     ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
@@ -169,12 +167,12 @@ async fn handle_chat_completions(
             .map(|f| f.to_tokenizer_format()),
         enable_thinking: validated.enable_thinking,
         preserve_thinking: validated.preserve_thinking,
+        reasoning_effort: req.reasoning_effort,
+        reasoning_budget_tokens: req.reasoning_budget_tokens,
     };
     let tools_enabled = prepare_input.tools.as_ref().is_some_and(|t| !t.is_empty())
-        && !matches!(
-            prepare_input.tool_choice,
-            Some(warp_tokenizer::gemma4::ToolChoice::None)
-        );
+        && !matches!(prepare_input.tool_choice, Some(ToolChoice::None));
+    let tools_for_parser = tools_enabled.then(|| prepare_input.tools.clone()).flatten();
 
     let (prepared, media_items) = if vision_profile.is_none() && audio_profile.is_none() {
         let model_for_pool = Arc::clone(&model);
@@ -227,7 +225,7 @@ async fn handle_chat_completions(
         .unwrap_or_else(|| max_context.saturating_sub(prompt_tokens_len).max(1));
 
     let mut flags = sys::WARP_REQ_FLAG_NONE;
-    if validated.enable_thinking {
+    if prepared.enable_thinking {
         flags |= sys::WARP_REQ_FLAG_ENABLE_THINKING;
     }
     if prepared.prompt_opens_thought {
@@ -254,7 +252,7 @@ async fn handle_chat_completions(
     let top_k = req.top_k.unwrap_or_else(|| model.default_top_k());
     let top_p = req.top_p.unwrap_or_else(|| model.default_top_p());
     let min_p = req.min_p.unwrap_or(0.0);
-    let reasoning_effort = req
+    let reasoning_effort = prepared
         .reasoning_effort
         .map_or(sys::WARP_REASONING_EFFORT_NONE, ReasoningEffortDto::to_raw);
 
@@ -300,10 +298,11 @@ async fn handle_chat_completions(
         finished: false,
     };
 
-    let parser = Gemma4StreamParser::new(Gemma4ParserConfig {
-        prompt_opens_thought: prepared.prompt_opens_thought,
+    let parser = model.create_stream_parser(
+        prepared.prompt_opens_thought,
         tools_enabled,
-    });
+        tools_for_parser.as_deref(),
+    );
     let stop_matcher = StopMatcher::new(req.stop.map_or_else(Vec::new, |s| s.into_vec()));
     let created = unix_timestamp_secs();
 
@@ -380,6 +379,8 @@ async fn prepare_multimodal_request(
         response_format: None,
         enable_thinking: prepare_input.enable_thinking,
         preserve_thinking: prepare_input.preserve_thinking,
+        reasoning_effort: prepare_input.reasoning_effort,
+        reasoning_budget_tokens: prepare_input.reasoning_budget_tokens,
     };
 
     let model_for_render = Arc::clone(model);
@@ -400,6 +401,7 @@ async fn prepare_multimodal_request(
         vision_profile,
         audio_profile,
         model.hidden_size(),
+        model.media_embed_arena_bytes(),
     )
     .await?;
 
@@ -693,7 +695,7 @@ fn decode_token_event(
     is_finished: bool,
     include_logprobs: bool,
     model: &dyn ModelHandle,
-    parser: &mut Gemma4StreamParser,
+    parser: &mut ChatStreamParser,
     usage: &mut TokenUsageCounters,
 ) -> DecodedTokenStep {
     let ev = item.event;
@@ -733,7 +735,7 @@ pin_project! {
         include_usage: bool,
         include_logprobs: bool,
         stop_matcher: StopMatcher,
-        parser: Gemma4StreamParser,
+        parser: ChatStreamParser,
         pending_frames: VecDeque<Event>,
         pending_logprobs: Vec<TokenLogprob>,
         usage: TokenUsageCounters,
@@ -754,7 +756,7 @@ impl CancelOnDropStream {
         include_usage: bool,
         include_logprobs: bool,
         stop_matcher: StopMatcher,
-        parser: Gemma4StreamParser,
+        parser: ChatStreamParser,
     ) -> Self {
         let mut pending_frames = VecDeque::with_capacity(4);
         let init_chunk = ChatCompletionChunk {
@@ -993,7 +995,7 @@ struct NonStreamingCollector {
     model: Arc<dyn ModelHandle>,
     include_logprobs: bool,
     stop_matcher: StopMatcher,
-    parser: Gemma4StreamParser,
+    parser: ChatStreamParser,
     content: String,
     reasoning: String,
     raw_tool_calls: Vec<ToolCall>,
@@ -1010,7 +1012,7 @@ impl NonStreamingCollector {
         model: Arc<dyn ModelHandle>,
         include_logprobs: bool,
         stop_matcher: StopMatcher,
-        parser: Gemma4StreamParser,
+        parser: ChatStreamParser,
     ) -> Self {
         Self {
             model,
@@ -1234,7 +1236,7 @@ fn maybe_build_token_logprob(
     raw_bytes: &[u8],
     top_logprobs: &EventTopLogprobs,
     model: &dyn ModelHandle,
-    parser: &Gemma4StreamParser,
+    parser: &ChatStreamParser,
 ) -> Option<TokenLogprob> {
     if include_logprobs && is_logprob_eligible(ev, is_finished, model, parser) {
         Some(build_token_logprob(ev, raw_bytes, top_logprobs, model))
@@ -1254,7 +1256,7 @@ async fn collect_non_streaming(
     prompt_tokens: u32,
     include_logprobs: bool,
     stop_matcher: StopMatcher,
-    parser: Gemma4StreamParser,
+    parser: ChatStreamParser,
 ) -> Result<ChatCompletionResponse, ApiError> {
     let mut collector = NonStreamingCollector::new(model, include_logprobs, stop_matcher, parser);
 
@@ -1513,7 +1515,7 @@ fn is_logprob_eligible(
     ev: &EventFields,
     is_finished: bool,
     model: &dyn ModelHandle,
-    parser: &Gemma4StreamParser,
+    parser: &ChatStreamParser,
 ) -> bool {
     ev.token_id >= 0
         && !model.is_special_token(ev.token_id)

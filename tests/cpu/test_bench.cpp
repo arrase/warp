@@ -2254,5 +2254,37 @@ TEST(BenchCliTest, ParsesL1Qwen4PrimsSuiteAndRejectsPrunedAbGates) {
     }
 }
 
+TEST(BenchCliTest, ParsesL2Qwen4SuiteAndRejectsPrunedAbGates) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("qwen4:35b-a3b"), std::string_view::npos);
+    EXPECT_EQ(usage.find("gate_c"), std::string_view::npos);
+    EXPECT_EQ(usage.find("gate_d"), std::string_view::npos);
+
+    const std::vector<std::string_view> canonical_args{
+        "--level", "l2",
+        "--model", "qwen4:35b-a3b",
+        "--file",  "/tmp/qwen4.warp",
+        "--cases", "tg512_b1,pp4096,pp4096_cached,tg256_b1_code_suffix,vision_4096_ttft",
+    };
+    const auto parsed = parse_bench_cli_args(canonical_args);
+    ASSERT_TRUE(parsed.ok()) << parsed.error;
+
+    const auto canon =
+        parse_l2_case_filter("tg512_b1,pp4096,tg512_b1,tg256_b1_code_suffix", "qwen4:35b-a3b");
+    ASSERT_TRUE(canon.ok()) << canon.error;
+    const std::vector<std::string> expected{"pp4096", "tg512_b1", "tg256_b1_code_suffix"};
+    EXPECT_EQ(*canon.value, expected);
+
+    for (const std::string_view pruned :
+         {"gate_c", "gate_c3_uva_vs_h2d", "gate_c2_graphlets_vs_eager", "gate_d",
+          "gate_d1_subblock_vs_exact_qsa_tail", "gate_d2_async_vs_sync_d2h"}) {
+        const std::vector<std::string_view> bad{
+            "--level",         "l2",      "--model", "qwen4:35b-a3b", "--file",
+            "/tmp/qwen4.warp", "--cases", pruned,
+        };
+        EXPECT_FALSE(parse_bench_cli_args(bad).ok()) << pruned;
+    }
+}
+
 } // namespace
 } // namespace warp

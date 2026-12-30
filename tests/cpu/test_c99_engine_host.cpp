@@ -7115,8 +7115,7 @@ TEST(C99EngineHostTest, GdnTelemetryPinnedRamDeltaPropagationAndParkZeroesVramGd
                                                      const scheduler::SchedulerConfig&,
                                                      const warp_prober_result_t&) {
         return ModelLoadOutcome{
-            .facade =
-                std::make_unique<GdnTelemetryFacade>(cfg.model_id, &res_env, counters, state),
+            .facade = std::make_unique<GdnTelemetryFacade>(cfg.model_id, &res_env, counters, state),
             .classify_facade = nullptr,
             .embed_facade = nullptr,
             .vram_kv_budget_bytes = 0ULL,

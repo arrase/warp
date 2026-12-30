@@ -5,11 +5,11 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use warp_tokenizer::gemma4::{
-    Gemma4Tokenizer, PromptSegment, TOKEN_BOS, TOKEN_CHANNEL_END, TOKEN_CHANNEL_START, TOKEN_EOS,
+    Gemma4Tokenizer, TOKEN_BOS, TOKEN_CHANNEL_END, TOKEN_CHANNEL_START, TOKEN_EOS,
     TOKEN_ESCAPE_QUOTE, TOKEN_NEWLINE, TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START,
     TOKEN_TOOL_RESPONSE_START, TOKEN_TURN_END, TOKEN_TURN_START,
 };
-use warp_tokenizer::{TokenizerError, TokenizerPool, TokenizerPoolConfig};
+use warp_tokenizer::{PromptSegment, TokenizerError, TokenizerPool, TokenizerPoolConfig};
 
 #[tokio::test]
 async fn pool_inline_fast_path_and_private_rayon_threads() {

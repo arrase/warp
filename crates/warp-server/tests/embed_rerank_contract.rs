@@ -23,16 +23,16 @@ use warp_server::{
     ModelLookupError, ModelQueryEntry, PrepareInput, PreparedPrompt, ServerRuntimeConfig,
     SubmitParams, build_router, encode_embedding_base64,
 };
-use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{
-    CompiledGrammar, EmbeddingGemma2Encoder, Gemma4Tokenizer, TOKEN_BOS, TOKEN_CHANNEL_END,
-    TOKEN_CHANNEL_START, TOKEN_EOS, TOKEN_ESCAPE_QUOTE, TOKEN_NEWLINE, TOKEN_TOOL_CALL_END,
-    TOKEN_TOOL_CALL_START, TOKEN_TOOL_RESPONSE_START, TOKEN_TURN_END, TOKEN_TURN_START,
+    EmbeddingGemma2Encoder, Gemma4Tokenizer, TOKEN_BOS, TOKEN_CHANNEL_END, TOKEN_CHANNEL_START,
+    TOKEN_EOS, TOKEN_ESCAPE_QUOTE, TOKEN_NEWLINE, TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START,
+    TOKEN_TOOL_RESPONSE_START, TOKEN_TURN_END, TOKEN_TURN_START,
 };
 use warp_tokenizer::qwen35::{
     DeciderCapabilities, DeciderEncoder, DeciderMetadata, MARKER_TOKEN, MAX_OPTIONS,
     Qwen35Tokenizer, SEPARATOR_TOKEN,
 };
+use warp_tokenizer::{CompiledGrammar, TokenizerError};
 
 const CHAT_MODEL_ID: &str = "gemma4:12b-it-qat";
 const CLASSIFY_MODEL_ID: &str = "pplx-decider:4b";
@@ -270,6 +270,8 @@ impl ModelHandle for StubChatModel {
     ) -> Result<PreparedPrompt, TokenizerError> {
         Ok(PreparedPrompt {
             prompt_tokens: vec![TOKEN_BOS, 10, 11],
+            enable_thinking: false,
+            reasoning_effort: None,
             prompt_opens_thought: false,
             image_spans: Vec::new(),
             audio_spans: Vec::new(),

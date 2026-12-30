@@ -14,8 +14,9 @@ Enforces three isolation layers across the repository:
        `warp_attn`, `warp_scheduler*`, `warp_sampling*`, `warp_speculative*`, `warp_gdn*`,
        `warp_qsa*`, `warp_4hc*`, `warp_ple*`, `warp_kernels_*`, or `warp_model_*` targets.
      - `no-pipe-a-to-pipe-b-cmake-dep` / `no-pipe-a-to-pipe-b-include`: Pipeline A models
-       (`src/models/{gemma4_12b,gemma4_26b,pplx_decider}/`) must not include or link
-       `warp_pipe_b_*` or `pipeline_b_runtime`.
+       (`src/models/{gemma4_12b,gemma4_26b,pplx_decider,qwen4_35b}/` and
+       `src/encoders/qwen_vit/`) must not include or link `warp_pipe_b_*` or
+       `pipeline_b_runtime`.
   3. Rust crate boundaries (`crates/`):
      - `no-rust-model-token`: zero model-specific names/tags in shared low-level crates
        (`warp-ffi`, `warp-security`, `warp-media-*`), with a narrow allowlist for media DSP
@@ -66,6 +67,8 @@ PIPE_A_MODEL_DIRS: tuple[str, ...] = (
     "src/models/gemma4_12b",
     "src/models/gemma4_26b",
     "src/models/pplx_decider",
+    "src/models/qwen4_35b",
+    "src/encoders/qwen_vit",
 )
 
 PIPE_B_MODEL_DIRS: tuple[str, ...] = ("src/models/embeddinggemma2",)
@@ -170,6 +173,7 @@ PIPE_B_FORBIDDEN_CMAKE_DEP_RE = re.compile(
     r"|\bwarp_qsa[A-Za-z0-9_-]*"
     r"|\bwarp_4hc[A-Za-z0-9_-]*"
     r"|\bwarp_ple[A-Za-z0-9_-]*"
+    r"|\bwarp_qwen_vit\b"
     r"|\bwarp_kernels_[A-Za-z0-9_-]*"
     r"|\bwarp_model_[A-Za-z0-9_-]*"
 )
@@ -179,7 +183,7 @@ PIPE_B_FORBIDDEN_INCLUDE_RE = re.compile(
     r"|warp/attn/attn\.hpp"
     r"|warp/(?:scheduler|sampling|speculative|gdn|qsa|hc|ple)/[^>\"]+"
     r"|warp/kernels/(?!pdl\.cuh[>\"])[^>\"]+"
-    r"|(?:[^>\"]*/)?(?:models/)?(?:gemma4_12b|gemma4_26b|pplx_decider)/[^>\"]+"
+    r"|(?:[^>\"]*/)?(?:(?:models|encoders)/)?(?:gemma4_12b|gemma4_26b|pplx_decider|qwen4_35b|qwen_vit)/[^>\"]+"
     r')[>"]'
 )
 PIPE_A_FORBIDDEN_CMAKE_DEP_RE = re.compile(

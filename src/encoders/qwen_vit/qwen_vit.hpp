@@ -99,10 +99,10 @@ struct alignas(16) QwenImagePatchDesc {
 static_assert(sizeof(QwenImagePatchDesc) == 32U);
 static_assert(std::is_trivially_copyable_v<QwenImagePatchDesc>);
 
-[[nodiscard]] warp_status_t launch_qwen_patch_rows_bf16(
-    const uint8_t* d_rgb8, const QwenImagePatchDesc* d_imgs, int num_images, int patch_size,
-    int merge_size, int row_start, int row_count, __nv_bfloat16* d_patches_bf16,
-    cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+launch_qwen_patch_rows_bf16(const uint8_t* d_rgb8, const QwenImagePatchDesc* d_imgs, int num_images,
+                            int patch_size, int merge_size, int row_start, int row_count,
+                            __nv_bfloat16* d_patches_bf16, cudaStream_t stream) noexcept;
 
 [[nodiscard]] warp_status_t launch_qwen_add_bias_pos_embed_bilinear_bf16(
     const __nv_bfloat16* src, const __nv_bfloat16* proj_bias, const __nv_bfloat16* pos_embed,

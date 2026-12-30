@@ -1156,8 +1156,8 @@ TEST(StagingLeasePoolTest, DynamicGrowthCapEnforcementAndFailedAllocationRollbac
         auto tracker = std::make_shared<HostPinnedBudgetTracker>(
             budget_for_pool_bytes(kInit) + budget_for_pool_bytes(kMax - kInit));
         std::atomic<uint32_t> attempt{0U};
-        StagingBackingFactory flaky_factory =
-            [tracker, &attempt]() -> std::unique_ptr<StagingBacking> {
+        StagingBackingFactory flaky_factory = [tracker,
+                                               &attempt]() -> std::unique_ptr<StagingBacking> {
             const uint32_t n = attempt.fetch_add(1U, std::memory_order_relaxed);
             if (n == 0U) {
                 return nullptr; // Simulate factory returning null.
@@ -1257,12 +1257,12 @@ TEST(StagingLeasePoolTest, ConcurrentEnsureCapacityAcquireReleaseTsanClean) {
                 EXPECT_GE(pool.slab_count(), 1U);
 
                 warp_staging_lease_t lease{};
-                const uint64_t req = (static_cast<uint64_t>((iter + static_cast<int>(w)) % 4) + 1U) *
-                                     (64ULL * kKiB);
+                const uint64_t req =
+                    (static_cast<uint64_t>((iter + static_cast<int>(w)) % 4) + 1U) * (64ULL * kKiB);
                 if (pool.acquire(req, lease) == WARP_OK) {
                     auto* const bytes = static_cast<uint8_t*>(lease.data);
-                    const auto tag = static_cast<uint8_t>((w * 37U + static_cast<size_t>(iter)) &
-                                                          0xFFU);
+                    const auto tag =
+                        static_cast<uint8_t>((w * 37U + static_cast<size_t>(iter)) & 0xFFU);
                     bytes[0] = tag;
                     bytes[lease.capacity_bytes - 1ULL] = tag;
                     EXPECT_EQ(bytes[0], tag);

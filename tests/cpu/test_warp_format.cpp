@@ -2365,19 +2365,19 @@ TEST(WarpVocabTableTest, ParsesTiktokenWithCrlfNulBackticksAddedTokensAndRejects
 
     // Negative controls: malformed base64, non-canonical padding, gaps, duplicates, conflicts.
     EXPECT_FALSE(WarpVocabTable::parse_tiktoken("", "").ok());
-    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ= 0\n", "").ok());     // non-multiple of 4
-    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("I@== 0\n", "").ok());    // illegal char
-    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IR== 0\n", "").ok());    // non-zero pad bits
-    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("==AA 0\n", "").ok());    // pad in pos 0/1
-    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== -1\n", "").ok());   // negative rank
-    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 1\n", "").ok());    // non-contiguous
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ= 0\n", "").ok());          // non-multiple of 4
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("I@== 0\n", "").ok());         // illegal char
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IR== 0\n", "").ok());         // non-zero pad bits
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("==AA 0\n", "").ok());         // pad in pos 0/1
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== -1\n", "").ok());        // negative rank
+    EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 1\n", "").ok());         // non-contiguous
     EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 0\nIg== 0\n", "").ok()); // duplicate
     EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 0\nIg== 2\n", "").ok()); // gap
     EXPECT_FALSE(WarpVocabTable::parse_tiktoken("IQ== 0 extra\n", "").ok());   // extra col
-    EXPECT_FALSE(WarpVocabTable::parse_tiktoken(
-                     "IQ== 0\n",
-                     R"({"tokenizer_config":{"added_tokens_decoder":{"0":{"content":"?"}}}})")
-                     .ok());
+    EXPECT_FALSE(
+        WarpVocabTable::parse_tiktoken(
+            "IQ== 0\n", R"({"tokenizer_config":{"added_tokens_decoder":{"0":{"content":"?"}}}})")
+            .ok());
 }
 
 TEST(WarpFormatCShimTest, OpenHeaderReadSectionAndErrorPaths) {

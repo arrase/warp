@@ -19,12 +19,11 @@ use warp_server::{
     ModelQueryEntry, PrepareInput, PreparedPrompt, ReceivedEvent, ServerRuntimeConfig,
     SubmitParams, build_router, resolve_default_model_id,
 };
-use warp_tokenizer::TokenizerError;
-use warp_tokenizer::gemma4::CompiledGrammar;
 use warp_tokenizer::qwen35::{
     DeciderCapabilities, DeciderEncoder, DeciderMetadata, MARKER_TOKEN, MAX_OPTIONS,
     PROTOCOL_TEMPLATE, Qwen35Tokenizer, SEPARATOR_TOKEN, calibrated_softmax,
 };
+use warp_tokenizer::{CompiledGrammar, TokenizerError};
 
 const TEST_TEMPERATURE: f64 = 1.3302962111834522;
 const CHAT_MODEL_ID: &str = "gemma4:12b-it-qat";
@@ -140,6 +139,8 @@ impl ModelHandle for StubChatModel {
     ) -> Result<PreparedPrompt, TokenizerError> {
         Ok(PreparedPrompt {
             prompt_tokens: vec![2, 10, 11],
+            enable_thinking: false,
+            reasoning_effort: None,
             prompt_opens_thought: false,
             image_spans: Vec::new(),
             audio_spans: Vec::new(),

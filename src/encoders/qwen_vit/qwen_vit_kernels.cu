@@ -180,11 +180,10 @@ __global__ void __launch_bounds__(kBlockThreads256)
 // 2. On-the-fly FP32 bilinear (align_corners=True) interpolation of 48x48 pos_embed + optional
 //    fused patch_embed.proj.bias add.
 template <bool kAddBias>
-__global__ void __launch_bounds__(kBlockThreads128)
-    qwen_add_bias_pos_embed_bilinear_bf16_kernel(
-        const __nv_bfloat16* src, const __nv_bfloat16* proj_bias, const __nv_bfloat16* pos_embed,
-        const detail::QwenImagePatchDesc* d_imgs, int num_images, int merge_size, int pos_grid_side,
-        int row_start, int hidden_size, __nv_bfloat16* dst) {
+__global__ void __launch_bounds__(kBlockThreads128) qwen_add_bias_pos_embed_bilinear_bf16_kernel(
+    const __nv_bfloat16* src, const __nv_bfloat16* proj_bias, const __nv_bfloat16* pos_embed,
+    const detail::QwenImagePatchDesc* d_imgs, int num_images, int merge_size, int pos_grid_side,
+    int row_start, int hidden_size, __nv_bfloat16* dst) {
     warp::kernels::pdl_wait();
     warp::kernels::pdl_launch_dependents();
 
@@ -296,8 +295,8 @@ __global__ void __launch_bounds__(kBlockThreads128)
     const float inv_std = 1.0F / sqrtf((block_sum_128(var_sum) / static_cast<float>(dim)) + eps);
 
     for (int c = static_cast<int>(threadIdx.x); c < dim; c += kBlockThreads128) {
-        const float y = fmaf(s_buf[c] * inv_std, __bfloat162float(weight[c]),
-                             __bfloat162float(bias[c]));
+        const float y =
+            fmaf(s_buf[c] * inv_std, __bfloat162float(weight[c]), __bfloat162float(bias[c]));
         d_row[c] = __float2bfloat16_rn(y);
     }
 }
@@ -414,8 +413,8 @@ __global__ void __launch_bounds__(kBlockThreads128)
         1.0F / sqrtf((block_sum_128(var_sum) / static_cast<float>(hidden_size)) + eps);
 
     for (int c = static_cast<int>(threadIdx.x); c < hidden_size; c += kBlockThreads128) {
-        const float y = fmaf(s_buf[c] * inv_std, __bfloat162float(norm_w[c]),
-                             __bfloat162float(norm_b[c]));
+        const float y =
+            fmaf(s_buf[c] * inv_std, __bfloat162float(norm_w[c]), __bfloat162float(norm_b[c]));
         n_row[c] = __float2bfloat16_rn(y);
     }
 }
@@ -580,11 +579,10 @@ warp_status_t fold_qwen_patch_embed_weight_gpu(uint32_t hidden_size, uint32_t te
                           static_cast<int64_t>(patch_size) * 3LL;
     const auto blocks = static_cast<uint32_t>(
         std::min<int64_t>(65535LL, (total + kBlockThreads256 - 1LL) / kBlockThreads256));
-    return warp::kernels::launch_pdl(qwen_fold_patch_embed_weight_bf16_kernel, dim3(blocks),
-                                     dim3(kBlockThreads256), 0U, stream, d_src_conv3d,
-                                     d_dst_folded_hwc, static_cast<int>(hidden_size),
-                                     static_cast<int>(temporal_patch_size),
-                                     static_cast<int>(patch_size));
+    return warp::kernels::launch_pdl(
+        qwen_fold_patch_embed_weight_bf16_kernel, dim3(blocks), dim3(kBlockThreads256), 0U, stream,
+        d_src_conv3d, d_dst_folded_hwc, static_cast<int>(hidden_size),
+        static_cast<int>(temporal_patch_size), static_cast<int>(patch_size));
 }
 
 namespace detail {
@@ -627,8 +625,8 @@ warp_status_t launch_qwen_add_bias_pos_embed_bilinear_bf16(
                                      dst);
 }
 
-warp_status_t launch_qwen_bias_add_bf16(__nv_bfloat16* data, const __nv_bfloat16* bias, int64_t rows,
-                                        int cols, cudaStream_t stream) noexcept {
+warp_status_t launch_qwen_bias_add_bf16(__nv_bfloat16* data, const __nv_bfloat16* bias,
+                                        int64_t rows, int cols, cudaStream_t stream) noexcept {
     if (data == nullptr || bias == nullptr || rows <= 0LL || cols <= 0) {
         return WARP_ERR_INVALID_ARG;
     }

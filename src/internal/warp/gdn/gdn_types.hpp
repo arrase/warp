@@ -63,6 +63,14 @@ struct GdnLayerGeometry {
 [[nodiscard]] uint64_t gdn_vram_bytes(int n_layers, int max_slots, int max_spec_steps,
                                       const GdnConfig& cfg) noexcept;
 
+// Locked pinned snapshot pool slot count (in lockstep with feasibility.cpp for exact 0 B drift).
+[[nodiscard]] constexpr int gdn_snapshot_pool_slots(int max_batch) noexcept {
+    if (max_batch <= 0) {
+        return 0;
+    }
+    return (max_batch * 2 > 4) ? (max_batch * 2) : 4;
+}
+
 // Exact 256 B-aligned pinned host bytes for atomic (state + conv4) snapshots (0 on error/overflow).
 [[nodiscard]] uint64_t gdn_snapshot_pinned_bytes(int n_layers, int num_snapshots,
                                                  const GdnConfig& cfg) noexcept;

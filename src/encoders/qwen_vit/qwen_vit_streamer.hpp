@@ -133,14 +133,15 @@ struct QwenViTMergerChunkView {
                                                 size_t max_slice_bytes = 0U) noexcept;
 
 // Folds Conv3d patch_embed.proj.weight [hidden, 3, T, P, P] across T into HWC [hidden, P*P*3] BF16.
-[[nodiscard]] warp_status_t fold_qwen_patch_embed_weight_host(
-    uint32_t hidden_size, uint32_t temporal_patch_size, uint32_t patch_size,
-    const __nv_bfloat16* src_conv3d, __nv_bfloat16* dst_folded_hwc) noexcept;
+[[nodiscard]] warp_status_t
+fold_qwen_patch_embed_weight_host(uint32_t hidden_size, uint32_t temporal_patch_size,
+                                  uint32_t patch_size, const __nv_bfloat16* src_conv3d,
+                                  __nv_bfloat16* dst_folded_hwc) noexcept;
 
-[[nodiscard]] warp_status_t fold_qwen_patch_embed_weight_gpu(
-    uint32_t hidden_size, uint32_t temporal_patch_size, uint32_t patch_size,
-    const __nv_bfloat16* d_src_conv3d, __nv_bfloat16* d_dst_folded_hwc,
-    cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+fold_qwen_patch_embed_weight_gpu(uint32_t hidden_size, uint32_t temporal_patch_size,
+                                 uint32_t patch_size, const __nv_bfloat16* d_src_conv3d,
+                                 __nv_bfloat16* d_dst_folded_hwc, cudaStream_t stream) noexcept;
 
 struct QwenViTStreamSessionConfig {
     uint32_t hidden_size = 1152U;

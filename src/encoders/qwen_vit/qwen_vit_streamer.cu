@@ -175,7 +175,8 @@ warp_status_t qwen_copy_h2d_async(VmmDevicePtr dst_va, const std::byte* src_host
 
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto* dst = reinterpret_cast<std::byte*>(static_cast<uintptr_t>(dst_va));
-    auto copy_chunked = [&](std::byte* d, const std::byte* s, size_t len) noexcept -> warp_status_t {
+    auto copy_chunked = [&](std::byte* d, const std::byte* s,
+                            size_t len) noexcept -> warp_status_t {
         if (max_slice_bytes == 0U || len <= max_slice_bytes) {
             return cuda_to_warp(cudaMemcpyAsync(d, s, len, cudaMemcpyHostToDevice, stream));
         }
@@ -491,7 +492,8 @@ warp_status_t QwenViTStreamSession::init(const QwenViTWeightSource& weights,
         }
     }
 
-    const size_t half_slot_bytes = align256(std::max(max_layer_bytes, merger_chunks_.max_chunk_bytes));
+    const size_t half_slot_bytes =
+        align256(std::max(max_layer_bytes, merger_chunks_.max_chunk_bytes));
     size_t slot_region_bytes = 0U;
     if (!checked_mul(half_slot_bytes, size_t{2U}, slot_region_bytes)) {
         return WARP_ERR_INVALID_ARG;
@@ -578,15 +580,15 @@ QwenViTStreamSession::enqueue_merger_chunk_h2d(uint32_t chunk_idx, uint32_t slot
     const size_t merged_dim = e * merge * merge;
 
     if (chunk_idx == 0U) {
-        if (const warp_status_t st = qwen_copy_h2d_async(dst_base + merger_chunks_.c0_norm_w,
-                                                         m_base + mo.norm_w, e * bf16, ranges,
-                                                         copy_stream, slice_lim);
+        if (const warp_status_t st =
+                qwen_copy_h2d_async(dst_base + merger_chunks_.c0_norm_w, m_base + mo.norm_w,
+                                    e * bf16, ranges, copy_stream, slice_lim);
             st != WARP_OK) {
             return st;
         }
-        if (const warp_status_t st = qwen_copy_h2d_async(dst_base + merger_chunks_.c0_norm_b,
-                                                         m_base + mo.norm_b, e * bf16, ranges,
-                                                         copy_stream, slice_lim);
+        if (const warp_status_t st =
+                qwen_copy_h2d_async(dst_base + merger_chunks_.c0_norm_b, m_base + mo.norm_b,
+                                    e * bf16, ranges, copy_stream, slice_lim);
             st != WARP_OK) {
             return st;
         }
@@ -607,13 +609,13 @@ QwenViTStreamSession::enqueue_merger_chunk_h2d(uint32_t chunk_idx, uint32_t slot
             st != WARP_OK) {
             return st;
         }
-        return qwen_copy_h2d_async(
-            dst_base + merger_chunks_.c1_fc1_b, m_base + mo.fc1_b + merger_chunks_.fc1_half_b_bytes,
-            merger_chunks_.fc1_half_b_bytes, ranges, copy_stream, slice_lim);
+        return qwen_copy_h2d_async(dst_base + merger_chunks_.c1_fc1_b,
+                                   m_base + mo.fc1_b + merger_chunks_.fc1_half_b_bytes,
+                                   merger_chunks_.fc1_half_b_bytes, ranges, copy_stream, slice_lim);
     }
-    if (const warp_status_t st = qwen_copy_h2d_async(
-            dst_base + merger_chunks_.c2_fc2_w, m_base + mo.fc2_w, out_d * merged_dim * bf16,
-            ranges, copy_stream, slice_lim);
+    if (const warp_status_t st =
+            qwen_copy_h2d_async(dst_base + merger_chunks_.c2_fc2_w, m_base + mo.fc2_w,
+                                out_d * merged_dim * bf16, ranges, copy_stream, slice_lim);
         st != WARP_OK) {
         return st;
     }
@@ -621,8 +623,9 @@ QwenViTStreamSession::enqueue_merger_chunk_h2d(uint32_t chunk_idx, uint32_t slot
                                ranges, copy_stream, slice_lim);
 }
 
-warp_status_t QwenViTStreamSession::start_non_layer_and_prefetch(
-    cudaStream_t compute_stream, cudaStream_t copy_stream) noexcept {
+warp_status_t
+QwenViTStreamSession::start_non_layer_and_prefetch(cudaStream_t compute_stream,
+                                                   cudaStream_t copy_stream) noexcept {
     if (is_vram_resident_) {
         if (needs_gpu_fold_) {
             return fold_qwen_patch_embed_weight_gpu(cfg_.hidden_size, cfg_.temporal_patch_size,

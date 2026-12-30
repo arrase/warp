@@ -1,11 +1,11 @@
 mod common;
 
 use serde_json::json;
-use warp_tokenizer::TokenizerError;
-use warp_tokenizer::gemma4::{
-    ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, Gemma4Template, ImageUrlPart,
-    InputAudioPart, MediaTokenSpan, MessageContent, PromptSegment, RenderOptions, ToolDefinition,
-    ToolFunctionDefinition, prompt_tokens_open_thought,
+use warp_tokenizer::gemma4::{Gemma4Template, RenderOptions, prompt_tokens_open_thought};
+use warp_tokenizer::{
+    ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, ImageUrlPart, InputAudioPart,
+    MediaTokenSpan, MessageContent, PromptSegment, TokenizerError, ToolDefinition,
+    ToolFunctionDefinition,
 };
 
 const SYNTHETIC_CHAT_TEMPLATE: &str = r#"{{- bos_token -}}

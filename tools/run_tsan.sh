@@ -77,6 +77,7 @@ TSAN_TARGETS=(
   test_speculative_core
   test_prefix_cache
   test_scheduler_core
+  test_qwen4_35b_host
 )
 
 for bin_name in "${TSAN_TARGETS[@]}"; do

@@ -133,6 +133,8 @@ struct BenchCliOptions {
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
     bool speculative_explicit = false;
     uint64_t moe_vram_budget_bytes = 0ULL;
+    warp_kv_codec_t kv_codec = WARP_KV_CODEC_AUTO;
+    warp_ple_placement_t ple_placement = WARP_PLE_PLACEMENT_AUTO;
 };
 
 struct IoBenchOptions {
@@ -282,6 +284,9 @@ struct BenchCliParseResult {
 [[nodiscard]] std::string_view bench_cli_usage() noexcept;
 [[nodiscard]] std::optional<warp_speculative_mode_t>
 parse_bench_speculative_mode(std::string_view text) noexcept;
+[[nodiscard]] std::optional<warp_kv_codec_t> parse_bench_kv_codec(std::string_view text) noexcept;
+[[nodiscard]] std::optional<warp_ple_placement_t>
+parse_bench_ple_placement(std::string_view text) noexcept;
 [[nodiscard]] std::optional<uint64_t> parse_bench_byte_size(std::string_view text) noexcept;
 [[nodiscard]] std::optional<std::string> extract_meta_model_id(std::string_view meta_json);
 [[nodiscard]] std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept;

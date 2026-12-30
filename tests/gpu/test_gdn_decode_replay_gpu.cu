@@ -1718,8 +1718,8 @@ TEST(GdnDecodeReplayGpu, GdnStatePoolParkUnparkResizeOnSilicon) {
                                       cudaMemcpyHostToDevice, stream.handle),
                       cudaSuccess);
             if (alt_sentinel) {
-                ASSERT_EQ(cudaMemsetAsync(dst_out.ptr, 0xA5,
-                                          dst_out.count * sizeof(__nv_bfloat16), stream.handle),
+                ASSERT_EQ(cudaMemsetAsync(dst_out.ptr, 0xA5, dst_out.count * sizeof(__nv_bfloat16),
+                                          stream.handle),
                           cudaSuccess);
             } else {
                 fill_bf16_sentinel(dst_out.ptr, dst_out.count, stream.handle);

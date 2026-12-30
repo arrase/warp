@@ -3,11 +3,6 @@ pub mod grammar;
 pub mod template;
 pub mod tokenizer;
 
-// Temporary compatibility re-exports for `warp-server` until Wave 4A migrates imports
-// directly to `warp_tokenizer::*`.
-pub use crate::chat::*;
-pub use crate::grammar_common::*;
-
 pub use embed::{EMBED_VALID_DIMENSIONS, EmbedContentPart, EmbeddingGemma2Encoder};
 pub use grammar::{Gemma4GrammarCompiler, translate_tools_to_lark};
 pub use template::{

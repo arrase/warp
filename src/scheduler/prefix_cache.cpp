@@ -720,7 +720,8 @@ struct PrefixCacheOps {
                 std::max(0, cand_tokens - (cache.config_.swa_window_size - 1));
             const int first_live_super = live_start_pos / cache.geometry_.align_tokens;
             if (const int required_super = static_cast<int>(k) - first_live_super;
-                swa_run[k - 1U] >= required_super && has_recurrent_snapshot(cache, hashes[k - 1U])) {
+                swa_run[k - 1U] >= required_super &&
+                has_recurrent_snapshot(cache, hashes[k - 1U])) {
                 return k;
             }
             --k;
@@ -1056,9 +1057,8 @@ bool PrefixCache::evict_one_global() {
     }
     size_t ignored = 0U;
     PrefixHash victim{};
-    const bool evicted =
-        evict_one_from_lru(*global_arena_, global_map_, global_lru_, global_evictions_, ignored,
-                           &victim);
+    const bool evicted = evict_one_from_lru(*global_arena_, global_map_, global_lru_,
+                                            global_evictions_, ignored, &victim);
     if (evicted && config_.snapshot_ops.on_evicted) {
         config_.snapshot_ops.on_evicted(victim);
     }
@@ -1074,7 +1074,8 @@ void PrefixCache::set_enabled(bool enabled) {
 
 warp_status_t PrefixCache::reconfigure(const PrefixCacheConfig& new_config) {
     if (new_config.swa_layers < 0 || new_config.global_layers < 0 ||
-        (new_config.swa_layers > 0 && (new_config.swa_block_tokens <= 0 || swa_arena_ == nullptr)) ||
+        (new_config.swa_layers > 0 &&
+         (new_config.swa_block_tokens <= 0 || swa_arena_ == nullptr)) ||
         (new_config.global_layers > 0 &&
          (new_config.global_block_tokens <= 0 || global_arena_ == nullptr))) {
         return WARP_ERR_INVALID_ARG;
@@ -1417,8 +1418,8 @@ warp_status_t PrefixCache::publish_prefix_blocks(SequenceKvState& seq,
     const int num_super =
         config_.vision_is_causal
             ? raw_super
-            : static_cast<int>(clamp_super_for_media_spans(
-                  static_cast<size_t>(raw_super), geometry_.align_tokens, media_spans));
+            : static_cast<int>(clamp_super_for_media_spans(static_cast<size_t>(raw_super),
+                                                           geometry_.align_tokens, media_spans));
     if (num_super <= 0) {
         return WARP_OK;
     }
