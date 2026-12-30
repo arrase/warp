@@ -95,14 +95,17 @@ parse_ple_placement(std::string_view text) noexcept {
                                                std::vector<std::string_view>& filtered_args,
                                                ExtraEvalRuntimeFlags& extra, std::string& error) {
     filtered_args.reserve(raw_args.size());
-    for (size_t i = 0U; i < raw_args.size(); ++i) {
+    size_t i = 0U;
+    while (i < raw_args.size()) {
         const std::string_view arg = raw_args[i];
+        ++i;
         if (arg == "--kv-codec") {
-            if (i + 1U >= raw_args.size() || raw_args[i + 1U].empty()) {
+            if (i >= raw_args.size() || raw_args[i].empty()) {
                 error = "--kv-codec requires a value (auto|bf16|int8|nvfp4_fwht256)";
                 return false;
             }
-            const std::string_view val = raw_args[++i];
+            const std::string_view val = raw_args[i];
+            ++i;
             const auto parsed = parse_kv_codec(val);
             if (!parsed.has_value()) {
                 error = "invalid --kv-codec '";
@@ -114,11 +117,12 @@ parse_ple_placement(std::string_view text) noexcept {
             continue;
         }
         if (arg == "--ple-placement") {
-            if (i + 1U >= raw_args.size() || raw_args[i + 1U].empty()) {
+            if (i >= raw_args.size() || raw_args[i].empty()) {
                 error = "--ple-placement requires a value (auto|nvme_iouring|host_ram)";
                 return false;
             }
-            const std::string_view val = raw_args[++i];
+            const std::string_view val = raw_args[i];
+            ++i;
             const auto parsed = parse_ple_placement(val);
             if (!parsed.has_value()) {
                 error = "invalid --ple-placement '";
@@ -355,8 +359,8 @@ int main(int argc, char** argv) {
 
     std::vector<std::string_view> filtered_args;
     ExtraEvalRuntimeFlags extra_flags{};
-    std::string extra_err;
-    if (!extract_extra_runtime_flags(raw_args, filtered_args, extra_flags, extra_err)) {
+    if (std::string extra_err;
+        !extract_extra_runtime_flags(raw_args, filtered_args, extra_flags, extra_err)) {
         log_cli_error(extra_err);
         return 1;
     }

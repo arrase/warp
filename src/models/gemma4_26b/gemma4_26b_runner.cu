@@ -2482,7 +2482,7 @@ scheduler::BackendMemoryStats Gemma4_26bBackend::memory_stats() const noexcept {
     };
 }
 
-void Gemma4_26bBackend::fill_moe_metrics(scheduler::EngineMetrics& out) const noexcept {
+void Gemma4_26bBackend::fill_backend_metrics(scheduler::EngineMetrics& out) const noexcept {
     Gemma4_26bBackendOps::drain_pending_moe_gpu_timing(*this);
     out.moe.gpu_time_us = moe_gpu_time_us_;
     out.moe.cpu_time_us = telemetry_.moe_cpu_time_us;

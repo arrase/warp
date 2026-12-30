@@ -106,13 +106,14 @@ struct Qwen4SnapshotStats {
 
 [[nodiscard]] inline Result<Qwen4SnapshotLayout>
 compute_qwen4_snapshot_layout(const Qwen4_35bConfig& cfg) {
-    if (cfg.num_gdn_layers <= 0) {
+    if (cfg.schedule.num_gdn_layers <= 0) {
         return Result<Qwen4SnapshotLayout>::failure(
             "qwen4 snapshot layout requires positive GDN layer count");
     }
     const gdn::GdnConfig gdn_cfg = cfg.to_gdn_config();
     const ple::PleConfig ple_cfg = cfg.to_ple_config();
-    const uint64_t gdn_bytes = gdn::gdn_snapshot_pinned_bytes(cfg.num_gdn_layers, 1, gdn_cfg);
+    const uint64_t gdn_bytes =
+        gdn::gdn_snapshot_pinned_bytes(cfg.schedule.num_gdn_layers, 1, gdn_cfg);
     const uint64_t ple_bytes = ple::compute_ple_conv_state_bytes(ple_cfg, 1U);
     if (gdn_bytes == 0ULL || ple_bytes == 0ULL) {
         return Result<Qwen4SnapshotLayout>::failure(
@@ -125,7 +126,7 @@ compute_qwen4_snapshot_layout(const Qwen4_35bConfig& cfg) {
     }
 
     return Result<Qwen4SnapshotLayout>::success(Qwen4SnapshotLayout{
-        .num_gdn_layers = static_cast<uint32_t>(cfg.num_gdn_layers),
+        .num_gdn_layers = static_cast<uint32_t>(cfg.schedule.num_gdn_layers),
         .gdn_bytes = gdn_bytes,
         .ple_conv_bytes = ple_bytes,
         .total_payload_bytes = total_payload,

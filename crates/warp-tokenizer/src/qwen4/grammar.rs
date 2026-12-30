@@ -1,7 +1,6 @@
 //! Qwen4 `llguidance` grammar compiler (JSON Schema response formats + XML tool-call Lark).
 
 use std::collections::HashSet;
-use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
 use warp_ffi::LlgTokenizerHandle;
@@ -9,10 +8,12 @@ use warp_ffi::LlgTokenizerHandle;
 use crate::chat::ToolDefinition;
 use crate::error::TokenizerError;
 use crate::grammar_common::{
-    CACHE_TAG_LARK, CompiledGrammar, DEFAULT_MATCHER_CACHE_CAPACITY, LruMatcherCache,
-    ResponseFormat, TOOL_CHOICE_NONE_BIAS, ToolChoice, canonical_json_string,
-    compile_or_clone_cached, compile_response_format_shared, json_schema_pattern_to_lark_regex,
-    lark_string_literal, parse_optional_usize, select_and_validate_tools,
+    CACHE_TAG_LARK, CompiledGrammar, DEFAULT_MATCHER_CACHE_CAPACITY, LarkGrammarWriter,
+    LruMatcherCache, ResponseFormat, StringLarkConstraint, TOOL_CHOICE_NONE_BIAS, ToolChoice,
+    canonical_json_string, collect_object_keys_in_order, compile_or_clone_cached,
+    compile_response_format_shared, lark_string_literal, parse_object_properties,
+    parse_required_keys, parse_string_lark_constraint, select_and_validate_tools,
+    validate_tool_parameters_object,
 };
 use crate::qwen4::tokenizer::{Qwen4Tokenizer, TOKEN_TOOL_CALL_CLOSE, TOKEN_TOOL_CALL_OPEN};
 
@@ -188,22 +189,7 @@ pub fn translate_tools_to_lark_with_ids(
         call_rules.push(rule_name);
     }
 
-    let start_rhs = if call_rules.len() == 1 {
-        if parallel_tool_calls {
-            format!("{}+", call_rules[0])
-        } else {
-            call_rules[0].clone()
-        }
-    } else {
-        builder.push_rule("tool_call".to_owned(), call_rules.join(" | "));
-        if parallel_tool_calls {
-            "tool_call+".to_owned()
-        } else {
-            "tool_call".to_owned()
-        }
-    };
-
-    Ok(builder.finish(start_rhs))
+    Ok(builder.finish_tool_calls(&call_rules, parallel_tool_calls))
 }
 
 struct ParamExpr {
@@ -212,9 +198,7 @@ struct ParamExpr {
 }
 
 struct XmlLarkBuilder {
-    rules: Vec<(String, String)>,
-    terminals: Vec<(String, String)>,
-    next_id: usize,
+    writer: LarkGrammarWriter,
     has_xml_str_body: bool,
     has_xml_str_param: bool,
     has_xml_param_name: bool,
@@ -223,9 +207,7 @@ struct XmlLarkBuilder {
 impl XmlLarkBuilder {
     fn new() -> Self {
         Self {
-            rules: Vec::new(),
-            terminals: Vec::new(),
-            next_id: 0,
+            writer: LarkGrammarWriter::new(),
             has_xml_str_body: false,
             has_xml_str_param: false,
             has_xml_param_name: false,
@@ -233,17 +215,20 @@ impl XmlLarkBuilder {
     }
 
     fn alloc_id(&mut self) -> usize {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        self.writer.alloc_id()
     }
 
     fn push_rule(&mut self, name: String, rhs: String) {
-        self.rules.push((name, rhs));
+        self.writer.push_rule(name, rhs);
     }
 
     fn push_terminal(&mut self, name: String, rhs: String) {
-        self.terminals.push((name, rhs));
+        self.writer.push_terminal(name, rhs);
+    }
+
+    fn finish_tool_calls(self, call_rules: &[String], parallel_tool_calls: bool) -> String {
+        self.writer
+            .finish_tool_calls(call_rules, parallel_tool_calls)
     }
 
     fn ensure_xml_str_body(&mut self) -> &'static str {
@@ -289,88 +274,13 @@ impl XmlLarkBuilder {
         "XML_PARAM_NAME"
     }
 
-    fn finish(self, start_rhs: String) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, "start: {start_rhs}");
-        for (name, rhs) in self.rules {
-            let _ = writeln!(out, "{name}: {rhs}");
-        }
-        for (name, rhs) in self.terminals {
-            let _ = writeln!(out, "{name}: {rhs}");
-        }
-        out
-    }
-
     fn compile_tool_parameters(&mut self, tool: &ToolDefinition) -> Result<String, TokenizerError> {
-        let Some(params) = &tool.function.parameters else {
+        let Some((_, obj)) = validate_tool_parameters_object(tool)? else {
             return Ok(String::new());
         };
-        if params.is_null() {
-            return Ok(String::new());
-        }
-        let obj = params.as_object().ok_or_else(|| {
-            TokenizerError::BadRequest(format!(
-                "tool '{}' parameters must be a JSON Schema object",
-                tool.function.name
-            ))
-        })?;
-        if obj.is_empty() {
-            return Ok(String::new());
-        }
-        if let Some(ty) = obj.get("type")
-            && ty.as_str() != Some("object")
-        {
-            return Err(TokenizerError::BadRequest(format!(
-                "tool '{}' parameters root type must be 'object'",
-                tool.function.name
-            )));
-        }
-
-        let props_map = match obj.get("properties") {
-            Some(serde_json::Value::Object(m)) => Some(m),
-            Some(serde_json::Value::Null) | None => None,
-            Some(_) => {
-                return Err(TokenizerError::BadRequest(
-                    "'properties' must be a JSON object".into(),
-                ));
-            }
-        };
-
-        let mut required_set = HashSet::new();
-        let mut required_order = Vec::new();
-        if let Some(req_val) = obj.get("required") {
-            let arr = req_val.as_array().ok_or_else(|| {
-                TokenizerError::BadRequest("'required' must be an array of strings".into())
-            })?;
-            for item in arr {
-                let name = item.as_str().ok_or_else(|| {
-                    TokenizerError::BadRequest("'required' entries must be strings".into())
-                })?;
-                if required_set.insert(name) {
-                    required_order.push(name);
-                }
-            }
-        }
-
-        let forbid_extra = matches!(
-            obj.get("additionalProperties"),
-            Some(serde_json::Value::Bool(false))
-        );
-
-        let mut ordered_keys: Vec<&str> = Vec::new();
-        if let Some(props) = props_map {
-            ordered_keys.extend(props.keys().map(String::as_str));
-        }
-        for req_key in required_order {
-            if props_map.is_none_or(|m| !m.contains_key(req_key)) {
-                if forbid_extra {
-                    return Err(TokenizerError::BadRequest(format!(
-                        "required property '{req_key}' is missing from properties while additionalProperties=false"
-                    )));
-                }
-                ordered_keys.push(req_key);
-            }
-        }
+        let props_map = parse_object_properties(obj)?;
+        let (required_set, required_order) = parse_required_keys(obj)?;
+        let ordered_keys = collect_object_keys_in_order(obj, props_map, &required_order)?;
 
         let mut parts: Vec<String> = Vec::with_capacity(ordered_keys.len() + 1);
         for key in ordered_keys {
@@ -380,11 +290,7 @@ impl XmlLarkBuilder {
                 None => self.xml_str_param_expr(),
             };
             let open_tag = lark_string_literal(&format!("<parameter={key}>\n"));
-            let param_expr = if val.includes_close_tag {
-                format!("{open_tag} {}", val.expr)
-            } else {
-                format!(r#"{open_tag} {} "\n</parameter>\n""#, val.expr)
-            };
+            let param_expr = format_xml_param_expr(&open_tag, &val);
             if required_set.contains(key) {
                 parts.push(param_expr);
             } else {
@@ -392,33 +298,13 @@ impl XmlLarkBuilder {
             }
         }
 
-        let extra_schema = match obj.get("additionalProperties") {
-            Some(serde_json::Value::Bool(false)) => None,
-            Some(serde_json::Value::Bool(true)) => Some(serde_json::Value::Bool(true)),
-            Some(s) if s.is_object() => Some(s.clone()),
-            Some(_) => {
-                return Err(TokenizerError::BadRequest(
-                    "'additionalProperties' must be a boolean or schema object".into(),
-                ));
-            }
-            None if props_map.is_none() && required_set.is_empty() => {
-                Some(serde_json::Value::Bool(true))
-            }
-            None => None,
-        };
-
-        if let Some(extra) = extra_schema {
+        let no_declared_keys = props_map.is_none() && required_set.is_empty();
+        if let Some(extra) = resolve_extra_param_schema(obj, no_declared_keys)? {
             let extra_val = self.compile_param_value(&extra, obj)?;
             let name_t = self.ensure_xml_param_name();
             let extra_rule = format!("extra_param_{}", self.alloc_id());
-            let extra_rhs = if extra_val.includes_close_tag {
-                format!(r#""<parameter=" {name_t} ">\n" {}"#, extra_val.expr)
-            } else {
-                format!(
-                    r#""<parameter=" {name_t} ">\n" {} "\n</parameter>\n""#,
-                    extra_val.expr
-                )
-            };
+            let open_prefix = format!(r#""<parameter=" {name_t} ">\n""#);
+            let extra_rhs = format_xml_param_expr(&open_prefix, &extra_val);
             self.push_rule(extra_rule.clone(), extra_rhs);
             parts.push(format!("{extra_rule}*"));
         }
@@ -582,50 +468,18 @@ impl XmlLarkBuilder {
         obj: &serde_json::Map<String, serde_json::Value>,
         nullable: bool,
     ) -> Result<ParamExpr, TokenizerError> {
-        let min_len = parse_optional_usize(obj, "minLength")?;
-        let max_len = parse_optional_usize(obj, "maxLength")?;
-        if let (Some(lo), Some(hi)) = (min_len, max_len)
-            && lo > hi
-        {
-            return Err(TokenizerError::BadRequest(format!(
-                "minLength ({lo}) exceeds maxLength ({hi})"
-            )));
-        }
-        let pattern = obj
-            .get("pattern")
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| TokenizerError::BadRequest("'pattern' must be a string".into()))
-            })
-            .transpose()?;
-
-        let len_rx = match (min_len, max_len) {
-            (None | Some(0), None) => None,
-            (Some(lo), None) => Some(format!("/(?s:.){{{lo},}}/")),
-            (None, Some(hi)) => Some(format!("/(?s:.){{0,{hi}}}/")),
-            (Some(lo), Some(hi)) => Some(format!("/(?s:.){{{lo},{hi}}}/")),
-        };
-
-        let pat_rx = match pattern {
-            None => None,
-            Some(pat) => match json_schema_pattern_to_lark_regex(pat) {
-                None => {
-                    if min_len.is_some_and(|lo| lo > 0) {
-                        return Err(TokenizerError::BadRequest(
-                            "pattern matches only empty string while minLength > 0".into(),
-                        ));
-                    }
-                    return Ok(ParamExpr {
-                        expr: if nullable {
-                            r#"("" | "null")"#.to_owned()
-                        } else {
-                            r#""""#.to_owned()
-                        },
-                        includes_close_tag: false,
-                    });
-                }
-                Some(rx) => Some(rx),
-            },
+        let (pat_rx, len_rx) = match parse_string_lark_constraint(obj)? {
+            StringLarkConstraint::EmptyOnly => {
+                return Ok(ParamExpr {
+                    expr: if nullable {
+                        r#"("" | "null")"#.to_owned()
+                    } else {
+                        r#""""#.to_owned()
+                    },
+                    includes_close_tag: false,
+                });
+            }
+            StringLarkConstraint::Regexes { pat_rx, len_rx } => (pat_rx, len_rx),
         };
 
         if pat_rx.is_none() && len_rx.is_none() {
@@ -654,6 +508,30 @@ impl XmlLarkBuilder {
             expr: rule,
             includes_close_tag: true,
         })
+    }
+}
+
+fn format_xml_param_expr(open_prefix: &str, val: &ParamExpr) -> String {
+    if val.includes_close_tag {
+        format!("{open_prefix} {}", val.expr)
+    } else {
+        format!(r#"{open_prefix} {} "\n</parameter>\n""#, val.expr)
+    }
+}
+
+fn resolve_extra_param_schema(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    no_declared_keys: bool,
+) -> Result<Option<serde_json::Value>, TokenizerError> {
+    match obj.get("additionalProperties") {
+        Some(serde_json::Value::Bool(false)) => Ok(None),
+        Some(serde_json::Value::Bool(true)) => Ok(Some(serde_json::Value::Bool(true))),
+        Some(s) if s.is_object() => Ok(Some(s.clone())),
+        Some(_) => Err(TokenizerError::BadRequest(
+            "'additionalProperties' must be a boolean or schema object".into(),
+        )),
+        None if no_declared_keys => Ok(Some(serde_json::Value::Bool(true))),
+        None => Ok(None),
     }
 }
 

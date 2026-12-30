@@ -10,8 +10,8 @@ use std::time::Instant;
 use serde_json::json;
 use warp_ffi::WarpFormatFile;
 use warp_media_pool::bench::{
-    BenchCaseJson, BenchStats, DEFAULT_ITERS, WARMUP_ITERS, build_result_doc, compute_stats,
-    detect_git_sha, detect_host_cpu, format_bench_result_json, read_rss_peak_mib,
+    BenchCaseJson, BenchStats, WARMUP_ITERS, build_result_doc, compute_stats, detect_git_sha,
+    detect_host_cpu, format_bench_result_json, parse_args_with, read_rss_peak_mib,
     write_json_output,
 };
 use warp_tokenizer::chat::{
@@ -41,55 +41,26 @@ fn print_usage() {
 }
 
 fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<Option<BenchCliArgs>, String> {
-    let mut iter = args.into_iter();
-    let _bin = iter.next();
-    let mut parsed = BenchCliArgs {
-        output: None,
-        gpu_slug: "cpu".to_owned(),
-        iters: DEFAULT_ITERS,
-        tiktoken_path: None,
-    };
-
-    while let Some(flag) = iter.next() {
-        match flag.as_str() {
-            "--help" | "-h" => return Ok(None),
-            "--output" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "--output requires a file path".to_owned())?;
-                parsed.output = Some(PathBuf::from(val));
-            }
-            "--gpu-slug" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "--gpu-slug requires a non-empty value".to_owned())?;
-                if val.is_empty() {
-                    return Err("--gpu-slug must not be empty".to_owned());
-                }
-                parsed.gpu_slug = val;
-            }
-            "--iters" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "--iters requires a positive integer".to_owned())?;
-                let iters = raw
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --iters value '{raw}'"))?;
-                if iters == 0 {
-                    return Err("--iters must be >= 1".to_owned());
-                }
-                parsed.iters = iters;
-            }
-            "--tiktoken" => {
-                let val = iter
-                    .next()
-                    .ok_or_else(|| "--tiktoken requires a file path".to_owned())?;
-                parsed.tiktoken_path = Some(PathBuf::from(val));
-            }
-            other => return Err(format!("unknown argument '{other}'")),
+    let mut tiktoken_path = None;
+    let Some(common) = parse_args_with(args, |flag, iter| match flag {
+        "--tiktoken" => {
+            let val = iter
+                .next()
+                .ok_or_else(|| "--tiktoken requires a file path".to_owned())?;
+            tiktoken_path = Some(PathBuf::from(val));
+            Ok(())
         }
-    }
-    Ok(Some(parsed))
+        other => Err(format!("unknown argument '{other}'")),
+    })?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(BenchCliArgs {
+        output: common.output,
+        gpu_slug: common.gpu_slug,
+        iters: common.iters,
+        tiktoken_path,
+    }))
 }
 
 fn load_tiktoken_bytes(explicit_path: Option<&Path>) -> Result<(Vec<u8>, String), String> {

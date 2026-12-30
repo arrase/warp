@@ -740,6 +740,51 @@ async fn qwen4_thinking_controls_xhigh_off_preserve_thinking_and_conflict_400() 
     state.shutdown().await;
 }
 
+#[derive(Default)]
+struct SseToolCallSummary {
+    reasoning: String,
+    non_init_content: String,
+    arg_chunks: Vec<String>,
+    tool_name: String,
+    finish_reason: String,
+}
+
+fn collect_sse_tool_call_summary(frames: &[String]) -> SseToolCallSummary {
+    let mut summary = SseToolCallSummary::default();
+    for (idx, frame) in frames.iter().enumerate() {
+        let chunk: Value = serde_json::from_str(frame).expect("valid SSE chunk");
+        let delta = &chunk["choices"][0]["delta"];
+        if let Some(r) = delta["reasoning"].as_str() {
+            summary.reasoning.push_str(r);
+        }
+        if idx > 0
+            && let Some(c) = delta["content"].as_str()
+        {
+            summary.non_init_content.push_str(c);
+        }
+        if let Some(tcs) = delta["tool_calls"].as_array() {
+            for tc in tcs {
+                if let Some(n) = tc["function"]["name"].as_str() {
+                    summary.tool_name = n.to_owned();
+                }
+                if let Some(a) = tc["function"]["arguments"].as_str()
+                    && !a.is_empty()
+                {
+                    assert!(
+                        !a.contains("</parameter>"),
+                        "closing tag leaked in delta: {a}"
+                    );
+                    summary.arg_chunks.push(a.to_owned());
+                }
+            }
+        }
+        if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
+            summary.finish_reason = fr.to_owned();
+        }
+    }
+    summary
+}
+
 #[tokio::test]
 async fn qwen4_xml_tool_calls_streaming_holdback_coercion_and_tool_choice_modes() {
     let model = load_synthetic_qwen4_model("xml_tools", false);
@@ -848,59 +893,23 @@ async fn qwen4_xml_tool_calls_streaming_holdback_coercion_and_tool_choice_modes(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(frames.last().map(String::as_str), Some("[DONE]"));
 
-    let mut reasoning_acc = String::new();
-    let mut non_init_content = String::new();
-    let mut arg_chunks: Vec<String> = Vec::new();
-    let mut tool_name = String::new();
-    let mut finish_reason = String::new();
-
-    for (idx, frame) in frames[..frames.len() - 1].iter().enumerate() {
-        let chunk: Value = serde_json::from_str(frame).expect("valid SSE chunk");
-        let delta = &chunk["choices"][0]["delta"];
-        if let Some(r) = delta["reasoning"].as_str() {
-            reasoning_acc.push_str(r);
-        }
-        if idx > 0
-            && let Some(c) = delta["content"].as_str()
-        {
-            non_init_content.push_str(c);
-        }
-        if let Some(tcs) = delta["tool_calls"].as_array() {
-            for tc in tcs {
-                if let Some(n) = tc["function"]["name"].as_str() {
-                    tool_name = n.to_owned();
-                }
-                if let Some(a) = tc["function"]["arguments"].as_str()
-                    && !a.is_empty()
-                {
-                    assert!(
-                        !a.contains("</parameter>"),
-                        "closing tag leaked in delta: {a}"
-                    );
-                    arg_chunks.push(a.to_owned());
-                }
-            }
-        }
-        if let Some(fr) = chunk["choices"][0]["finish_reason"].as_str() {
-            finish_reason = fr.to_owned();
-        }
-    }
-
-    assert_eq!(reasoning_acc, "need python");
+    let summary = collect_sse_tool_call_summary(&frames[..frames.len() - 1]);
+    assert_eq!(summary.reasoning, "need python");
     assert!(
-        non_init_content.is_empty(),
-        "interstitial whitespace leaked as content: {non_init_content:?}"
+        summary.non_init_content.is_empty(),
+        "interstitial whitespace leaked as content: {:?}",
+        summary.non_init_content
     );
-    assert_eq!(tool_name, "run_python");
-    assert_eq!(finish_reason, "tool_calls");
+    assert_eq!(summary.tool_name, "run_python");
+    assert_eq!(summary.finish_reason, "tool_calls");
     // Bounded holdback streaming emits multiple incremental chunks for the string `code` parameter.
     assert!(
-        arg_chunks.len() > 5,
+        summary.arg_chunks.len() > 5,
         "expected incremental holdback-streaming arg deltas, got {} chunks",
-        arg_chunks.len()
+        summary.arg_chunks.len()
     );
 
-    let sse_args_str: String = arg_chunks.concat();
+    let sse_args_str: String = summary.arg_chunks.concat();
     let sse_args: Value = serde_json::from_str(&sse_args_str).expect("valid JSON tool arguments");
     assert_eq!(sse_args["code"], code_body);
     assert_eq!(sse_args["timeout_s"], json!(30));

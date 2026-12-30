@@ -406,11 +406,6 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .error_msg = "--embed-file requires a non-empty file path",
     },
     {
-        .name = "--coexist-file",
-        .target = &BenchCliOptions::coexist_file_path,
-        .error_msg = "--coexist-file requires a non-empty file path",
-    },
-    {
         .name = "--reference",
         .target = &BenchCliOptions::reference_path,
         .error_msg = "--reference requires a non-empty file path",
@@ -485,10 +480,6 @@ bool consume_int_value(std::span<const std::string_view> args, size_t& index,
     return true;
 }
 
-bool is_l2_string_knob(std::string_view arg) noexcept {
-    return arg == "--coexist-file";
-}
-
 bool is_case_filter_flag(std::string_view arg) noexcept {
     return arg == "--cases" || arg == "--case-filter";
 }
@@ -540,6 +531,16 @@ bool parse_moe_vram_budget_flag(std::span<const std::string_view> args, size_t& 
     return true;
 }
 
+bool parse_coexist_file_flag(std::span<const std::string_view> args, size_t& index,
+                             BenchCliParseResult& result, ParsedFlagUsage& usage) {
+    if (!consume_non_empty_string(args, index, "--coexist-file requires a non-empty file path",
+                                  result.options.l2_policy.coexist_file_path, result.error)) {
+        return false;
+    }
+    usage.saw_l2_knob = true;
+    return true;
+}
+
 bool parse_kv_codec_flag(std::span<const std::string_view> args, size_t& index,
                          BenchCliParseResult& result, ParsedFlagUsage& usage) {
     std::string raw;
@@ -554,7 +555,7 @@ bool parse_kv_codec_flag(std::span<const std::string_view> args, size_t& index,
             std::format("invalid --kv-codec '{}' (expected auto|bf16|int8|nvfp4_fwht256)", raw);
         return false;
     }
-    result.options.kv_codec = *parsed;
+    result.options.l2_policy.kv_codec = *parsed;
     usage.saw_l2_knob = true;
     return true;
 }
@@ -573,13 +574,16 @@ bool parse_ple_placement_flag(std::span<const std::string_view> args, size_t& in
             std::format("invalid --ple-placement '{}' (expected auto|nvme_iouring|host_ram)", raw);
         return false;
     }
-    result.options.ple_placement = *parsed;
+    result.options.l2_policy.ple_placement = *parsed;
     usage.saw_l2_knob = true;
     return true;
 }
 
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
                       BenchCliParseResult& result, ParsedFlagUsage& usage) {
+    if (arg == "--coexist-file") {
+        return parse_coexist_file_flag(args, index, result, usage);
+    }
     if (arg == "--speculative") {
         return parse_speculative_flag(args, index, result, usage);
     }
@@ -602,8 +606,6 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
             normalize_level_value(result.options.level);
         } else if (is_case_filter_flag(arg)) {
             usage.saw_cases = true;
-        } else if (is_l2_string_knob(arg)) {
-            usage.saw_l2_knob = true;
         }
         return true;
     }
@@ -670,7 +672,8 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     if (options.file_path.empty()) {
         return "--file <path.warp> is required for --level l2";
     }
-    if (!options.coexist_file_path.empty() && options.model_id != "pplx-decider:4b" && !is_embg2) {
+    if (!options.l2_policy.coexist_file_path.empty() && options.model_id != "pplx-decider:4b" &&
+        !is_embg2) {
         return "--coexist-file is only accepted for --level l2 --model pplx-decider:4b or "
                "embeddinggemma-2";
     }
@@ -682,7 +685,7 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     if (!parsed_cases.ok()) {
         return parsed_cases.error;
     }
-    if (options.coexist_file_path.empty()) {
+    if (options.l2_policy.coexist_file_path.empty()) {
         if (std::ranges::find(*parsed_cases.value, "coexist_12b_pplx") !=
             parsed_cases.value->end()) {
             return "--cases 'coexist_12b_pplx' requires --coexist-file <path.warp>";
@@ -739,14 +742,16 @@ std::string validate_l1_options(const BenchCliOptions& options, const ParsedFlag
     if (options.suite != "qwen_vit" && !options.embed_file_path.empty()) {
         return "--embed-file is only accepted for --level l1 --suite qwen_vit";
     }
-    if (options.suite == "qwen_vit" && options.embed_file_path.empty() && usage.saw_cases) {
-        const auto parsed = parse_l1_qwen_vit_case_filter(options.case_filter);
-        if (parsed.ok()) {
-            for (const std::string& c : *parsed.value) {
-                if (c == "coexist" || c.starts_with("qwen_vit_coexist_")) {
-                    return std::format("--cases '{}' requires --embed-file <path.warp>", c);
-                }
-            }
+    if (options.suite != "qwen_vit" || !options.embed_file_path.empty() || !usage.saw_cases) {
+        return {};
+    }
+    const auto parsed = parse_l1_qwen_vit_case_filter(options.case_filter);
+    if (!parsed.ok()) {
+        return {};
+    }
+    for (const std::string& c : *parsed.value) {
+        if (c == "coexist" || c.starts_with("qwen_vit_coexist_")) {
+            return std::format("--cases '{}' requires --embed-file <path.warp>", c);
         }
     }
     return {};
@@ -1371,7 +1376,7 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
             continue;
         }
         if (arg == "--tied-bf16-lm-head") {
-            result.options.tied_bf16_lm_head = true;
+            result.options.l2_policy.tied_bf16_lm_head = true;
             usage.saw_l2_knob = true;
             continue;
         }

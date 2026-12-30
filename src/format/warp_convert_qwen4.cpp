@@ -2,6 +2,7 @@
 
 #include "format_internal.hpp"
 #include "json_parse.hpp"
+#include "warp/json_parse_helpers.hpp"
 #include "warp/ple/ple_types.hpp"
 
 #include <algorithm>
@@ -860,27 +861,6 @@ void populate_qwen4_meta_inputs(const Qwen4Config& cfg, CommonMetaInputs& meta_i
     };
 }
 
-[[nodiscard]] bool is_positive_perfect_square_u64(uint64_t n) noexcept {
-    if (n == 0ULL) {
-        return false;
-    }
-    uint64_t lo = 1ULL;
-    uint64_t hi = std::min<uint64_t>(n, 4294967295ULL);
-    while (lo <= hi) {
-        const uint64_t mid = lo + ((hi - lo) / 2ULL);
-        const uint64_t sq = mid * mid;
-        if (sq == n) {
-            return true;
-        }
-        if (sq < n) {
-            lo = mid + 1ULL;
-        } else {
-            hi = mid - 1ULL;
-        }
-    }
-    return false;
-}
-
 Result<std::optional<std::string_view>>
 detect_qwen4_vision_src_prefix(const SafetensorsCheckpoint& ckpt) {
     bool has_model_visual = false;
@@ -958,6 +938,66 @@ Result<bool> parse_qwen4_preprocessor_edges(const std::filesystem::path& input_d
     return Result<bool>::success(true);
 }
 
+Result<bool> parse_qwen4_vision_head_dim(const nlohmann::json& vc, Qwen4VisionConfig& out) {
+    if (const auto hd_it = vc.find("head_dim"); hd_it != vc.end() && !hd_it->is_null()) {
+        if (!read_pos_u32(vc, "head_dim", out.head_dim)) {
+            return Result<bool>::failure("qwen4 vision_config.head_dim must be a positive integer");
+        }
+    } else if ((out.hidden_size % out.num_heads) == 0U) {
+        out.head_dim = out.hidden_size / out.num_heads;
+    }
+    if (uint64_t expected_hidden = 0ULL;
+        out.head_dim == 0U || !checked_mul_u64(out.num_heads, out.head_dim, expected_hidden) ||
+        expected_hidden != out.hidden_size || (out.head_dim % 4U) != 0U) {
+        return Result<bool>::failure(
+            "qwen4 vision_config requires num_heads * head_dim == hidden_size and head_dim % 4 == "
+            "0");
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_qwen4_vision_optional_attrs(const nlohmann::json& vc, uint32_t text_hidden_size,
+                                               Qwen4VisionConfig& out) {
+    if (const auto oh_it = vc.find("out_hidden_size"); oh_it != vc.end() && !oh_it->is_null()) {
+        if (!read_pos_u32(vc, "out_hidden_size", out.out_hidden_size)) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.out_hidden_size must be a positive integer");
+        }
+    } else {
+        out.out_hidden_size = text_hidden_size;
+    }
+    if (out.out_hidden_size != text_hidden_size) {
+        return Result<bool>::failure(
+            std::format("qwen4 vision_config.out_hidden_size ({}) must match text hidden_size ({})",
+                        out.out_hidden_size, text_hidden_size));
+    }
+    if (const auto ch_it = vc.find("in_channels");
+        ch_it != vc.end() && !ch_it->is_null() &&
+        !read_pos_u32(vc, "in_channels", out.in_channels)) {
+        return Result<bool>::failure("qwen4 vision_config.in_channels must be a positive integer");
+    }
+    if (const auto rt_it = vc.find("rope_theta"); rt_it != vc.end() && !rt_it->is_null()) {
+        if (!read_pos_f64(vc, "rope_theta", out.rope_theta)) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.rope_theta must be a finite positive number");
+        }
+        return Result<bool>::success(true);
+    }
+    if (const auto rp_it = vc.find("rope_parameters"); rp_it != vc.end() && !rp_it->is_null()) {
+        if (!rp_it->is_object()) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.rope_parameters must be a JSON object");
+        }
+        if (const auto rpt_it = rp_it->find("rope_theta");
+            rpt_it != rp_it->end() && !rpt_it->is_null() &&
+            !read_pos_f64(*rp_it, "rope_theta", out.rope_theta)) {
+            return Result<bool>::failure(
+                "qwen4 vision_config.rope_parameters.rope_theta must be a finite positive number");
+        }
+    }
+    return Result<bool>::success(true);
+}
+
 Result<Qwen4VisionConfig> parse_qwen4_vision_config(const nlohmann::json& hf_config,
                                                     const nlohmann::json& vc,
                                                     const std::filesystem::path& input_dir,
@@ -980,66 +1020,18 @@ Result<Qwen4VisionConfig> parse_qwen4_vision_config(const nlohmann::json& hf_con
         return Result<Qwen4VisionConfig>::failure(
             "qwen4 vision_config missing required positive integer geometry fields");
     }
-    if (!is_positive_perfect_square_u64(out.num_position_embeddings)) {
+    if (!json_helpers::is_positive_perfect_square(out.num_position_embeddings)) {
         return Result<Qwen4VisionConfig>::failure(std::format(
             "qwen4 vision_config.num_position_embeddings ({}) must be a positive perfect square",
             out.num_position_embeddings));
     }
 
-    if (const auto hd_it = vc.find("head_dim"); hd_it != vc.end() && !hd_it->is_null()) {
-        if (!read_pos_u32(vc, "head_dim", out.head_dim)) {
-            return Result<Qwen4VisionConfig>::failure(
-                "qwen4 vision_config.head_dim must be a positive integer");
-        }
-    } else if ((out.hidden_size % out.num_heads) == 0U) {
-        out.head_dim = out.hidden_size / out.num_heads;
+    if (auto r = parse_qwen4_vision_head_dim(vc, out); !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
     }
-    uint64_t expected_hidden = 0ULL;
-    if (out.head_dim == 0U || !checked_mul_u64(out.num_heads, out.head_dim, expected_hidden) ||
-        expected_hidden != out.hidden_size || (out.head_dim % 4U) != 0U) {
-        return Result<Qwen4VisionConfig>::failure(
-            "qwen4 vision_config requires num_heads * head_dim == hidden_size and head_dim % 4 == "
-            "0");
+    if (auto r = parse_qwen4_vision_optional_attrs(vc, text_hidden_size, out); !r.ok()) {
+        return Result<Qwen4VisionConfig>::failure(std::move(r.error));
     }
-
-    if (const auto oh_it = vc.find("out_hidden_size"); oh_it != vc.end() && !oh_it->is_null()) {
-        if (!read_pos_u32(vc, "out_hidden_size", out.out_hidden_size)) {
-            return Result<Qwen4VisionConfig>::failure(
-                "qwen4 vision_config.out_hidden_size must be a positive integer");
-        }
-    } else {
-        out.out_hidden_size = text_hidden_size;
-    }
-    if (out.out_hidden_size != text_hidden_size) {
-        return Result<Qwen4VisionConfig>::failure(
-            std::format("qwen4 vision_config.out_hidden_size ({}) must match text hidden_size ({})",
-                        out.out_hidden_size, text_hidden_size));
-    }
-    if (const auto ch_it = vc.find("in_channels");
-        ch_it != vc.end() && !ch_it->is_null() &&
-        !read_pos_u32(vc, "in_channels", out.in_channels)) {
-        return Result<Qwen4VisionConfig>::failure(
-            "qwen4 vision_config.in_channels must be a positive integer");
-    }
-    if (const auto rt_it = vc.find("rope_theta"); rt_it != vc.end() && !rt_it->is_null()) {
-        if (!read_pos_f64(vc, "rope_theta", out.rope_theta)) {
-            return Result<Qwen4VisionConfig>::failure(
-                "qwen4 vision_config.rope_theta must be a finite positive number");
-        }
-    } else if (const auto rp_it = vc.find("rope_parameters");
-               rp_it != vc.end() && !rp_it->is_null()) {
-        if (!rp_it->is_object()) {
-            return Result<Qwen4VisionConfig>::failure(
-                "qwen4 vision_config.rope_parameters must be a JSON object");
-        }
-        if (const auto rpt_it = rp_it->find("rope_theta");
-            rpt_it != rp_it->end() && !rpt_it->is_null() &&
-            !read_pos_f64(*rp_it, "rope_theta", out.rope_theta)) {
-            return Result<Qwen4VisionConfig>::failure(
-                "qwen4 vision_config.rope_parameters.rope_theta must be a finite positive number");
-        }
-    }
-
     if (auto r =
             read_optional_token_id(hf_config, "vision_start_token_id", out.vision_start_token_id);
         !r.ok()) {
@@ -1061,15 +1053,15 @@ Result<Qwen4VisionConfig> parse_qwen4_vision_config(const nlohmann::json& hf_con
 
 uint32_t compute_qwen_vit_borrow_pages(const Qwen4VisionConfig& vcfg, uint64_t non_layer_bytes,
                                        uint64_t max_layer_bytes, uint64_t merger_bytes) noexcept {
-    uint64_t two_layers = 0ULL;
     uint64_t working_bytes = 0ULL;
-    if (!checked_mul_u64(max_layer_bytes, 2ULL, two_layers) ||
+    if (uint64_t two_layers = 0ULL;
+        !checked_mul_u64(max_layer_bytes, 2ULL, two_layers) ||
         !checked_add_u64(non_layer_bytes, std::max(two_layers, merger_bytes), working_bytes)) {
         return static_cast<uint32_t>(kQwenVisMaxBorrowPages);
     }
 
-    uint64_t patch_area = 0ULL;
-    if (checked_mul_u64(vcfg.patch_size, vcfg.patch_size, patch_area) && patch_area > 0ULL) {
+    if (uint64_t patch_area = 0ULL;
+        checked_mul_u64(vcfg.patch_size, vcfg.patch_size, patch_area) && patch_area > 0ULL) {
         const uint64_t max_patches = std::max<uint64_t>(1ULL, vcfg.longest_edge / patch_area);
         const uint64_t dp = round_up_u64(vcfg.head_dim, kQwenVisDpAlign);
         const uint64_t m_chunk = std::min<uint64_t>(max_patches, kQwenVisActChunkPatches);

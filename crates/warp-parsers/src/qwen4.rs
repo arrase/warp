@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::ParsedDelta;
-use crate::gemma4::push_json_escaped;
-use crate::utf8::Utf8StreamDecoder;
+use crate::common::{StreamParserCommon, impl_stream_parser_common_accessors, push_json_escaped};
 
 pub const TOKEN_ENDOFTEXT: i32 = 248_044;
 pub const TOKEN_IM_END: i32 = 248_046;
@@ -200,12 +199,10 @@ enum ParserState {
 pub struct Qwen4StreamParser {
     cfg: Qwen4ParserConfig,
     state: ParserState,
-    utf8: Utf8StreamDecoder,
-    next_call_index: u32,
-    completed_tool_calls: u32,
-    incomplete_tool_call: bool,
-    last_token_was_framing: bool,
+    common: StreamParserCommon,
 }
+
+impl_stream_parser_common_accessors!(Qwen4StreamParser);
 
 impl Qwen4StreamParser {
     pub fn new(cfg: Qwen4ParserConfig) -> Self {
@@ -217,34 +214,16 @@ impl Qwen4StreamParser {
         Self {
             cfg,
             state,
-            utf8: Utf8StreamDecoder::new(),
-            next_call_index: 0,
-            completed_tool_calls: 0,
-            incomplete_tool_call: false,
-            last_token_was_framing: false,
+            common: StreamParserCommon::default(),
         }
-    }
-
-    pub fn completed_tool_calls(&self) -> u32 {
-        self.completed_tool_calls
-    }
-
-    pub fn has_incomplete_tool_call(&self) -> bool {
-        self.incomplete_tool_call
     }
 
     pub fn in_thought(&self) -> bool {
         matches!(self.state, ParserState::InThought)
     }
 
-    pub fn was_control_or_framing(&self) -> bool {
-        self.last_token_was_framing
-    }
-
     pub fn push_token(&mut self, token_id: i32, raw_bytes: &[u8], out: &mut Vec<ParsedDelta>) {
-        self.last_token_was_framing = false;
-        if is_stop_token(token_id) {
-            self.last_token_was_framing = true;
+        if self.common.begin_token(is_stop_token(token_id)) {
             return;
         }
 
@@ -261,25 +240,25 @@ impl Qwen4StreamParser {
     pub fn finish(&mut self, out: &mut Vec<ParsedDelta>) {
         match std::mem::replace(&mut self.state, ParserState::Answer) {
             ParserState::InThought => {
-                self.flush_utf8_reasoning(out);
+                self.common.flush_utf8_reasoning(out);
                 self.state = ParserState::InThought;
             }
             ParserState::Answer => {
-                self.flush_utf8_content(out);
+                self.common.flush_utf8_content(out);
             }
             ParserState::InterstitialWs { ws_buf } => {
-                if !self.utf8.is_empty() {
+                if !self.common.utf8.is_empty() {
                     let mut combined = ws_buf;
-                    self.utf8.finish(&mut combined);
+                    self.common.utf8.finish(&mut combined);
                     if !combined.is_empty() {
                         out.push(ParsedDelta::Content(combined));
                     }
                 }
             }
             ParserState::InToolCall(tc) => {
-                self.utf8.clear();
+                self.common.utf8.clear();
                 if !matches!(tc.sub_state, ToolSubState::AfterFunctionClose) {
-                    self.incomplete_tool_call = true;
+                    self.common.incomplete_tool_call = true;
                 }
             }
         }
@@ -293,17 +272,17 @@ impl Qwen4StreamParser {
     ) {
         match token_id {
             TOKEN_THINK_CLOSE => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_reasoning(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_reasoning(out);
                 self.state = ParserState::InterstitialWs {
                     ws_buf: String::new(),
                 };
             }
             TOKEN_THINK_OPEN => {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
             }
             _ => {
-                self.push_reasoning_bytes(raw_bytes, out);
+                self.common.push_reasoning_bytes(raw_bytes, out);
             }
         }
     }
@@ -311,31 +290,31 @@ impl Qwen4StreamParser {
     fn handle_answer_token(&mut self, token_id: i32, raw_bytes: &[u8], out: &mut Vec<ParsedDelta>) {
         match token_id {
             TOKEN_THINK_OPEN => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::InThought;
             }
             TOKEN_THINK_CLOSE => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::InterstitialWs {
                     ws_buf: String::new(),
                 };
             }
             TOKEN_TOOL_CALL_OPEN if self.cfg.tools_enabled => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::InToolCall(ToolCallState::new());
             }
             TOKEN_TOOL_CALL_CLOSE if self.cfg.tools_enabled => {
-                self.last_token_was_framing = true;
-                self.flush_utf8_content(out);
+                self.common.last_token_was_framing = true;
+                self.common.flush_utf8_content(out);
                 self.state = ParserState::InterstitialWs {
                     ws_buf: String::new(),
                 };
             }
             _ => {
-                self.push_content_bytes(raw_bytes, out);
+                self.common.push_content_bytes(raw_bytes, out);
             }
         }
     }
@@ -348,24 +327,24 @@ impl Qwen4StreamParser {
     ) {
         match token_id {
             TOKEN_THINK_OPEN => {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
                 self.flush_interstitial_dangling_utf8(out);
                 self.state = ParserState::InThought;
             }
             TOKEN_THINK_CLOSE => {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
                 self.flush_interstitial_dangling_utf8(out);
                 self.state = ParserState::InterstitialWs {
                     ws_buf: String::new(),
                 };
             }
             TOKEN_TOOL_CALL_OPEN if self.cfg.tools_enabled => {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
                 self.flush_interstitial_dangling_utf8(out);
                 self.state = ParserState::InToolCall(ToolCallState::new());
             }
             TOKEN_TOOL_CALL_CLOSE if self.cfg.tools_enabled => {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
                 self.flush_interstitial_dangling_utf8(out);
                 self.state = ParserState::InterstitialWs {
                     ws_buf: String::new(),
@@ -373,9 +352,9 @@ impl Qwen4StreamParser {
             }
             _ => {
                 let mut decoded = String::new();
-                self.utf8.push_bytes(raw_bytes, &mut decoded);
+                self.common.utf8.push_bytes(raw_bytes, &mut decoded);
                 if decoded.is_empty() {
-                    self.last_token_was_framing = true;
+                    self.common.last_token_was_framing = true;
                     return;
                 }
                 let ParserState::InterstitialWs { ws_buf } = &mut self.state else {
@@ -383,7 +362,7 @@ impl Qwen4StreamParser {
                 };
                 if decoded.chars().all(char::is_whitespace) {
                     ws_buf.push_str(&decoded);
-                    self.last_token_was_framing = true;
+                    self.common.last_token_was_framing = true;
                 } else {
                     let mut combined = std::mem::take(ws_buf);
                     combined.push_str(&decoded);
@@ -415,19 +394,19 @@ impl Qwen4StreamParser {
             tc.sub_state,
             ToolSubState::AfterFunctionClose | ToolSubState::Discard
         ) {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
             self.state = ParserState::InToolCall(tc);
             return;
         }
 
         let mut decoded = String::new();
-        self.utf8.push_bytes(raw_bytes, &mut decoded);
+        self.common.utf8.push_bytes(raw_bytes, &mut decoded);
         if decoded.is_empty() {
             if matches!(
                 tc.sub_state,
                 ToolSubState::FunctionHeader { .. } | ToolSubState::ExpectParamOrEnd { .. }
             ) {
-                self.last_token_was_framing = true;
+                self.common.last_token_was_framing = true;
             }
             self.state = ParserState::InToolCall(tc);
             return;
@@ -444,7 +423,7 @@ impl Qwen4StreamParser {
                     | ToolSubState::Discard
             )
         {
-            self.last_token_was_framing = true;
+            self.common.last_token_was_framing = true;
         }
         self.state = ParserState::InToolCall(tc);
     }
@@ -462,10 +441,10 @@ impl Qwen4StreamParser {
             TOKEN_THINK_OPEN => ParserState::InThought,
             _ => return None,
         };
-        self.last_token_was_framing = true;
-        self.utf8.clear();
+        self.common.last_token_was_framing = true;
+        self.common.utf8.clear();
         if !matches!(tc.sub_state, ToolSubState::AfterFunctionClose) {
-            self.incomplete_tool_call = true;
+            self.common.incomplete_tool_call = true;
         }
         Some(next)
     }
@@ -539,7 +518,7 @@ impl Qwen4StreamParser {
             if FUNC_OPEN_PREFIX.starts_with(buf.as_str()) {
                 return SubStateAction::Wait;
             }
-            self.incomplete_tool_call = true;
+            self.common.incomplete_tool_call = true;
             return SubStateAction::Transition(ToolSubState::Discard, None);
         }
 
@@ -547,7 +526,7 @@ impl Qwen4StreamParser {
         let gt_rel = after_prefix.find('>');
         let name_slice = gt_rel.map_or(after_prefix, |pos| &after_prefix[..pos]);
         if name_slice.len() > MAX_TAG_HEADER_BYTES || name_slice.contains(['\n', '\r']) {
-            self.incomplete_tool_call = true;
+            self.common.incomplete_tool_call = true;
             return SubStateAction::Transition(ToolSubState::Discard, None);
         }
         let Some(gt_rel) = gt_rel else {
@@ -556,12 +535,12 @@ impl Qwen4StreamParser {
 
         let parsed_name = name_slice.trim().to_owned();
         if parsed_name.is_empty() {
-            self.incomplete_tool_call = true;
+            self.common.incomplete_tool_call = true;
             return SubStateAction::Transition(ToolSubState::Discard, None);
         }
 
         let tail = buf[FUNC_OPEN_PREFIX.len() + gt_rel + 1..].to_owned();
-        let call_index = self.alloc_call_index();
+        let call_index = self.common.alloc_call_index();
         meta.index = Some(call_index);
         meta.name = parsed_name.clone();
         out.push(ParsedDelta::ToolCallStart {
@@ -590,14 +569,14 @@ impl Qwen4StreamParser {
         }
         if buf.starts_with(FUNC_CLOSE_TAG) {
             args_out.push('}');
-            self.completed_tool_calls += 1;
+            self.common.completed_tool_calls += 1;
             return SubStateAction::Transition(ToolSubState::AfterFunctionClose, None);
         }
         if let Some(after_prefix) = buf.strip_prefix(PARAM_OPEN_PREFIX) {
             let gt_rel = after_prefix.find('>');
             let key_slice = gt_rel.map_or(after_prefix, |pos| &after_prefix[..pos]);
             if key_slice.len() > MAX_TAG_HEADER_BYTES || key_slice.contains(['\n', '\r']) {
-                self.incomplete_tool_call = true;
+                self.common.incomplete_tool_call = true;
                 return SubStateAction::Transition(ToolSubState::Discard, None);
             }
             let Some(gt_rel) = gt_rel else {
@@ -605,7 +584,7 @@ impl Qwen4StreamParser {
             };
             let key = key_slice.to_owned();
             if key.is_empty() {
-                self.incomplete_tool_call = true;
+                self.common.incomplete_tool_call = true;
                 return SubStateAction::Transition(ToolSubState::Discard, None);
             }
             let tail = buf[PARAM_OPEN_PREFIX.len() + gt_rel + 1..].to_owned();
@@ -632,7 +611,7 @@ impl Qwen4StreamParser {
         if FUNC_CLOSE_TAG.starts_with(buf.as_str()) || PARAM_OPEN_PREFIX.starts_with(buf.as_str()) {
             return SubStateAction::Wait;
         }
-        self.incomplete_tool_call = true;
+        self.common.incomplete_tool_call = true;
         SubStateAction::Transition(ToolSubState::Discard, None)
     }
 
@@ -645,55 +624,17 @@ impl Qwen4StreamParser {
             .unwrap_or(Qwen4ParamType::Any)
     }
 
-    fn alloc_call_index(&mut self) -> u32 {
-        let index = self.next_call_index;
-        self.next_call_index += 1;
-        index
-    }
-
-    fn push_content_bytes(&mut self, bytes: &[u8], out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.push_bytes(bytes, &mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Content(text));
-        }
-    }
-
-    fn flush_utf8_content(&mut self, out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.finish(&mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Content(text));
-        }
-    }
-
     fn flush_interstitial_dangling_utf8(&mut self, out: &mut Vec<ParsedDelta>) {
-        if self.utf8.is_empty() {
+        if self.common.utf8.is_empty() {
             return;
         }
         let mut combined = match &mut self.state {
             ParserState::InterstitialWs { ws_buf } => std::mem::take(ws_buf),
             _ => String::new(),
         };
-        self.utf8.finish(&mut combined);
+        self.common.utf8.finish(&mut combined);
         if !combined.is_empty() {
             out.push(ParsedDelta::Content(combined));
-        }
-    }
-
-    fn push_reasoning_bytes(&mut self, bytes: &[u8], out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.push_bytes(bytes, &mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Reasoning(text));
-        }
-    }
-
-    fn flush_utf8_reasoning(&mut self, out: &mut Vec<ParsedDelta>) {
-        let mut text = String::new();
-        self.utf8.finish(&mut text);
-        if !text.is_empty() {
-            out.push(ParsedDelta::Reasoning(text));
         }
     }
 }

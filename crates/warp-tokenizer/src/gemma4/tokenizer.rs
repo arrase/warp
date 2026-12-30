@@ -4,7 +4,10 @@ use tokenizers::{
     Model, Normalizer, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer,
 };
 
-use crate::chat::{EncodedMultimodalPrompt, PromptSegment, push_media_slot};
+use crate::chat::{
+    EncodedMultimodalPrompt, PromptSegment, approx_segment_text_bytes, encode_text_segments,
+    push_media_slot,
+};
 use crate::error::TokenizerError;
 
 pub const TOKEN_EOS: i32 = 1;
@@ -142,33 +145,12 @@ impl Gemma4Tokenizer {
     }
 
     pub fn encode_segments(&self, segments: &[PromptSegment]) -> Result<Vec<i32>, TokenizerError> {
-        let approx_bytes: usize = segments
-            .iter()
-            .map(|seg| match seg {
-                PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-                PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
-            })
-            .sum();
-        let mut out = Vec::with_capacity((approx_bytes / 4).max(16));
-
-        for segment in segments {
-            match segment {
-                PromptSegment::Control(text) => self.encode_control_into(text, &mut out)?,
-                PromptSegment::UserText(text) => self.encode_user_into(text, &mut out)?,
-                PromptSegment::ImageSlot(_) => {
-                    return Err(TokenizerError::BadRequest(
-                        "PromptSegment::ImageSlot requires encode_segments_multimodal".into(),
-                    ));
-                }
-                PromptSegment::AudioSlot(_) => {
-                    return Err(TokenizerError::BadRequest(
-                        "PromptSegment::AudioSlot requires encode_segments_multimodal".into(),
-                    ));
-                }
-            }
-        }
-
-        Ok(out)
+        encode_text_segments(
+            segments,
+            "PromptSegment::AudioSlot requires encode_segments_multimodal",
+            |text, out| self.encode_control_into(text, out),
+            |text, out| self.encode_user_into(text, out),
+        )
     }
 
     pub fn encode_segments_multimodal(
@@ -195,13 +177,7 @@ impl Gemma4Tokenizer {
             None
         };
 
-        let approx_text_bytes: usize = segments
-            .iter()
-            .map(|seg| match seg {
-                PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-                PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
-            })
-            .sum();
+        let approx_text_bytes = approx_segment_text_bytes(segments);
         let total_media_tokens: usize = image_soft_token_counts
             .iter()
             .chain(audio_soft_token_counts.iter())

@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
 use warp_ffi::LlgTokenizerHandle;
@@ -12,10 +11,11 @@ use crate::gemma4::tokenizer::{
     TOKEN_TOOL_RESPONSE_START, TOKEN_TURN_END, UserTokenizeCtx,
 };
 use crate::grammar_common::{
-    CACHE_TAG_LARK, CompiledGrammar, DEFAULT_MATCHER_CACHE_CAPACITY, LruMatcherCache,
-    ResponseFormat, TOOL_CHOICE_NONE_BIAS, ToolChoice, compile_or_clone_cached,
-    compile_response_format_shared, json_schema_pattern_to_lark_regex, lark_string_literal,
-    parse_optional_usize, select_and_validate_tools,
+    CACHE_TAG_LARK, CompiledGrammar, DEFAULT_MATCHER_CACHE_CAPACITY, LarkGrammarWriter,
+    LruMatcherCache, ResponseFormat, StringLarkConstraint, TOOL_CHOICE_NONE_BIAS, ToolChoice,
+    collect_object_keys_in_order, compile_or_clone_cached, compile_response_format_shared,
+    lark_string_literal, parse_object_properties, parse_optional_usize, parse_required_keys,
+    parse_string_lark_constraint, select_and_validate_tools, validate_tool_parameters_object,
 };
 
 const MAX_SCHEMA_DEPTH: usize = 64;
@@ -173,51 +173,16 @@ pub fn translate_tools_to_lark(
         call_rules.push(rule_name);
     }
 
-    let start_rhs = if call_rules.len() == 1 {
-        if parallel_tool_calls {
-            format!("{}+", call_rules[0])
-        } else {
-            call_rules[0].clone()
-        }
-    } else {
-        builder.push_rule("tool_call".to_owned(), call_rules.join(" | "));
-        if parallel_tool_calls {
-            "tool_call+".to_owned()
-        } else {
-            "tool_call".to_owned()
-        }
-    };
-
-    Ok(builder.finish(start_rhs))
+    Ok(builder.finish_tool_calls(&call_rules, parallel_tool_calls))
 }
 
 fn compile_tool_parameters(
     builder: &mut LarkBuilder,
     tool: &ToolDefinition,
 ) -> Result<String, TokenizerError> {
-    let Some(params) = &tool.function.parameters else {
+    let Some((params, _)) = validate_tool_parameters_object(tool)? else {
         return Ok(r#""{}""#.to_owned());
     };
-    if params.is_null() {
-        return Ok(r#""{}""#.to_owned());
-    }
-    let obj = params.as_object().ok_or_else(|| {
-        TokenizerError::BadRequest(format!(
-            "tool '{}' parameters must be a JSON Schema object",
-            tool.function.name
-        ))
-    })?;
-    if obj.is_empty() {
-        return Ok(r#""{}""#.to_owned());
-    }
-    if let Some(ty) = obj.get("type")
-        && ty.as_str() != Some("object")
-    {
-        return Err(TokenizerError::BadRequest(format!(
-            "tool '{}' parameters root type must be 'object'",
-            tool.function.name
-        )));
-    }
 
     let mut ctx = SchemaContext::new(params);
     builder.compile_object_schema(params, &mut ctx, 0)
@@ -250,9 +215,7 @@ impl<'a> SchemaContext<'a> {
 }
 
 struct LarkBuilder {
-    rules: Vec<(String, String)>,
-    terminals: Vec<(String, String)>,
-    next_id: usize,
+    writer: LarkGrammarWriter,
     has_str_body: bool,
     has_int_term: bool,
     has_num_term: bool,
@@ -264,9 +227,7 @@ struct LarkBuilder {
 impl LarkBuilder {
     fn new() -> Self {
         Self {
-            rules: Vec::new(),
-            terminals: Vec::new(),
-            next_id: 0,
+            writer: LarkGrammarWriter::new(),
             has_str_body: false,
             has_int_term: false,
             has_num_term: false,
@@ -277,17 +238,20 @@ impl LarkBuilder {
     }
 
     fn alloc_id(&mut self) -> usize {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        self.writer.alloc_id()
     }
 
     fn push_rule(&mut self, name: String, rhs: String) {
-        self.rules.push((name, rhs));
+        self.writer.push_rule(name, rhs);
     }
 
     fn push_terminal(&mut self, name: String, rhs: String) {
-        self.terminals.push((name, rhs));
+        self.writer.push_terminal(name, rhs);
+    }
+
+    fn finish_tool_calls(self, call_rules: &[String], parallel_tool_calls: bool) -> String {
+        self.writer
+            .finish_tool_calls(call_rules, parallel_tool_calls)
     }
 
     fn ensure_str_body(&mut self) -> &'static str {
@@ -368,18 +332,6 @@ impl LarkBuilder {
             );
         }
         "g4_val"
-    }
-
-    fn finish(self, start_rhs: String) -> String {
-        let mut out = String::new();
-        let _ = writeln!(out, "start: {start_rhs}");
-        for (name, rhs) in self.rules {
-            let _ = writeln!(out, "{name}: {rhs}");
-        }
-        for (name, rhs) in self.terminals {
-            let _ = writeln!(out, "{name}: {rhs}");
-        }
-        out
     }
 
     fn compile_schema(
@@ -604,49 +556,16 @@ impl LarkBuilder {
         &mut self,
         obj: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, TokenizerError> {
-        let min_len = parse_optional_usize(obj, "minLength")?;
-        let max_len = parse_optional_usize(obj, "maxLength")?;
-        if let (Some(lo), Some(hi)) = (min_len, max_len)
-            && lo > hi
-        {
-            return Err(TokenizerError::BadRequest(format!(
-                "minLength ({lo}) exceeds maxLength ({hi})"
-            )));
-        }
-
-        let pattern = obj
-            .get("pattern")
-            .map(|v| {
-                v.as_str()
-                    .ok_or_else(|| TokenizerError::BadRequest("'pattern' must be a string".into()))
-            })
-            .transpose()?;
-
-        let len_rx = match (min_len, max_len) {
-            (None | Some(0), None) => None,
-            (Some(lo), None) => Some(format!("/(?s:.){{{lo},}}/")),
-            (None, Some(hi)) => Some(format!("/(?s:.){{0,{hi}}}/")),
-            (Some(lo), Some(hi)) => Some(format!("/(?s:.){{{lo},{hi}}}/")),
-        };
-
-        let pat_rx = match pattern {
-            None => None,
-            Some(pat) => match json_schema_pattern_to_lark_regex(pat) {
-                None => {
-                    if min_len.is_some_and(|lo| lo > 0) {
-                        return Err(TokenizerError::BadRequest(
-                            "pattern matches only empty string while minLength > 0".into(),
-                        ));
-                    }
-                    let rule = format!("s_{}", self.alloc_id());
-                    self.push_rule(
-                        rule.clone(),
-                        format!("<[{TOKEN_ESCAPE_QUOTE}]> <[{TOKEN_ESCAPE_QUOTE}]>"),
-                    );
-                    return Ok(rule);
-                }
-                Some(rx) => Some(rx),
-            },
+        let (pat_rx, len_rx) = match parse_string_lark_constraint(obj)? {
+            StringLarkConstraint::EmptyOnly => {
+                let rule = format!("s_{}", self.alloc_id());
+                self.push_rule(
+                    rule.clone(),
+                    format!("<[{TOKEN_ESCAPE_QUOTE}]> <[{TOKEN_ESCAPE_QUOTE}]>"),
+                );
+                return Ok(rule);
+            }
+            StringLarkConstraint::Regexes { pat_rx, len_rx } => (pat_rx, len_rx),
         };
 
         let term_name = match (pat_rx, len_rx) {
@@ -808,7 +727,7 @@ impl LarkBuilder {
         })?;
 
         let props_map = parse_object_properties(obj)?;
-        let required_set = parse_required_keys(obj)?;
+        let (required_set, required_order) = parse_required_keys(obj)?;
         let extra_val_expr = self.compile_additional_properties(
             obj,
             obj.contains_key("properties"),
@@ -816,7 +735,7 @@ impl LarkBuilder {
             ctx,
             depth,
         )?;
-        let all_keys = collect_sorted_object_keys(obj, props_map, &required_set)?;
+        let all_keys = collect_sorted_object_keys(obj, props_map, &required_order)?;
         let entries =
             self.compile_property_entries(&all_keys, props_map, &required_set, ctx, depth)?;
         let extra_kv_rule = extra_val_expr.map(|val| self.push_extra_kv_rule(&val));
@@ -1141,61 +1060,12 @@ struct PropEntry {
     kv_expr: String,
 }
 
-fn parse_object_properties(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, TokenizerError> {
-    match obj.get("properties") {
-        Some(serde_json::Value::Object(map)) => Ok(Some(map)),
-        Some(serde_json::Value::Null) | None => Ok(None),
-        Some(_) => Err(TokenizerError::BadRequest(
-            "'properties' must be a JSON object".into(),
-        )),
-    }
-}
-
-fn parse_required_keys(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<HashSet<&str>, TokenizerError> {
-    let mut required_set = HashSet::new();
-    let Some(req_val) = obj.get("required") else {
-        return Ok(required_set);
-    };
-    let arr = req_val.as_array().ok_or_else(|| {
-        TokenizerError::BadRequest("'required' must be an array of strings".into())
-    })?;
-    for item in arr {
-        let name = item.as_str().ok_or_else(|| {
-            TokenizerError::BadRequest("'required' entries must be strings".into())
-        })?;
-        required_set.insert(name);
-    }
-    Ok(required_set)
-}
-
 fn collect_sorted_object_keys<'a>(
     obj: &serde_json::Map<String, serde_json::Value>,
     props_map: Option<&'a serde_json::Map<String, serde_json::Value>>,
-    required_set: &HashSet<&'a str>,
+    required_order: &[&'a str],
 ) -> Result<Vec<&'a str>, TokenizerError> {
-    let mut all_keys: Vec<&'a str> = Vec::new();
-    if let Some(props) = props_map {
-        all_keys.extend(props.keys().map(String::as_str));
-    }
-    let forbid_extra = matches!(
-        obj.get("additionalProperties"),
-        Some(serde_json::Value::Bool(false))
-    );
-    for &req_key in required_set {
-        if props_map.is_none_or(|m| !m.contains_key(req_key)) {
-            if forbid_extra {
-                return Err(TokenizerError::BadRequest(format!(
-                    "required property '{req_key}' is missing from properties while additionalProperties=false"
-                )));
-            }
-            all_keys.push(req_key);
-        }
-    }
-
+    let mut all_keys = collect_object_keys_in_order(obj, props_map, required_order)?;
     // Case-insensitive dictsort ordering (matching minijinja `dictsort`).
     all_keys.sort_by(|a, b| {
         a.to_ascii_lowercase()

@@ -35,7 +35,6 @@ from warp_golden.qwen4_eval_oracle import (
 from warp_golden.qwen4_tokenizer_oracle import (
     QWEN4_IM_END_TOKEN_ID,
     QWEN4_IM_START_TOKEN_ID,
-    QWEN4_IMAGE_TOKEN_ID,
     QWEN4_NUL_TOKEN_ID,
     QWEN4_THINK_CLOSE_ID,
     QWEN4_THINK_OPEN_ID,
@@ -53,6 +52,7 @@ from warp_golden.qwen4_tokenizer_oracle import (
     load_qwen4_encoding_module,
 )
 from warp_golden.qwen4_vit_oracle import (
+    QWEN4_IMAGE_TOKEN_ID,
     QWEN4_SMART_RESIZE_FACTOR,
     QWEN4_SMART_RESIZE_MAX_PIXELS,
     QWEN4_SMART_RESIZE_MIN_PIXELS,

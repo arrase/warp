@@ -118,22 +118,12 @@ class StagingLeasePool {
     [[nodiscard]] std::optional<StagingLeaseView> lookup_leased(uint64_t handle) const;
     [[nodiscard]] std::optional<StagingLeaseView> lookup_in_flight(uint64_t handle) const;
 
-    [[nodiscard]] uint64_t live_leases() const noexcept {
-        return live_leases_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] uint64_t used_bytes() const noexcept {
-        return used_bytes_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] uint64_t capacity_bytes() const noexcept {
-        return total_pool_bytes_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] uint64_t live_leases() const noexcept { return live_leases_.load(); }
+    [[nodiscard]] uint64_t used_bytes() const noexcept { return used_bytes_.load(); }
+    [[nodiscard]] uint64_t capacity_bytes() const noexcept { return total_pool_bytes_.load(); }
     [[nodiscard]] uint64_t max_capacity_bytes() const noexcept { return max_pool_bytes_; }
-    [[nodiscard]] uint64_t peak_used_bytes() const noexcept {
-        return peak_used_bytes_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] size_t slab_count() const noexcept {
-        return slab_count_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] uint64_t peak_used_bytes() const noexcept { return peak_used_bytes_.load(); }
+    [[nodiscard]] size_t slab_count() const noexcept { return slab_count_.load(); }
 
   private:
     enum class SlotState : uint8_t {

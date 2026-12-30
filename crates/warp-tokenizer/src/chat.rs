@@ -244,3 +244,37 @@ pub fn push_media_slot(
     });
     Ok(())
 }
+
+pub(crate) fn approx_segment_text_bytes(segments: &[PromptSegment]) -> usize {
+    segments
+        .iter()
+        .map(|seg| match seg {
+            PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
+            PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
+        })
+        .sum()
+}
+
+pub(crate) fn encode_text_segments(
+    segments: &[PromptSegment],
+    audio_slot_err: &str,
+    mut encode_control: impl FnMut(&str, &mut Vec<i32>) -> Result<(), TokenizerError>,
+    mut encode_user: impl FnMut(&str, &mut Vec<i32>) -> Result<(), TokenizerError>,
+) -> Result<Vec<i32>, TokenizerError> {
+    let mut out = Vec::with_capacity((approx_segment_text_bytes(segments) / 4).max(16));
+    for segment in segments {
+        match segment {
+            PromptSegment::Control(text) => encode_control(text, &mut out)?,
+            PromptSegment::UserText(text) => encode_user(text, &mut out)?,
+            PromptSegment::ImageSlot(_) => {
+                return Err(TokenizerError::BadRequest(
+                    "PromptSegment::ImageSlot requires encode_segments_multimodal".into(),
+                ));
+            }
+            PromptSegment::AudioSlot(_) => {
+                return Err(TokenizerError::BadRequest(audio_slot_err.into()));
+            }
+        }
+    }
+    Ok(out)
+}

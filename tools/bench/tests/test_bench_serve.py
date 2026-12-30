@@ -4232,24 +4232,27 @@ def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest
     monkeypatch.setattr(bench_serve, "_QWEN4_COEXIST_ENTRY_POLL_S", 0.005)
     monkeypatch.setattr(bench_serve, "_QWEN4_COEXIST_PROBE_INTERVAL_S", 0.005)
 
-    async def run_coexist(server: _MockSseServer, *, passes: int = 2) -> dict[str, Any]:
-        url = await server.start()
-        try:
-            config = ServeBenchConfig(
-                url=url,
-                model_id=QWEN4_35B_MODEL_ID,
-                coexist_model_id=EMBEDDING_GEMMA2_MODEL_ID,
-                cases=("coexist_qwen4_65k_vit_embgemma2",),
-                warmup=0,
-                passes=passes,
-                max_tokens=8,
-                no_probe=True,
-                no_nvml=True,
-            )
-            doc, _ = await run_l3_bench_async(config)
-            return doc
-        finally:
-            await server.stop()
+    def run_coexist(server: _MockSseServer, *, passes: int = 2) -> dict[str, Any]:
+        async def _run() -> dict[str, Any]:
+            url = await server.start()
+            try:
+                config = ServeBenchConfig(
+                    url=url,
+                    model_id=QWEN4_35B_MODEL_ID,
+                    coexist_model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                    cases=("coexist_qwen4_65k_vit_embgemma2",),
+                    warmup=0,
+                    passes=passes,
+                    max_tokens=8,
+                    no_probe=True,
+                    no_nvml=True,
+                )
+                doc, _ = await run_l3_bench_async(config)
+                return doc
+            finally:
+                await server.stop()
+
+        return asyncio.run(_run())
 
     # 1. Green Contexts active (green_ctx_active=1): waits entry timeout and succeeds with 0 preemption yields.
     green_server = _MockSseServer(
@@ -4264,7 +4267,7 @@ def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest
         green_ctx_active=1,
         expose_gdn_cache_metrics=True,
     )
-    green_doc = asyncio.run(run_coexist(green_server, passes=5))
+    green_doc = run_coexist(green_server, passes=5)
     coexist_case = green_doc["cases"][0]
     assert coexist_case["extras"]["qwen4_vit_overlapping_probes"] >= 1
     assert coexist_case["extras"]["qwen4_vit_vision_images"] == 1
@@ -4281,8 +4284,8 @@ def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest
         model_has_vision=1,
         expose_pipe_b_metrics=True,
     )
-    with pytest.raises(bench_serve.HttpStatusError):
-        asyncio.run(run_coexist(err_server))
+    with pytest.raises(sse_client.HttpStatusError):
+        run_coexist(err_server)
 
     # (b) QwenViT completes instantly before any measured probe overlaps -> fails loudly.
     instant_server = _MockSseServer(
@@ -4296,7 +4299,7 @@ def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest
         pipe_a_preempt_yields_per_embed=1,
     )
     with pytest.raises(RuntimeError, match="zero /v1/embeddings probes overlapped"):
-        asyncio.run(run_coexist(instant_server))
+        run_coexist(instant_server)
 
     # (c) warp_engine_vision_images_total does not increment -> fails loudly.
     no_vision_server = _MockSseServer(
@@ -4311,7 +4314,7 @@ def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest
         pipe_a_preempt_yields_per_embed=1,
     )
     with pytest.raises(RuntimeError, match="warp_engine_vision_images_total did not increment"):
-        asyncio.run(run_coexist(no_vision_server))
+        run_coexist(no_vision_server)
 
     # (d) Cooperative preemption mode (green_ctx_active=0) with zero yields -> fails loudly.
     no_yield_server = _MockSseServer(
@@ -4326,4 +4329,4 @@ def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest
         green_ctx_active=0,
     )
     with pytest.raises(RuntimeError, match="zero Pipeline A preemption yields"):
-        asyncio.run(run_coexist(no_yield_server))
+        run_coexist(no_yield_server)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -22,6 +22,7 @@ from warp_golden.package import (
 )
 from warp_golden.vision_oracle import (
     _default_revision_from_path,
+    _make_output_hook_for,
     _resolve_torch_device_for,
     resolve_hf_cache_snapshot,
 )
@@ -976,19 +977,6 @@ def _load_hf_visual_model(input_root: Path, device: torch.device) -> _VisionMode
     return visual
 
 
-def _make_tensor_output_hook(
-    captured: dict[str, torch.Tensor],
-    key: str,
-) -> Callable[[torch.nn.Module, tuple[object, ...], object], None]:
-    def _hook(_mod: torch.nn.Module, _inp: tuple[object, ...], out: object) -> None:
-        raw = out[0] if isinstance(out, tuple) and out else out
-        if not isinstance(raw, _TORCH.Tensor):
-            raise GoldenError(f"unexpected non-tensor hook output for '{key}'")
-        captured[key] = raw.detach()
-
-    return _hook
-
-
 def _run_hf_visual_traced(
     visual: _VisionModelLike,
     pixel_values: torch.Tensor,
@@ -996,10 +984,11 @@ def _run_hf_visual_traced(
     valid_blocks: Sequence[int],
 ) -> tuple[_VisionOutputLike, dict[str, torch.Tensor]]:
     captured: dict[str, torch.Tensor] = {}
+    tensor_cls = _TORCH.Tensor
     handles: list[RemovableHandle] = [
-        visual.patch_embed.register_forward_hook(_make_tensor_output_hook(captured, "patch_embed_out")),
+        visual.patch_embed.register_forward_hook(_make_output_hook_for(captured, "patch_embed_out", tensor_cls)),
         *(
-            visual.blocks[idx].register_forward_hook(_make_tensor_output_hook(captured, f"blocks.{idx}.out"))
+            visual.blocks[idx].register_forward_hook(_make_output_hook_for(captured, f"blocks.{idx}.out", tensor_cls))
             for idx in valid_blocks
         ),
     ]

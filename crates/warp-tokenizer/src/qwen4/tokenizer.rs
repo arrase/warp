@@ -24,7 +24,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use warp_ffi::LlgTokenizerHandle;
 
-use crate::chat::{EncodedMultimodalPrompt, PromptSegment, push_media_slot};
+use crate::chat::{
+    EncodedMultimodalPrompt, PromptSegment, approx_segment_text_bytes, encode_text_segments,
+    push_media_slot,
+};
 use crate::error::TokenizerError;
 use crate::pretok_qwen35::split_qwen35;
 
@@ -661,31 +664,12 @@ impl Qwen4Tokenizer {
     }
 
     pub fn encode_segments(&self, segments: &[PromptSegment]) -> Result<Vec<i32>, TokenizerError> {
-        let approx_bytes: usize = segments
-            .iter()
-            .map(|seg| match seg {
-                PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-                PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
-            })
-            .sum();
-        let mut out = Vec::with_capacity((approx_bytes / 4).max(16));
-        for segment in segments {
-            match segment {
-                PromptSegment::Control(text) => self.encode_special_into(text, &mut out)?,
-                PromptSegment::UserText(text) => self.encode_ordinary_into(text, &mut out)?,
-                PromptSegment::ImageSlot(_) => {
-                    return Err(TokenizerError::BadRequest(
-                        "PromptSegment::ImageSlot requires encode_segments_multimodal".into(),
-                    ));
-                }
-                PromptSegment::AudioSlot(_) => {
-                    return Err(TokenizerError::BadRequest(
-                        "audio slots are not supported by Qwen4Tokenizer".into(),
-                    ));
-                }
-            }
-        }
-        Ok(out)
+        encode_text_segments(
+            segments,
+            "audio slots are not supported by Qwen4Tokenizer",
+            |text, out| self.encode_special_into(text, out),
+            |text, out| self.encode_ordinary_into(text, out),
+        )
     }
 
     /// Encodes rendered segments in token space, expanding each `PromptSegment::ImageSlot(idx)`
@@ -716,13 +700,7 @@ impl Qwen4Tokenizer {
             None
         };
 
-        let approx_text_bytes: usize = segments
-            .iter()
-            .map(|seg| match seg {
-                PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-                PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
-            })
-            .sum();
+        let approx_text_bytes = approx_segment_text_bytes(segments);
         let total_media_tokens: usize = image_token_counts
             .iter()
             .map(|&n| (n as usize).saturating_add(2))

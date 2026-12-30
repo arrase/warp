@@ -53,6 +53,11 @@ struct LayerRangeSpec {
     bool run_final_norm = true;
 };
 
+struct MropePrefillSlice {
+    const int32_t* d_positions_3d = nullptr;
+    int32_t position_delta = 0;
+};
+
 struct PrefillRunArgs {
     const int32_t* d_token_ids = nullptr;
     const int32_t* d_positions = nullptr;
@@ -72,8 +77,7 @@ struct PrefillRunArgs {
     uint64_t request_id = 0ULL;
     std::span<const attn::AttnBidirSpan> bidir_spans;
     LayerRangeSpec layer_range{};
-    const int32_t* d_positions_3d = nullptr;
-    int32_t mrope_position_delta = 0;
+    MropePrefillSlice mrope{};
     bool mutate_state = true;
 };
 
@@ -173,6 +177,35 @@ struct BackendOutputBuffers {
     int max_logits_rows = 0;
 };
 
+// Optional recurrent-state & prefix-snapshot lifecycle hooks implemented by hybrid recurrent
+// backends (returned via PipeAModelBackend::recurrent_prefix_hooks()).
+class RecurrentPrefixHooks {
+  public:
+    virtual ~RecurrentPrefixHooks() = default;
+
+    RecurrentPrefixHooks(const RecurrentPrefixHooks&) = delete;
+    RecurrentPrefixHooks& operator=(const RecurrentPrefixHooks&) = delete;
+    RecurrentPrefixHooks(RecurrentPrefixHooks&&) = delete;
+    RecurrentPrefixHooks& operator=(RecurrentPrefixHooks&&) = delete;
+
+    [[nodiscard]] virtual warp_status_t on_slot_allocated(size_t slot_idx, uint64_t request_id,
+                                                          cudaStream_t stream) noexcept = 0;
+    virtual void on_slot_released(size_t slot_idx, uint64_t request_id) noexcept = 0;
+    [[nodiscard]] virtual warp_status_t on_prefix_hit_restore(size_t slot_idx, PrefixHash key,
+                                                              int hit_tokens,
+                                                              int32_t& out_mrope_delta,
+                                                              cudaStream_t stream) noexcept = 0;
+    [[nodiscard]] virtual warp_status_t
+    on_prefix_publish_snapshot(size_t slot_idx, PrefixHash key, int published_tokens,
+                               int32_t mrope_delta, cudaStream_t stream) noexcept = 0;
+    [[nodiscard]] virtual bool has_prefix_snapshot(PrefixHash key) const noexcept = 0;
+    virtual void on_prefix_snapshot_evicted(PrefixHash key) noexcept = 0;
+    virtual void clear_cache() noexcept = 0;
+
+  protected:
+    RecurrentPrefixHooks() = default;
+};
+
 // Model-agnostic Pipe A execution backend consumed by SchedulerPipeA.
 class PipeAModelBackend {
   public:
@@ -245,55 +278,15 @@ class PipeAModelBackend {
         (void)stream;
         return WARP_OK;
     }
-    [[nodiscard]] virtual warp_status_t on_slot_allocated(size_t slot_idx, uint64_t request_id,
-                                                          cudaStream_t stream) noexcept {
-        (void)slot_idx;
-        (void)request_id;
-        (void)stream;
-        return WARP_OK;
+    [[nodiscard]] virtual RecurrentPrefixHooks* recurrent_prefix_hooks() noexcept {
+        return nullptr;
     }
-    virtual void on_slot_released(size_t slot_idx, uint64_t request_id) noexcept {
-        (void)slot_idx;
-        (void)request_id;
-    }
-    [[nodiscard]] virtual warp_status_t on_prefix_hit_restore(size_t slot_idx, PrefixHash key,
-                                                              int hit_tokens,
-                                                              int32_t& out_mrope_delta,
-                                                              cudaStream_t stream) noexcept {
-        (void)slot_idx;
-        (void)key;
-        (void)hit_tokens;
-        out_mrope_delta = 0;
-        (void)stream;
-        return WARP_OK;
-    }
-    [[nodiscard]] virtual warp_status_t on_prefix_publish_snapshot(size_t slot_idx, PrefixHash key,
-                                                                   int published_tokens,
-                                                                   int32_t mrope_delta,
-                                                                   cudaStream_t stream) noexcept {
-        (void)slot_idx;
-        (void)key;
-        (void)published_tokens;
-        (void)mrope_delta;
-        (void)stream;
-        return WARP_OK;
-    }
-    [[nodiscard]] virtual bool has_prefix_snapshot(PrefixHash key) const noexcept {
-        (void)key;
-        return true;
-    }
-    virtual void on_prefix_snapshot_evicted(PrefixHash key) noexcept { (void)key; }
-    virtual void clear_cache() noexcept {
-        // Default no-op for backends without recurrent prefix snapshots.
-    }
-    virtual void fill_gdn_cache_metrics(EngineMetrics& out) const noexcept { (void)out; }
-    [[nodiscard]] virtual warp::gdn::GdnStatePool* gdn_state_pool() noexcept { return nullptr; }
-    [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual EngineArenaHandles arena_handles() noexcept { return {}; }
     [[nodiscard]] virtual size_t restore_borrowed_moe_pages(size_t max_pages) {
         (void)max_pages;
         return 0U;
     }
-    virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
+    virtual void fill_backend_metrics(EngineMetrics& out) const noexcept { (void)out; }
     [[nodiscard]] virtual BackendMediaInfo media_info() const noexcept { return {}; }
     // Encodes all uncached media spans for `request_id` before text prefill begins and accumulates
     // vision telemetry into `metrics_out`. Implementations must finish reading every span's

@@ -37,6 +37,22 @@ struct Qwen4SpecialTokens {
     int32_t think_close = 248069;
 };
 
+struct Qwen4VisionTokens {
+    int32_t image_token_id = 248056;
+    int32_t vision_start_token_id = 248053;
+    int32_t vision_end_token_id = 248054;
+};
+
+struct Qwen4VisionLayoutMeta {
+    uint64_t non_layer_bytes = 0ULL;
+    uint64_t max_layer_bytes = 0ULL;
+    uint64_t merger_offset = 0ULL;
+    uint64_t merger_bytes = 0ULL;
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+    uint32_t encoder_borrow_pages = 0U;
+};
+
 // Pure-CPU vision metadata parsed from .warp meta.vision_config (mirrors QwenViTConfig without
 // pulling CUDA headers into host-only translation units).
 struct Qwen4VisionMetaConfig {
@@ -57,16 +73,8 @@ struct Qwen4VisionMetaConfig {
     float ln_eps = 1.0e-6F;
     uint64_t shortest_edge = 65536ULL;
     uint64_t longest_edge = 16777216ULL;
-    int32_t image_token_id = 248056;
-    int32_t vision_start_token_id = 248053;
-    int32_t vision_end_token_id = 248054;
-    uint64_t non_layer_bytes = 0ULL;
-    uint64_t max_layer_bytes = 0ULL;
-    uint64_t merger_offset = 0ULL;
-    uint64_t merger_bytes = 0ULL;
-    std::vector<uint64_t> layer_offsets;
-    std::vector<uint64_t> layer_sizes;
-    uint32_t encoder_borrow_pages = 0U;
+    Qwen4VisionTokens tokens{};
+    Qwen4VisionLayoutMeta layout{};
 
     [[nodiscard]] constexpr uint32_t side_multiple() const noexcept {
         return patch_size * spatial_merge_size;
@@ -108,10 +116,7 @@ struct Qwen4MediaInfo {
     size_t ignored_token_range_count = 0U;
 };
 
-struct Qwen4_35bConfig {
-    std::string model_id;
-
-    // Text / 4-HC geometry
+struct Qwen4TextConfig {
     int32_t num_hidden_layers = 40;
     int32_t hidden_size = 2048;
     uint32_t hc_count = 4U;
@@ -125,30 +130,34 @@ struct Qwen4_35bConfig {
     std::array<uint32_t, qsa::kQsaMaxMropeSections> mrope_section = {11U, 11U, 10U};
     bool mrope_interleaved = true;
     float rms_norm_eps = 1.0e-6F;
+};
 
-    // GDN linear-attention geometry
+struct Qwen4GdnConfig {
     int32_t linear_num_key_heads = 16;
     int32_t linear_num_value_heads = 32;
     int32_t linear_key_head_dim = 128;
     int32_t linear_value_head_dim = 128;
     int32_t linear_conv_kernel_dim = 4;
     gdn::GdnGate output_gate = gdn::GdnGate::Sigmoid;
+};
 
-    // QSA full-attention indexer geometry
+struct Qwen4QsaIndexerConfig {
     uint32_t indexer_n_heads = 4U;
     uint32_t indexer_kv_heads = 1U;
     uint32_t indexer_head_dim = 128U;
     uint32_t indexer_budget = 2048U;
     uint32_t indexer_compress_ratio = 4U;
+};
 
-    // MoE geometry
+struct Qwen4MoeConfig {
     int32_t num_experts = 256;
     int32_t num_experts_per_tok = 8;
     int32_t moe_intermediate_size = 512;
     int32_t shared_expert_intermediate_size = 512;
     bool norm_topk_prob = true;
+};
 
-    // Vocabulary, context, and token defaults
+struct Qwen4VocabDefaults {
     int32_t vocab_size = 248320;
     int32_t max_position_embeddings = 1048576;
     bool tie_word_embeddings = false;
@@ -158,15 +167,25 @@ struct Qwen4_35bConfig {
     float default_temperature = 1.0F;
     float default_top_p = 0.95F;
     int32_t default_top_k = 20;
+};
 
-    // Precomputed layer schedules
+struct Qwen4LayerSchedule {
     std::vector<bool> is_qsa_layer;
     std::vector<int32_t> gdn_layer_index; // 0..num_gdn_layers-1 or -1
     std::vector<int32_t> qsa_layer_index; // 0..num_qsa_layers-1 or -1
     std::vector<bool> is_ple_layer;
     int32_t num_gdn_layers = 0;
     int32_t num_qsa_layers = 0;
+};
 
+struct Qwen4_35bConfig {
+    std::string model_id;
+    Qwen4TextConfig text{};
+    Qwen4GdnConfig gdn{};
+    Qwen4QsaIndexerConfig qsa{};
+    Qwen4MoeConfig moe{};
+    Qwen4VocabDefaults vocab{};
+    Qwen4LayerSchedule schedule{};
     Qwen4PleMetaConfig ple{};
     Qwen4SpecialTokens specials{};
     sampling::ReasoningDialect dialect{};

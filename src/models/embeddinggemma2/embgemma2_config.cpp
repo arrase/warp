@@ -1,5 +1,7 @@
 #include "embgemma2_config.hpp"
 
+#include "warp/json_parse_helpers.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <bit>
@@ -7,12 +9,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <limits>
 #include <string>
 #include <string_view>
 
 namespace warp::models::embeddinggemma2 {
 namespace {
+
+using warp::json_helpers::read_bool;
+using warp::json_helpers::read_f64;
+using warp::json_helpers::read_i32;
+using warp::json_helpers::read_non_neg_i32;
+using warp::json_helpers::read_pos_i32;
+using warp::json_helpers::read_u64;
+using warp::json_helpers::read_u64_array;
 
 inline constexpr int kExpectedVocab = 262144;
 inline constexpr int kExpectedHidden = 512;
@@ -57,86 +66,6 @@ inline constexpr int kExpectedAudioFeat = 128;
     const uint32_t lsb = (bits >> 16U) & 1U;
     const uint32_t rounded = (bits + 0x7FFFU + lsb) & 0xFFFF0000U;
     return std::bit_cast<float>(rounded);
-}
-
-[[nodiscard]] bool read_i32(const nlohmann::json& obj, std::string_view key, int32_t& out) {
-    const auto it = obj.find(key);
-    if (it == obj.end() || it->is_boolean() || !it->is_number_integer()) {
-        return false;
-    }
-    const int64_t val = it->get<int64_t>();
-    if (val < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
-        val > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-        return false;
-    }
-    out = static_cast<int32_t>(val);
-    return true;
-}
-
-[[nodiscard]] bool read_pos_int(const nlohmann::json& obj, std::string_view key, int& out) {
-    int32_t v = 0;
-    if (!read_i32(obj, key, v) || v <= 0) {
-        return false;
-    }
-    out = static_cast<int>(v);
-    return true;
-}
-
-[[nodiscard]] bool read_non_neg_int(const nlohmann::json& obj, std::string_view key, int& out) {
-    int32_t v = 0;
-    if (!read_i32(obj, key, v) || v < 0) {
-        return false;
-    }
-    out = static_cast<int>(v);
-    return true;
-}
-
-[[nodiscard]] bool read_u64(const nlohmann::json& obj, std::string_view key, uint64_t& out) {
-    const auto it = obj.find(key);
-    if (it == obj.end() || it->is_boolean() || !it->is_number_unsigned()) {
-        return false;
-    }
-    out = it->get<uint64_t>();
-    return true;
-}
-
-[[nodiscard]] bool read_f64(const nlohmann::json& obj, std::string_view key, double& out) {
-    const auto it = obj.find(key);
-    if (it == obj.end() || it->is_boolean() || !it->is_number()) {
-        return false;
-    }
-    const double val = it->get<double>();
-    if (!std::isfinite(val)) {
-        return false;
-    }
-    out = val;
-    return true;
-}
-
-[[nodiscard]] bool read_bool(const nlohmann::json& obj, std::string_view key, bool& out) {
-    const auto it = obj.find(key);
-    if (it == obj.end() || !it->is_boolean()) {
-        return false;
-    }
-    out = it->get<bool>();
-    return true;
-}
-
-[[nodiscard]] bool read_u64_array(const nlohmann::json& obj, std::string_view key,
-                                  size_t expected_len, std::vector<uint64_t>& out) {
-    out.clear();
-    const auto it = obj.find(key);
-    if (it == obj.end() || !it->is_array() || it->size() != expected_len) {
-        return false;
-    }
-    out.reserve(expected_len);
-    for (const nlohmann::json& item : *it) {
-        if (item.is_boolean() || !item.is_number_unsigned()) {
-            return false;
-        }
-        out.push_back(item.get<uint64_t>());
-    }
-    return true;
 }
 
 [[nodiscard]] Result<bool> parse_text_rope_params(const nlohmann::json& tc, TextAttnConfig& out) {
@@ -206,11 +135,11 @@ inline constexpr int kExpectedAudioFeat = 128;
         return Result<bool>::failure("per_layer_config entry must be an object");
     }
     if (entry.contains("head_dim") && !entry["head_dim"].is_null() &&
-        !read_pos_int(entry, "head_dim", lc.head_dim)) {
+        !read_pos_i32(entry, "head_dim", lc.head_dim)) {
         return Result<bool>::failure("invalid per_layer_config.head_dim");
     }
     if (entry.contains("num_key_value_heads") && !entry["num_key_value_heads"].is_null() &&
-        !read_pos_int(entry, "num_key_value_heads", lc.num_kv_heads)) {
+        !read_pos_i32(entry, "num_key_value_heads", lc.num_kv_heads)) {
         return Result<bool>::failure("invalid per_layer_config.num_key_value_heads");
     }
     return Result<bool>::success(true);
@@ -269,20 +198,20 @@ inline constexpr int kExpectedAudioFeat = 128;
 }
 
 [[nodiscard]] Result<bool> parse_text_config(const nlohmann::json& tc, EmbeddingGemma2Config& out) {
-    if (!read_pos_int(tc, "vocab_size", out.vocab_size) ||
-        !read_pos_int(tc, "hidden_size", out.hidden_size) ||
-        !read_pos_int(tc, "intermediate_size", out.intermediate_size) ||
-        !read_pos_int(tc, "embedding_dim", out.embedding_dim) ||
-        !read_pos_int(tc, "num_hidden_layers", out.num_hidden_layers) ||
-        !read_pos_int(tc, "num_attention_heads", out.attn.num_attention_heads) ||
-        !read_pos_int(tc, "num_key_value_heads", out.attn.swa_num_kv_heads) ||
-        !read_pos_int(tc, "head_dim", out.attn.swa_head_dim) ||
-        !read_pos_int(tc, "sliding_window", out.attn.sliding_window) ||
-        !read_pos_int(tc, "max_position_embeddings", out.max_position_embeddings)) {
+    if (!read_pos_i32(tc, "vocab_size", out.vocab_size) ||
+        !read_pos_i32(tc, "hidden_size", out.hidden_size) ||
+        !read_pos_i32(tc, "intermediate_size", out.intermediate_size) ||
+        !read_pos_i32(tc, "embedding_dim", out.embedding_dim) ||
+        !read_pos_i32(tc, "num_hidden_layers", out.num_hidden_layers) ||
+        !read_pos_i32(tc, "num_attention_heads", out.attn.num_attention_heads) ||
+        !read_pos_i32(tc, "num_key_value_heads", out.attn.swa_num_kv_heads) ||
+        !read_pos_i32(tc, "head_dim", out.attn.swa_head_dim) ||
+        !read_pos_i32(tc, "sliding_window", out.attn.sliding_window) ||
+        !read_pos_i32(tc, "max_position_embeddings", out.max_position_embeddings)) {
         return Result<bool>::failure(
             "embedding_gemma2 text_config missing required positive geometry fields");
     }
-    if (!read_pos_int(tc, "hidden_size_per_layer_input", out.hidden_size_per_layer_input)) {
+    if (!read_pos_i32(tc, "hidden_size_per_layer_input", out.hidden_size_per_layer_input)) {
         out.hidden_size_per_layer_input = out.hidden_size;
     }
 
@@ -338,17 +267,17 @@ inline constexpr int kExpectedAudioFeat = 128;
     double eps = 0.0;
     bool use_clipped = false;
     bool fused = false;
-    if (!read_pos_int(v, "num_layers", out.num_layers) ||
-        !read_pos_int(v, "hidden_size", out.hidden_size) ||
-        !read_pos_int(v, "num_heads", out.num_heads) ||
-        !read_pos_int(v, "num_kv_heads", out.num_kv_heads) ||
-        !read_pos_int(v, "head_dim", out.head_dim) ||
-        !read_pos_int(v, "intermediate_size", out.intermediate_size) ||
-        !read_pos_int(v, "patch_size", out.patch_size) ||
-        !read_pos_int(v, "pooling_kernel_size", out.pooling_kernel_size) ||
-        !read_pos_int(v, "position_embedding_size", out.position_embedding_size) ||
-        !read_pos_int(v, "max_soft_tokens", out.max_soft_tokens) ||
-        !read_pos_int(v, "vision_out_dim", out.vision_out_dim) ||
+    if (!read_pos_i32(v, "num_layers", out.num_layers) ||
+        !read_pos_i32(v, "hidden_size", out.hidden_size) ||
+        !read_pos_i32(v, "num_heads", out.num_heads) ||
+        !read_pos_i32(v, "num_kv_heads", out.num_kv_heads) ||
+        !read_pos_i32(v, "head_dim", out.head_dim) ||
+        !read_pos_i32(v, "intermediate_size", out.intermediate_size) ||
+        !read_pos_i32(v, "patch_size", out.patch_size) ||
+        !read_pos_i32(v, "pooling_kernel_size", out.pooling_kernel_size) ||
+        !read_pos_i32(v, "position_embedding_size", out.position_embedding_size) ||
+        !read_pos_i32(v, "max_soft_tokens", out.max_soft_tokens) ||
+        !read_pos_i32(v, "vision_out_dim", out.vision_out_dim) ||
         !read_i32(v, "boi_token_id", out.tokens.boi_token_id) ||
         !read_i32(v, "image_token_id", out.tokens.image_token_id) ||
         !read_i32(v, "eoi_token_id", out.tokens.eoi_token_id) ||
@@ -403,19 +332,19 @@ inline constexpr int kExpectedAudioFeat = 128;
     double res_weight = 0.0;
     double eps = 0.0;
     bool use_clipped = false;
-    if (!read_pos_int(a, "num_layers", out.num_layers) ||
-        !read_pos_int(a, "hidden_size", out.hidden_size) ||
-        !read_pos_int(a, "num_heads", out.num_heads) ||
-        !read_pos_int(a, "head_dim", out.head_dim) ||
-        !read_pos_int(a, "intermediate_size", out.intermediate_size) ||
-        !read_pos_int(a, "output_proj_dims", out.output_proj_dims) ||
-        !read_pos_int(a, "audio_out_dim", out.audio_out_dim) ||
-        !read_pos_int(a, "feature_size", out.dsp.feature_size) ||
-        !read_pos_int(a, "conv_kernel_size", out.dsp.conv_kernel_size) ||
-        !read_pos_int(a, "attention_chunk_size", out.attn.chunk_size) ||
-        !read_pos_int(a, "attention_context_left", out.attn.context_left) ||
-        !read_non_neg_int(a, "attention_context_right", out.attn.context_right) ||
-        !read_pos_int(a, "max_soft_tokens", out.dsp.max_soft_tokens) ||
+    if (!read_pos_i32(a, "num_layers", out.num_layers) ||
+        !read_pos_i32(a, "hidden_size", out.hidden_size) ||
+        !read_pos_i32(a, "num_heads", out.num_heads) ||
+        !read_pos_i32(a, "head_dim", out.head_dim) ||
+        !read_pos_i32(a, "intermediate_size", out.intermediate_size) ||
+        !read_pos_i32(a, "output_proj_dims", out.output_proj_dims) ||
+        !read_pos_i32(a, "audio_out_dim", out.audio_out_dim) ||
+        !read_pos_i32(a, "feature_size", out.dsp.feature_size) ||
+        !read_pos_i32(a, "conv_kernel_size", out.dsp.conv_kernel_size) ||
+        !read_pos_i32(a, "attention_chunk_size", out.attn.chunk_size) ||
+        !read_pos_i32(a, "attention_context_left", out.attn.context_left) ||
+        !read_non_neg_i32(a, "attention_context_right", out.attn.context_right) ||
+        !read_pos_i32(a, "max_soft_tokens", out.dsp.max_soft_tokens) ||
         !read_i32(a, "boa_token_id", out.tokens.boa_token_id) ||
         !read_i32(a, "audio_token_id", out.tokens.audio_token_id) ||
         !read_i32(a, "eoa_token_id", out.tokens.eoa_token_id) ||

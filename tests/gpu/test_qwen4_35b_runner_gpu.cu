@@ -404,7 +404,7 @@ TEST(Qwen4_35bRunnerGpuTest, GoldenBisectable40LayerAndLayerTapParity) {
         make_test_scheduler_cfg(/*max_batch=*/2, /*max_context=*/2048, /*max_chunk=*/64);
     opts.runtime = rt.get();
     opts.qwen_trace_hooks = &trace_hooks;
-    opts.external_layer_tap_va = tap_buf.ptr;
+    opts.external_layer_tap_va = static_cast<std::byte*>(tap_buf.ptr);
 
     auto eng_res = create_qwen4_35b_engine(opts);
     ASSERT_TRUE(eng_res.ok()) << eng_res.error;
@@ -683,10 +683,13 @@ TEST(Qwen4_35bRunnerGpuTest, HybridPrefixCacheCrossImageAndDirtySlotRedControls)
     const PrefixHash key_a_prime = hash_prefix_key(prompt_a, std::span(&span_a_prime, 1U));
     ASSERT_NE(key_a, key_a_prime);
 
+    auto* const rec_hooks = backend->recurrent_prefix_hooks();
+    ASSERT_NE(rec_hooks, nullptr);
+
     auto run_prefill_and_decode1 = [&](uint64_t req_id, const std::vector<int32_t>& prompt,
                                        const MediaSpanDesc* media, int32_t delta_for_decode,
                                        bool publish_key_a) -> std::vector<float> {
-        EXPECT_EQ(backend->on_slot_allocated(0U, req_id, stream), WARP_OK);
+        EXPECT_EQ(rec_hooks->on_slot_allocated(0U, req_id, stream), WARP_OK);
         if (media != nullptr) {
             VisionMetrics vm{};
             EXPECT_EQ(backend->encode_request_media(req_id, std::span(media, 1U), vm, stream),
@@ -728,8 +731,9 @@ TEST(Qwen4_35bRunnerGpuTest, HybridPrefixCacheCrossImageAndDirtySlotRedControls)
             backend->release_request_media(req_id);
         }
         if (publish_key_a) {
-            EXPECT_EQ(backend->on_prefix_publish_snapshot(0U, key_a, 56, expected_delta_a, stream),
-                      WARP_OK);
+            EXPECT_EQ(
+                rec_hooks->on_prefix_publish_snapshot(0U, key_a, 56, expected_delta_a, stream),
+                WARP_OK);
         }
 
         const int32_t dec_pos = decode_mrope_position(56, delta_for_decode);
@@ -776,10 +780,10 @@ TEST(Qwen4_35bRunnerGpuTest, HybridPrefixCacheCrossImageAndDirtySlotRedControls)
 
     const std::vector<float> logits_a_clean =
         run_prefill_and_decode1(101ULL, prompt_a, &span_a, expected_delta_a, /*publish=*/true);
-    ASSERT_TRUE(backend->has_prefix_snapshot(key_a));
+    ASSERT_TRUE(rec_hooks->has_prefix_snapshot(key_a));
 
     // Negative red control 1: identical-grid different-pixel image NEVER cross-hits!
-    EXPECT_FALSE(backend->has_prefix_snapshot(key_a_prime));
+    EXPECT_FALSE(rec_hooks->has_prefix_snapshot(key_a_prime));
 
     // 2. Dirty slot 0 with unrelated Request B using slot 1's physical KV blocks mapped to slot 0.
     for (int l = 0; l < kv.num_layers; ++l) {
@@ -797,9 +801,9 @@ TEST(Qwen4_35bRunnerGpuTest, HybridPrefixCacheCrossImageAndDirtySlotRedControls)
     //    Request A's hybrid 3-plane snapshot on copy_stream (verifying WAW event ordering).
     kv.host_tables = tables_a;
     kv.upload_tables(stream);
-    ASSERT_EQ(backend->on_slot_allocated(0U, 104ULL, stream), WARP_OK);
+    ASSERT_EQ(rec_hooks->on_slot_allocated(0U, 104ULL, stream), WARP_OK);
     int32_t restored_delta = 0;
-    ASSERT_EQ(backend->on_prefix_hit_restore(0U, key_a, 56, restored_delta, stream), WARP_OK);
+    ASSERT_EQ(rec_hooks->on_prefix_hit_restore(0U, key_a, 56, restored_delta, stream), WARP_OK);
     EXPECT_EQ(restored_delta, expected_delta_a);
 
     const int32_t dec_pos = decode_mrope_position(56, restored_delta);
@@ -854,9 +858,9 @@ TEST(Qwen4_35bRunnerGpuTest, HybridPrefixCacheCrossImageAndDirtySlotRedControls)
     //    (on_weights_parked() clears the cache, so an unguarded index lookup would return
     //    WARP_ERR_NOT_FOUND instead of WARP_ERR_BUSY).
     backend->on_weights_parked();
-    EXPECT_FALSE(backend->has_prefix_snapshot(key_a));
+    EXPECT_FALSE(rec_hooks->has_prefix_snapshot(key_a));
     int32_t parked_delta = -99;
-    EXPECT_EQ(backend->on_prefix_hit_restore(0U, key_a, 56, parked_delta, stream), WARP_ERR_BUSY);
+    EXPECT_EQ(rec_hooks->on_prefix_hit_restore(0U, key_a, 56, parked_delta, stream), WARP_ERR_BUSY);
     EXPECT_EQ(parked_delta, 0);
 
     kv.free_all();
@@ -899,8 +903,10 @@ TEST(Qwen4_35bRunnerGpuTest, TransactionalCommitSuffixAndFfTokens) {
         }
         const std::array<int32_t, 3U> seq_toks{3001, 3002, 3003};
 
+        auto* const rec_hooks = backend->recurrent_prefix_hooks();
+        ASSERT_NE(rec_hooks, nullptr);
         auto prefill_slot = [&](int slot, uint64_t req_id) {
-            ASSERT_EQ(backend->on_slot_allocated(static_cast<size_t>(slot), req_id, stream),
+            ASSERT_EQ(rec_hooks->on_slot_allocated(static_cast<size_t>(slot), req_id, stream),
                       WARP_OK);
             std::vector<int32_t> pos(32);
             std::vector<int32_t> r2s(32, slot);
@@ -1158,10 +1164,10 @@ TEST(Qwen4_35bRunnerGpuTest, ReconfigureParkUnparkAndNegativeControls) {
     // 4. Live reconfigure: max_batch 2 -> 3 -> 2 (GdnStatePool + PLE/QSA slot resize).
     cur.max_batch = 3;
     ASSERT_EQ(engine->reconfigure(cur, 0U, 128U), WARP_OK);
-    EXPECT_EQ(engine->available_slots(), 3U);
+    EXPECT_EQ(engine->availability().available_slots, 3U);
     cur.max_batch = 2;
     ASSERT_EQ(engine->reconfigure(cur, 0U, 128U), WARP_OK);
-    EXPECT_EQ(engine->available_slots(), 2U);
+    EXPECT_EQ(engine->availability().available_slots, 2U);
 
     // 5. Park -> verify vram_gdn_bytes == 0 & vram_moe_bytes == 0 -> Unpark -> clean inference.
     ASSERT_EQ(engine->on_before_park(), WARP_OK);

@@ -2733,14 +2733,17 @@ TEST(C99EngineHostTest, FailedParkDuringReconfigRollsBackAndPreservesKvCapacity)
             };
         }
 
-        std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override {
+        scheduler::EngineAvailability availability() const noexcept override {
             if (track_->report_zero_avail_blocks.load(std::memory_order_acquire)) {
-                return {0U, 0U};
+                return scheduler::EngineAvailability{};
             }
             constexpr uint32_t kBlocksPerPage =
                 static_cast<uint32_t>(kVmmPageBytes / kKvSubBlock64KiB);
-            return {static_cast<uint32_t>(swa_pages_) * kBlocksPerPage,
-                    static_cast<uint32_t>(global_pages_) * kBlocksPerPage};
+            return scheduler::EngineAvailability{
+                .available_slots = 1U,
+                .available_swa_kv_blocks = static_cast<uint32_t>(swa_pages_) * kBlocksPerPage,
+                .available_global_kv_blocks = static_cast<uint32_t>(global_pages_) * kBlocksPerPage,
+            };
         }
 
       private:
@@ -3245,7 +3248,9 @@ class MockMoeSpecFacade final : public scheduler::PipeAEngineFacade {
         };
     }
 
-    MoeArena* moe_arena() noexcept override { return moe_arena_.get(); }
+    scheduler::EngineArenaHandles arena_handles() noexcept override {
+        return scheduler::EngineArenaHandles{.moe_arena = moe_arena_.get()};
+    }
     warp_speculative_mode_t active_speculative_mode() const noexcept override { return spec_mode_; }
 
   private:
@@ -3842,7 +3847,7 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
                 return WARP_ERR_UNSUPPORTED;
             }
         }
-        if (has_active_prefill()) {
+        if (availability().has_active_prefill) {
             counters_->score_ran_during_active_prefill.store(true);
         }
         counters_->score_forced_calls.fetch_add(1ULL);
@@ -3905,10 +3910,14 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
                 },
         };
     }
-    bool has_active_prefill() const noexcept override {
-        return std::ranges::any_of(slots_, [](const Slot& s) noexcept {
-            return !s.prefill_done && s.prefill_chunks_done > 0;
-        });
+    scheduler::EngineAvailability availability() const noexcept override {
+        return scheduler::EngineAvailability{
+            .has_active_prefill = std::ranges::any_of(slots_,
+                                                      [](const Slot& s) noexcept {
+                                                          return !s.prefill_done &&
+                                                                 s.prefill_chunks_done > 0;
+                                                      }),
+        };
     }
 
   private:
@@ -6891,7 +6900,7 @@ TEST(C99EngineHostTest, ScoreForcedDefersWhenAvailableSlotsZeroAndRunsOnRelease)
         }
         warp_status_t score_forced_chunks(const scheduler::ForcedScoreRequest& req,
                                           const scheduler::ScoreChunkCallback& on_chunk) override {
-            if (available_slots() == 0U) {
+            if (availability().available_slots == 0U) {
                 state_->score_ran_with_zero_slots.store(true, std::memory_order_release);
             }
             state_->score_calls.fetch_add(1ULL, std::memory_order_relaxed);
@@ -6906,8 +6915,10 @@ TEST(C99EngineHostTest, ScoreForcedDefersWhenAvailableSlotsZeroAndRunsOnRelease)
         }
         const scheduler::EngineModelInfo& model_info() const override { return info_; }
         const sampling::ReasoningDialect& dialect() const override { return dialect_; }
-        uint32_t available_slots() const noexcept override {
-            return active_id_.has_value() ? 0U : 1U;
+        scheduler::EngineAvailability availability() const noexcept override {
+            return scheduler::EngineAvailability{
+                .available_slots = active_id_.has_value() ? 0U : 1U,
+            };
         }
 
       private:

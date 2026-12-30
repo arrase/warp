@@ -628,7 +628,7 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
 
     // 2) HYBRID_ELASTIC decode (M = 1) at 70% hot in EagerOvlE2 + Fused, --repeat 2 bit-exact.
     EngineMetrics m_before_70{};
-    pair.backend->fill_moe_metrics(m_before_70);
+    pair.backend->fill_backend_metrics(m_before_70);
 
     ForcedScoreResult res_dec70_r1{};
     ForcedScoreResult res_dec70_r2{};
@@ -654,7 +654,7 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
     EXPECT_EQ(res_dec70_r1.argmax_ids, res_dec70_r2.argmax_ids);
 
     EngineMetrics m_after_70{};
-    pair.backend->fill_moe_metrics(m_after_70);
+    pair.backend->fill_backend_metrics(m_after_70);
     const uint64_t cold_70_delta =
         (m_after_70.moe.cold_experts_total - m_before_70.moe.cold_experts_total) / 2ULL;
     EXPECT_GT(cold_70_delta, 0ULL);
@@ -748,11 +748,11 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
     EXPECT_EQ(np_gpu.argmax_ids, np_gpu_40.argmax_ids);
 
     EngineMetrics m_before_40{};
-    pair.backend->fill_moe_metrics(m_before_40);
+    pair.backend->fill_backend_metrics(m_before_40);
     ForcedScoreResult res_dec40{};
     ASSERT_EQ(pair.engine->score_forced(dec_req_logits, res_dec40), WARP_OK);
     EngineMetrics m_after_40{};
-    pair.backend->fill_moe_metrics(m_after_40);
+    pair.backend->fill_backend_metrics(m_after_40);
     const uint64_t cold_40_delta =
         m_after_40.moe.cold_experts_total - m_before_40.moe.cold_experts_total;
     EXPECT_GT(cold_40_delta, cold_70_delta);
@@ -1007,9 +1007,10 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
     ASSERT_NE(pair.backend, nullptr);
 
     // 2) Verify >= 0.35 GiB retractable VA_MoE tail and zero VA_MoE in weight_arenas().
-    ASSERT_NE(pair.backend->moe_arena(), nullptr);
-    EXPECT_GE(pair.backend->moe_arena()->reclaimable_pages(), kMinRetractablePages);
-    const VmmDevicePtr moe_va = pair.backend->moe_arena()->virtual_arena().base_va();
+    auto* const moe_arena = pair.backend->arena_handles().moe_arena;
+    ASSERT_NE(moe_arena, nullptr);
+    EXPECT_GE(moe_arena->reclaimable_pages(), kMinRetractablePages);
+    const VmmDevicePtr moe_va = moe_arena->virtual_arena().base_va();
     for (VirtualArena* a : pair.engine->weight_arenas()) {
         ASSERT_NE(a, nullptr);
         EXPECT_NE(a->base_va(), moe_va);
@@ -1092,17 +1093,17 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
     SchedulerConfig cfg40 = opts.scheduler;
     cfg40.moe_max_pages = kMoePages40Pct;
     ASSERT_EQ(pair.engine->reconfigure(cfg40, swa_max, glob_max), WARP_OK);
-    EXPECT_EQ(pair.backend->moe_arena()->stats().mapped_pages, kMoePages40Pct);
-    EXPECT_GE(pair.backend->moe_arena()->reclaimable_pages(), kMinRetractablePages);
+    EXPECT_EQ(moe_arena->stats().mapped_pages, kMoePages40Pct);
+    EXPECT_GE(moe_arena->reclaimable_pages(), kMinRetractablePages);
     EXPECT_LT(pair.backend->memory_stats().vram_moe_bytes, moe_bytes_70);
 
     SchedulerConfig cfg60 = opts.scheduler;
     cfg60.moe_max_pages = kMoePages60Pct;
     ASSERT_EQ(pair.engine->reconfigure(cfg60, swa_max, glob_max), WARP_OK);
-    EXPECT_EQ(pair.backend->moe_arena()->stats().mapped_pages, kMoePages60Pct);
-    EXPECT_GE(pair.backend->moe_arena()->reclaimable_pages(), kMinRetractablePages);
+    EXPECT_EQ(moe_arena->stats().mapped_pages, kMoePages60Pct);
+    EXPECT_GE(moe_arena->reclaimable_pages(), kMinRetractablePages);
     EXPECT_EQ(pair.backend->memory_stats().moe_hot_experts,
-              static_cast<uint32_t>(pair.backend->moe_arena()->stats().slot_capacity));
+              static_cast<uint32_t>(moe_arena->stats().slot_capacity));
     EXPECT_GT(pair.backend->memory_stats().vram_moe_bytes,
               static_cast<uint64_t>(kMoePages40Pct) * kVmmPageBytes);
 
@@ -1279,7 +1280,7 @@ TEST(Gemma4_26bRunnerGpuTest, HybridEagerDecodeThroughputAndDeterminism) {
         }
 
         EngineMetrics m0{};
-        pair.backend->fill_moe_metrics(m0);
+        pair.backend->fill_backend_metrics(m0);
         const auto t0 = std::chrono::steady_clock::now();
         int timed_steps = 0;
         int timed_tokens = 0;
@@ -1299,7 +1300,7 @@ TEST(Gemma4_26bRunnerGpuTest, HybridEagerDecodeThroughputAndDeterminism) {
         }
         const auto t1 = std::chrono::steady_clock::now();
         EngineMetrics m1{};
-        pair.backend->fill_moe_metrics(m1);
+        pair.backend->fill_backend_metrics(m1);
 
         ASSERT_GT(timed_steps, 0);
         EXPECT_GT(timed_tokens, 0);
@@ -1333,7 +1334,8 @@ TEST(Gemma4_26bRunnerGpuTest, HybridEagerDecodeThroughputAndDeterminism) {
     // Fixed-residency EagerOvlE2 decode determinism (--repeat 2 bit-exact with zero promotions).
     ASSERT_EQ(cudaStreamSynchronize(pair.backend->weights().moe().copy_stream), cudaSuccess);
     ASSERT_EQ(pair.backend->on_slots_committed({}, runtime->compute_stream()), WARP_OK);
-    const std::vector<int32_t> slot_table_before = pair.backend->moe_arena()->snapshot_slot_table();
+    const std::vector<int32_t> slot_table_before =
+        pair.backend->arena_handles().moe_arena->snapshot_slot_table();
     ForcedScoreResult r1{};
     ForcedScoreResult r2{};
     const ForcedScoreRequest dec_req{
@@ -1345,7 +1347,7 @@ TEST(Gemma4_26bRunnerGpuTest, HybridEagerDecodeThroughputAndDeterminism) {
     };
     ASSERT_EQ(pair.engine->score_forced(dec_req, r1), WARP_OK);
     ASSERT_EQ(pair.engine->score_forced(dec_req, r2), WARP_OK);
-    EXPECT_EQ(pair.backend->moe_arena()->snapshot_slot_table(), slot_table_before);
+    EXPECT_EQ(pair.backend->arena_handles().moe_arena->snapshot_slot_table(), slot_table_before);
     expect_logprobs_bit_equal(r1.target_logprobs, r2.target_logprobs,
                               "fixed-residency-eager-decode-repeat-2");
     EXPECT_EQ(r1.argmax_ids, r2.argmax_ids);

@@ -1,3 +1,4 @@
+mod common;
 pub mod gemma4;
 pub mod qwen4;
 pub mod utf8;

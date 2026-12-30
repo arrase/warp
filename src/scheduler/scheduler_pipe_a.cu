@@ -244,13 +244,15 @@ template <typename T>
         }
     }
     if (attn_geom.has_recurrent_state) {
-        PipeAModelBackend* const raw_be = &backend;
-        out.snapshot_ops.has_snapshot = [raw_be](PrefixHash key) noexcept {
-            return raw_be->has_prefix_snapshot(key);
-        };
-        out.snapshot_ops.on_evicted = [raw_be](PrefixHash key) noexcept {
-            raw_be->on_prefix_snapshot_evicted(key);
-        };
+        if (RecurrentPrefixHooks* const hooks = backend.recurrent_prefix_hooks();
+            hooks != nullptr) {
+            out.snapshot_ops.has_snapshot = [hooks](PrefixHash key) noexcept {
+                return hooks->has_prefix_snapshot(key);
+            };
+            out.snapshot_ops.on_evicted = [hooks](PrefixHash key) noexcept {
+                hooks->on_prefix_snapshot_evicted(key);
+            };
+        }
     }
     return out;
 }
@@ -279,11 +281,11 @@ template <typename T>
 
 class BackendSlotGuard {
   public:
-    BackendSlotGuard(PipeAModelBackend& backend, size_t slot_idx, uint64_t request_id) noexcept
-        : backend_(backend), slot_idx_(slot_idx), request_id_(request_id) {}
+    BackendSlotGuard(RecurrentPrefixHooks* hooks, size_t slot_idx, uint64_t request_id) noexcept
+        : hooks_(hooks), slot_idx_(slot_idx), request_id_(request_id) {}
     ~BackendSlotGuard() noexcept {
-        if (allocated_) {
-            backend_.on_slot_released(slot_idx_, request_id_);
+        if (allocated_ && hooks_ != nullptr) {
+            hooks_->on_slot_released(slot_idx_, request_id_);
         }
     }
 
@@ -293,7 +295,7 @@ class BackendSlotGuard {
     void mark_allocated() noexcept { allocated_ = true; }
 
   private:
-    PipeAModelBackend& backend_;
+    RecurrentPrefixHooks* hooks_ = nullptr;
     size_t slot_idx_ = 0U;
     uint64_t request_id_ = 0ULL;
     bool allocated_ = false;
@@ -606,7 +608,10 @@ SchedulerPipeA::~SchedulerPipeA() noexcept {
                 rt.has_backend_media = false;
             }
             if (rt.backend_slot_allocated) {
-                backend_->on_slot_released(i, rt.request_id);
+                if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks();
+                    hooks != nullptr) {
+                    hooks->on_slot_released(i, rt.request_id);
+                }
                 rt.backend_slot_allocated = false;
             }
         }
@@ -1453,7 +1458,10 @@ void SchedulerPipeA::clear_slot_runtime(size_t slot_idx) noexcept {
             backend_->release_request_media(slot_rt_[slot_idx].request_id);
         }
         if (slot_rt_[slot_idx].backend_slot_allocated && backend_) {
-            backend_->on_slot_released(slot_idx, slot_rt_[slot_idx].request_id);
+            if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks();
+                hooks != nullptr) {
+                hooks->on_slot_released(slot_idx, slot_rt_[slot_idx].request_id);
+            }
         }
         slot_rt_[slot_idx] = SlotRuntime{};
     }
@@ -2043,12 +2051,15 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
     const VisionCapabilities vis_caps = backend_->media_info().capabilities.vision;
 
     const bool has_recurrent = backend_->attn_geometry().has_recurrent_state;
+    RecurrentPrefixHooks* const rec_hooks = backend_->recurrent_prefix_hooks();
     if (!rt.backend_slot_allocated) {
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
-        if (const warp_status_t st =
-                backend_->on_slot_allocated(plan.slot_idx, slot.request_id, stream_);
-            st != WARP_OK) {
-            return st;
+        if (rec_hooks != nullptr) {
+            const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+            if (const warp_status_t st =
+                    rec_hooks->on_slot_allocated(plan.slot_idx, slot.request_id, stream_);
+                st != WARP_OK) {
+                return st;
+            }
         }
         rt.backend_slot_allocated = true;
     }
@@ -2057,18 +2068,20 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         slot.kv_state.matched_prefix_hash.has_value()) {
         int32_t restored_delta = 0;
         warp_status_t restore_st = WARP_OK;
-        {
+        if (rec_hooks != nullptr) {
             const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
             restore_st =
-                backend_->on_prefix_hit_restore(plan.slot_idx, *slot.kv_state.matched_prefix_hash,
-                                                slot.prefix_hit_tokens, restored_delta, stream_);
+                rec_hooks->on_prefix_hit_restore(plan.slot_idx, *slot.kv_state.matched_prefix_hash,
+                                                 slot.prefix_hit_tokens, restored_delta, stream_);
             if (restore_st != WARP_OK) {
                 (void)cudaStreamSynchronize(stream_);
             }
         }
         if (restore_st != WARP_OK) {
             if (rt.backend_slot_allocated) {
-                backend_->on_slot_released(plan.slot_idx, slot.request_id);
+                if (rec_hooks != nullptr) {
+                    rec_hooks->on_slot_released(plan.slot_idx, slot.request_id);
+                }
                 rt.backend_slot_allocated = false;
             }
             return restore_st;
@@ -2256,8 +2269,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             .request_id = plan.request_id,
             .bidir_spans = chunk_bidir_spans,
             .layer_range = {},
-            .d_positions_3d = nullptr,
-            .mrope_position_delta = chunk_in_mrope_delta,
+            .mrope = {.d_positions_3d = nullptr, .position_delta = chunk_in_mrope_delta},
             .mutate_state = true,
         };
 
@@ -2338,17 +2350,19 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             pub.published_tokens != plan.kv_len_after) {
             return WARP_OK;
         }
-        const int32_t pub_delta = compute_mrope_delta_for_prefix(
-            spans, vis_caps, saved_hit_tokens, saved_hit_mrope_delta, pub.published_tokens);
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
-        const warp_status_t snap_st = backend_->on_prefix_publish_snapshot(
-            plan.slot_idx, pub.hash, pub.published_tokens, pub_delta, stream_);
-        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
-        if (snap_st != WARP_OK) {
-            return snap_st;
-        }
-        if (sync_err != cudaSuccess) {
-            return cuda_to_warp(sync_err);
+        if (rec_hooks != nullptr) {
+            const int32_t pub_delta = compute_mrope_delta_for_prefix(
+                spans, vis_caps, saved_hit_tokens, saved_hit_mrope_delta, pub.published_tokens);
+            const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+            const warp_status_t snap_st = rec_hooks->on_prefix_publish_snapshot(
+                plan.slot_idx, pub.hash, pub.published_tokens, pub_delta, stream_);
+            const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+            if (snap_st != WARP_OK) {
+                return snap_st;
+            }
+            if (sync_err != cudaSuccess) {
+                return cuda_to_warp(sync_err);
+            }
         }
         rt.last_published_prefix_tokens = pub.published_tokens;
         return WARP_OK;
@@ -2911,7 +2925,8 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
 
     const warp_status_t commit_st = backend_->on_slots_committed(commits, stream_);
     warp_status_t snap_st = WARP_OK;
-    if (commit_st == WARP_OK && published_prefixes.size() == slot_count) {
+    if (RecurrentPrefixHooks* const rec_hooks = backend_->recurrent_prefix_hooks();
+        commit_st == WARP_OK && rec_hooks != nullptr && published_prefixes.size() == slot_count) {
         const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         for (size_t s = 0U; s < slot_count; ++s) {
             const size_t slot_idx = plan.slot_indices[s];
@@ -2919,7 +2934,7 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
             if (pub.valid &&
                 pub.published_tokens > slot_rt_[slot_idx].last_published_prefix_tokens &&
                 pub.published_tokens == slot_kv_after[s]) {
-                snap_st = backend_->on_prefix_publish_snapshot(
+                snap_st = rec_hooks->on_prefix_publish_snapshot(
                     slot_idx, pub.hash, pub.published_tokens, slot_mrope_deltas[s], stream_);
                 const cudaError_t sync_err = cudaStreamSynchronize(stream_);
                 if (snap_st != WARP_OK) {
@@ -3914,7 +3929,8 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
 
     const warp_status_t be_commit_st = backend_->on_slots_committed(commits, stream_);
     warp_status_t snap_st = WARP_OK;
-    if (be_commit_st == WARP_OK) {
+    if (RecurrentPrefixHooks* const rec_hooks = backend_->recurrent_prefix_hooks();
+        be_commit_st == WARP_OK && rec_hooks != nullptr) {
         const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         for (size_t s = 0U; s < slot_count; ++s) {
             const DecodeSlotSlice& sl = plan.slot_slices[s];
@@ -3922,7 +3938,7 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             if (pub.valid &&
                 pub.published_tokens > slot_rt_[sl.slot_idx].last_published_prefix_tokens &&
                 pub.published_tokens == commit_results[s].kv_len_after) {
-                snap_st = backend_->on_prefix_publish_snapshot(
+                snap_st = rec_hooks->on_prefix_publish_snapshot(
                     sl.slot_idx, pub.hash, pub.published_tokens, slot_mrope_deltas[s], stream_);
                 const cudaError_t sync_err = cudaStreamSynchronize(stream_);
                 if (snap_st != WARP_OK) {
@@ -4148,7 +4164,9 @@ warp_status_t SchedulerPipeA::clear_cache() {
         (void)cudaStreamSynchronize(stream_);
     }
     core_.clear_cache();
-    backend_->clear_cache();
+    if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks(); hooks != nullptr) {
+        hooks->clear_cache();
+    }
     validate_ns_count_ = 0U;
     validate_ns_head_ = 0U;
     (void)backend_->runtime_refs().reservoir->trim_free_pool(0U);
@@ -4230,29 +4248,32 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
     }
 
     const uint64_t score_req_id = req.request_id;
-    BackendSlotGuard backend_slot_guard(*backend_, score_slot_idx, score_req_id);
+    RecurrentPrefixHooks* const rec_hooks = backend_->recurrent_prefix_hooks();
+    BackendSlotGuard backend_slot_guard(rec_hooks, score_slot_idx, score_req_id);
     int32_t score_hit_mrope_delta = 0;
     int last_published_tokens = hit_tokens;
     {
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
-        if (const warp_status_t st =
-                backend_->on_slot_allocated(score_slot_idx, score_req_id, stream_);
-            st != WARP_OK) {
-            return st;
-        }
-        backend_slot_guard.mark_allocated();
-        if (hit_tokens > 0 && seq_kv.matched_prefix_hash.has_value()) {
+        if (rec_hooks != nullptr) {
+            const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
             if (const warp_status_t st =
-                    backend_->on_prefix_hit_restore(score_slot_idx, *seq_kv.matched_prefix_hash,
-                                                    hit_tokens, score_hit_mrope_delta, stream_);
+                    rec_hooks->on_slot_allocated(score_slot_idx, score_req_id, stream_);
                 st != WARP_OK) {
-                (void)cudaStreamSynchronize(stream_);
                 return st;
             }
-            if (!has_recurrent) {
-                score_hit_mrope_delta =
-                    compute_mrope_delta_for_prefix(req.media_spans, vis_caps, 0, 0, hit_tokens);
+            backend_slot_guard.mark_allocated();
+            if (hit_tokens > 0 && seq_kv.matched_prefix_hash.has_value()) {
+                if (const warp_status_t st = rec_hooks->on_prefix_hit_restore(
+                        score_slot_idx, *seq_kv.matched_prefix_hash, hit_tokens,
+                        score_hit_mrope_delta, stream_);
+                    st != WARP_OK) {
+                    (void)cudaStreamSynchronize(stream_);
+                    return st;
+                }
             }
+        }
+        if (hit_tokens > 0 && seq_kv.matched_prefix_hash.has_value() && !has_recurrent) {
+            score_hit_mrope_delta =
+                compute_mrope_delta_for_prefix(req.media_spans, vis_caps, 0, 0, hit_tokens);
         }
     }
     bool has_backend_media = false;
@@ -4484,19 +4505,21 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                 }
                 if (pub.valid && pub.published_tokens > last_published_tokens &&
                     pub.published_tokens == (pos + 1)) {
-                    const int32_t pub_delta =
-                        compute_mrope_delta_for_prefix(req.media_spans, vis_caps, hit_tokens,
-                                                       score_hit_mrope_delta, pub.published_tokens);
-                    const auto exec_guard =
-                        backend_->runtime_refs().quiescer->acquire_execution_guard();
-                    const warp_status_t st = backend_->on_prefix_publish_snapshot(
-                        score_slot_idx, pub.hash, pub.published_tokens, pub_delta, stream_);
-                    const cudaError_t sync_err = cudaStreamSynchronize(stream_);
-                    if (st != WARP_OK) {
-                        return st;
-                    }
-                    if (sync_err != cudaSuccess) {
-                        return cuda_to_warp(sync_err);
+                    if (rec_hooks != nullptr) {
+                        const int32_t pub_delta = compute_mrope_delta_for_prefix(
+                            req.media_spans, vis_caps, hit_tokens, score_hit_mrope_delta,
+                            pub.published_tokens);
+                        const auto exec_guard =
+                            backend_->runtime_refs().quiescer->acquire_execution_guard();
+                        const warp_status_t st = rec_hooks->on_prefix_publish_snapshot(
+                            score_slot_idx, pub.hash, pub.published_tokens, pub_delta, stream_);
+                        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+                        if (st != WARP_OK) {
+                            return st;
+                        }
+                        if (sync_err != cudaSuccess) {
+                            return cuda_to_warp(sync_err);
+                        }
                     }
                     last_published_tokens = pub.published_tokens;
                 }
@@ -4573,8 +4596,7 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                     .request_id = score_req_id,
                     .bidir_spans = chunk_bidir_spans,
                     .layer_range = {},
-                    .d_positions_3d = nullptr,
-                    .mrope_position_delta = chunk_in_mrope_delta,
+                    .mrope = {.d_positions_3d = nullptr, .position_delta = chunk_in_mrope_delta},
                     .mutate_state = true,
                 };
 
@@ -4707,19 +4729,21 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                 }
                 if (pub.valid && pub.published_tokens > last_published_tokens &&
                     pub.published_tokens == kv_len_after) {
-                    const int32_t pub_delta =
-                        compute_mrope_delta_for_prefix(req.media_spans, vis_caps, hit_tokens,
-                                                       score_hit_mrope_delta, pub.published_tokens);
-                    const auto exec_guard =
-                        backend_->runtime_refs().quiescer->acquire_execution_guard();
-                    const warp_status_t st = backend_->on_prefix_publish_snapshot(
-                        score_slot_idx, pub.hash, pub.published_tokens, pub_delta, stream_);
-                    const cudaError_t sync_err = cudaStreamSynchronize(stream_);
-                    if (st != WARP_OK) {
-                        return st;
-                    }
-                    if (sync_err != cudaSuccess) {
-                        return cuda_to_warp(sync_err);
+                    if (rec_hooks != nullptr) {
+                        const int32_t pub_delta = compute_mrope_delta_for_prefix(
+                            req.media_spans, vis_caps, hit_tokens, score_hit_mrope_delta,
+                            pub.published_tokens);
+                        const auto exec_guard =
+                            backend_->runtime_refs().quiescer->acquire_execution_guard();
+                        const warp_status_t st = rec_hooks->on_prefix_publish_snapshot(
+                            score_slot_idx, pub.hash, pub.published_tokens, pub_delta, stream_);
+                        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+                        if (st != WARP_OK) {
+                            return st;
+                        }
+                        if (sync_err != cudaSuccess) {
+                            return cuda_to_warp(sync_err);
+                        }
                     }
                     last_published_tokens = pub.published_tokens;
                 }
@@ -4767,8 +4791,7 @@ EngineMetrics SchedulerPipeA::metrics() const {
     m.spec.verify_steps_total = sp.verify_steps;
     m.spec.suffix_hits_total = sp.suffix_hits;
     m.spec.drafter_time_us = sp.drafter_time_us;
-    backend_->fill_moe_metrics(m);
-    backend_->fill_gdn_cache_metrics(m);
+    backend_->fill_backend_metrics(m);
     m.vision = vision_metrics_;
     return m;
 }
@@ -4837,7 +4860,10 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         }
         if (!effective.enable_prefix_cache) {
             prefix_cache_.clear();
-            backend_->clear_cache();
+            if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks();
+                hooks != nullptr) {
+                hooks->clear_cache();
+            }
         } else if (swa_mapped_pages > new_swa_max_pages ||
                    global_mapped_pages > new_global_max_pages) {
             (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
@@ -4867,7 +4893,10 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         invalidate_graphs();
         if (kv_codec_changed || !effective.enable_prefix_cache) {
             prefix_cache_.clear();
-            backend_->clear_cache();
+            if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks();
+                hooks != nullptr) {
+                hooks->clear_cache();
+            }
         } else if (swa_mapped_pages > new_swa_max_pages ||
                    global_mapped_pages > new_global_max_pages) {
             (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
@@ -4976,7 +5005,10 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
     release_spec_resources();
     if (chunk_changed || kv_codec_changed || !effective.enable_prefix_cache) {
         prefix_cache_.clear();
-        backend_->clear_cache();
+        if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks();
+            hooks != nullptr) {
+            hooks->clear_cache();
+        }
     } else if (swa_mapped_pages > new_swa_max_pages || global_mapped_pages > new_global_max_pages) {
         (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
     }
@@ -5029,7 +5061,9 @@ warp_status_t SchedulerPipeA::on_before_park() {
     invalidate_graphs();
     release_spec_resources();
     core_.clear_cache();
-    backend_->clear_cache();
+    if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks(); hooks != nullptr) {
+        hooks->clear_cache();
+    }
     const BackendRuntimeRefs rt = backend_->runtime_refs();
     const size_t swa_mapped = (rt.swa_kv_arena != nullptr) ? rt.swa_kv_arena->mapped_pages() : 0U;
     const size_t global_mapped =
@@ -5134,20 +5168,28 @@ EngineMemorySnapshot SchedulerPipeA::memory_snapshot() const noexcept {
     };
 }
 
-std::pair<uint32_t, uint32_t> SchedulerPipeA::available_kv_blocks() const noexcept {
-    return core_.available_kv_blocks();
+EngineAvailability SchedulerPipeA::availability() const noexcept {
+    const auto [swa_blocks, global_blocks] = core_.available_kv_blocks();
+    const auto slot_count = static_cast<size_t>(std::max(1, core_.config().max_batch));
+    bool active_prefill = std::ranges::any_of(
+        slot_rt_, [](const SlotRuntime& rt) noexcept { return rt.has_backend_media; });
+    for (size_t i = 0U; !active_prefill && i < slot_count; ++i) {
+        const RequestSlot& slot = core_.slot(i);
+        if (slot.phase == SlotPhase::Prefilling && slot.prefilled_tokens > 0 &&
+            std::cmp_less(slot.prefilled_tokens, slot.prompt_span().size())) {
+            active_prefill = true;
+        }
+    }
+    return EngineAvailability{
+        .available_slots = core_.available_slots(),
+        .available_swa_kv_blocks = swa_blocks,
+        .available_global_kv_blocks = global_blocks,
+        .has_active_prefill = active_prefill,
+    };
 }
 
-uint32_t SchedulerPipeA::available_slots() const noexcept {
-    return core_.available_slots();
-}
-
-warp::MoeArena* SchedulerPipeA::moe_arena() noexcept {
-    return backend_->moe_arena();
-}
-
-warp::gdn::GdnStatePool* SchedulerPipeA::gdn_state_pool() noexcept {
-    return backend_->gdn_state_pool();
+EngineArenaHandles SchedulerPipeA::arena_handles() noexcept {
+    return backend_->arena_handles();
 }
 
 size_t SchedulerPipeA::restore_borrowed_moe_pages(size_t max_pages) {
@@ -5169,19 +5211,6 @@ warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept
         return has_ready_drafter ? WARP_SPECULATIVE_ENABLED : WARP_SPECULATIVE_SUFFIX_ONLY;
     }
     return mode;
-}
-
-bool SchedulerPipeA::has_active_prefill() const noexcept {
-    const auto slot_count = static_cast<size_t>(std::max(1, core_.config().max_batch));
-    for (size_t i = 0U; i < slot_count; ++i) {
-        const RequestSlot& slot = core_.slot(i);
-        if (slot.phase == SlotPhase::Prefilling && slot.prefilled_tokens > 0 &&
-            std::cmp_less(slot.prefilled_tokens, slot.prompt_span().size())) {
-            return true;
-        }
-    }
-    return std::ranges::any_of(slot_rt_,
-                               [](const SlotRuntime& rt) noexcept { return rt.has_backend_media; });
 }
 
 } // namespace warp::scheduler

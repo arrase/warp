@@ -1236,8 +1236,8 @@ void apply_l2_speculative_mode(L2BenchRuntime& rt, const BenchCliOptions& option
 
     warp_model_config_t cfg{};
     cfg.struct_size = sizeof(warp_model_config_t);
-    cfg.flags =
-        options.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    cfg.flags = options.l2_policy.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD
+                                                    : WARP_MODEL_FLAG_NONE;
     cfg.model_id = rt.model_info.model_id;
     cfg.model_path = nullptr;
     cfg.max_batch = max_batch;
@@ -3132,9 +3132,9 @@ BenchResult run_pplx_l2_bench(const BenchCliOptions& options,
     if (is_enabled("ram_parking")) {
         run_pplx_ram_parking_case(rt, result.cases);
     }
-    if (!options.coexist_file_path.empty() && is_enabled("coexist_12b_pplx")) {
-        run_pplx_coexist_case(rt, options.coexist_file_path, options.tied_bf16_lm_head,
-                              result.cases);
+    if (!options.l2_policy.coexist_file_path.empty() && is_enabled("coexist_12b_pplx")) {
+        run_pplx_coexist_case(rt, options.l2_policy.coexist_file_path,
+                              options.l2_policy.tied_bf16_lm_head, result.cases);
     }
 
     finalize_result_telemetry(result);
@@ -3782,7 +3782,7 @@ BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
     warp_engine_options_t engine_opts{};
     engine_opts.struct_size = sizeof(warp_engine_options_t);
     engine_opts.device_index = options.device_index;
-    if (!options.coexist_file_path.empty() && ctx.probe_res.green_ctx_enabled != 0U) {
+    if (!options.l2_policy.coexist_file_path.empty() && ctx.probe_res.green_ctx_enabled != 0U) {
         engine_opts.flags = WARP_ENGINE_FLAG_ENABLE_GREEN_CTX;
     }
     engine_opts.preprobed_result = &ctx.probe_res;
@@ -3909,9 +3909,9 @@ BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
         run_embg2_multimodal_case(rt, "l2_embed_trimodal_e2e_ms", "embed_trimodal_latency", spec,
                                   kEmbg2AudioMel30s, result.cases);
     }
-    if (!options.coexist_file_path.empty() && is_enabled("coexist_p0_ultra_b1_s32")) {
-        run_embg2_coexist_case(rt, options.coexist_file_path, options.tied_bf16_lm_head,
-                               result.cases);
+    if (!options.l2_policy.coexist_file_path.empty() && is_enabled("coexist_p0_ultra_b1_s32")) {
+        run_embg2_coexist_case(rt, options.l2_policy.coexist_file_path,
+                               options.l2_policy.tied_bf16_lm_head, result.cases);
     }
 
     const warp_engine_metrics_t final_m = query_metrics(engine.get());
@@ -4189,7 +4189,7 @@ void reconfigure_qwen4_c_abi(L2BenchRuntime& rt, const BenchCliOptions& options,
     cfg.kv_codec = static_cast<uint32_t>(kv_codec);
     cfg.speculative = static_cast<uint32_t>(speculative);
     cfg.vision_mode = static_cast<uint32_t>(vision_mode);
-    cfg.ple_placement = static_cast<uint32_t>(options.ple_placement);
+    cfg.ple_placement = static_cast<uint32_t>(options.l2_policy.ple_placement);
     cfg.moe_vram_budget_bytes = options.moe_vram_budget_bytes;
     check_status(warp_model_load(rt.engine, &cfg, nullptr), "warp_model_load(qwen4 reconfig)");
 
@@ -4275,8 +4275,9 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
     const uint32_t load_max_context = (want_ctx32k || want_vis65k)
                                           ? static_cast<uint32_t>(kL2MaxContextTokens)
                                           : kL2HotReconfigBaseCtx;
-    const warp_kv_codec_t base_kv_codec =
-        (options.kv_codec != WARP_KV_CODEC_AUTO) ? options.kv_codec : WARP_KV_CODEC_INT8;
+    const warp_kv_codec_t base_kv_codec = (options.l2_policy.kv_codec != WARP_KV_CODEC_AUTO)
+                                              ? options.l2_policy.kv_codec
+                                              : WARP_KV_CODEC_INT8;
     const warp_vision_mode_t load_vision_mode =
         (want_vis4k || want_vis65k) ? WARP_VISION_MODE_AUTO : WARP_VISION_MODE_DISABLED;
 
@@ -4293,7 +4294,7 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
     model_cfg.kv_codec = static_cast<uint32_t>(base_kv_codec);
     model_cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED);
     model_cfg.vision_mode = static_cast<uint32_t>(load_vision_mode);
-    model_cfg.ple_placement = static_cast<uint32_t>(options.ple_placement);
+    model_cfg.ple_placement = static_cast<uint32_t>(options.l2_policy.ple_placement);
     model_cfg.moe_vram_budget_bytes = options.moe_vram_budget_bytes;
     check_status(warp_model_load(engine.get(), &model_cfg, nullptr), "warp_model_load(qwen4)");
 
@@ -4430,7 +4431,7 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     }
     const std::vector<std::string>& selected_cases = *filter_res.value;
     if (options.model_id == "pplx-decider:4b") {
-        if (options.coexist_file_path.empty() &&
+        if (options.l2_policy.coexist_file_path.empty() &&
             std::ranges::find(selected_cases, "coexist_12b_pplx") != selected_cases.end()) {
             throw std::invalid_argument(
                 "--cases 'coexist_12b_pplx' requires --coexist-file <path.warp>");
@@ -4438,7 +4439,7 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         return run_pplx_l2_bench(options, selected_cases);
     }
     if (is_embg2) {
-        if (options.coexist_file_path.empty() &&
+        if (options.l2_policy.coexist_file_path.empty() &&
             std::ranges::find(selected_cases, "coexist_p0_ultra_b1_s32") != selected_cases.end()) {
             throw std::invalid_argument(
                 "--cases 'coexist_p0_ultra_b1_s32' requires --coexist-file <path.warp>");
@@ -4446,13 +4447,13 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         return run_l2_embeddinggemma2(options, selected_cases);
     }
     if (options.model_id == "qwen4:35b-a3b") {
-        if (!options.coexist_file_path.empty()) {
+        if (!options.l2_policy.coexist_file_path.empty()) {
             throw std::invalid_argument(
                 "--coexist-file is only accepted for --model pplx-decider:4b or embeddinggemma-2");
         }
         return run_l2_qwen4(options, selected_cases);
     }
-    if (!options.coexist_file_path.empty()) {
+    if (!options.l2_policy.coexist_file_path.empty()) {
         throw std::invalid_argument(
             "--coexist-file is only accepted for --model pplx-decider:4b or embeddinggemma-2");
     }
@@ -4541,8 +4542,8 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     // Always start with speculative=DISABLED so drafter/mtp uses 0 B VRAM during non-MTP cases.
     warp_model_config_t model_cfg{};
     model_cfg.struct_size = sizeof(warp_model_config_t);
-    model_cfg.flags =
-        options.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    model_cfg.flags = options.l2_policy.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD
+                                                          : WARP_MODEL_FLAG_NONE;
     model_cfg.model_id = options.model_id.c_str();
     model_cfg.model_path = options.file_path.c_str();
     model_cfg.max_batch = load_max_batch;
@@ -4636,7 +4637,7 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
             }
         }
         if (is_enabled("hot_reconfig")) {
-            run_hot_reconfig_case(rt, options.tied_bf16_lm_head, result.cases);
+            run_hot_reconfig_case(rt, options.l2_policy.tied_bf16_lm_head, result.cases);
         }
 
         const bool has_trimodal = (rt.model_info.has_vision != 0U && rt.model_info.has_audio != 0U);

@@ -394,6 +394,29 @@ struct SchedulerCoreOps {
         return WARP_OK;
     }
 
+    [[nodiscard]] static int snap_chunk_len_for_recurrent_snapshot(const SchedulerCore& core,
+                                                                   const RequestSlot& slot,
+                                                                   int q_offset,
+                                                                   int chunk_len) noexcept {
+        if (!core.config_.enable_prefix_cache ||
+            !core.prefix_cache_.config().require_recurrent_snapshot) {
+            return chunk_len;
+        }
+        const int align = core.prefix_cache_.align_tokens();
+        if (align <= 0) {
+            return chunk_len;
+        }
+        const int chunk_end = q_offset + chunk_len;
+        const int snapped_end = (chunk_end / align) * align;
+        if (snapped_end <= q_offset || snapped_end >= chunk_end) {
+            return chunk_len;
+        }
+        const int snapped_len =
+            align_prefill_chunk_for_media_spans(q_offset, snapped_end - q_offset, slot.media.spans,
+                                                core.prefix_cache_.config().vision_is_causal);
+        return (snapped_len == snapped_end - q_offset) ? snapped_len : chunk_len;
+    }
+
     [[nodiscard]] static std::optional<warp_status_t>
     try_plan_prefill_slot(SchedulerCore& core, size_t slot_idx, std::vector<DeferredSlot>& deferred,
                           StepPlan& out_plan) {
@@ -408,21 +431,7 @@ struct SchedulerCoreOps {
         if (chunk_len <= 0) {
             return WARP_ERR_INVALID_ARG;
         }
-        if (core.config_.enable_prefix_cache &&
-            core.prefix_cache_.config().require_recurrent_snapshot) {
-            if (const int align = core.prefix_cache_.align_tokens(); align > 0) {
-                const int chunk_end = q_offset + chunk_len;
-                const int snapped_end = (chunk_end / align) * align;
-                if (snapped_end > q_offset && snapped_end < chunk_end) {
-                    const int snapped_len = align_prefill_chunk_for_media_spans(
-                        q_offset, snapped_end - q_offset, slot.media.spans,
-                        core.prefix_cache_.config().vision_is_causal);
-                    if (snapped_len == snapped_end - q_offset) {
-                        chunk_len = snapped_len;
-                    }
-                }
-            }
-        }
+        chunk_len = snap_chunk_len_for_recurrent_snapshot(core, slot, q_offset, chunk_len);
 
         warp_status_t st =
             core.prefix_cache_.allocate_blocks_for_range(slot.kv_state, q_offset, chunk_len);

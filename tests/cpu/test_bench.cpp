@@ -1473,7 +1473,7 @@ TEST(BenchCliTest, ParsesL2EngineFlagsAndDefaults) {
     EXPECT_EQ(minimal.options.file_path, "/tmp/gemma4.warp");
     EXPECT_EQ(minimal.options.warmup, kDefaultL2Warmup);
     EXPECT_EQ(minimal.options.iters, kDefaultL2Iters);
-    EXPECT_FALSE(minimal.options.tied_bf16_lm_head);
+    EXPECT_FALSE(minimal.options.l2_policy.tied_bf16_lm_head);
     EXPECT_TRUE(minimal.options.case_filter.empty());
 
     const std::vector<std::string_view> full_args{
@@ -1504,7 +1504,7 @@ TEST(BenchCliTest, ParsesL2EngineFlagsAndDefaults) {
     EXPECT_EQ(full.options.model_id, "gemma4:12b-it-qat");
     EXPECT_EQ(full.options.file_path, "/tmp/gemma4.warp");
     EXPECT_EQ(full.options.device_index, 1);
-    EXPECT_TRUE(full.options.tied_bf16_lm_head);
+    EXPECT_TRUE(full.options.l2_policy.tied_bf16_lm_head);
     EXPECT_EQ(full.options.case_filter, "tg512_b1,pp4096,pp4096_cached");
     EXPECT_EQ(full.options.output_path, "/tmp/l2.json");
     EXPECT_EQ(full.options.warmup, 1);
@@ -1818,7 +1818,7 @@ TEST(BenchCliTest, ParsesL2PplxDeciderFlagsCoexistFileAndCaseFilters) {
     EXPECT_EQ(minimal.options.suite, "engine");
     EXPECT_EQ(minimal.options.model_id, "pplx-decider:4b");
     EXPECT_EQ(minimal.options.file_path, "/tmp/pplx.warp");
-    EXPECT_TRUE(minimal.options.coexist_file_path.empty());
+    EXPECT_TRUE(minimal.options.l2_policy.coexist_file_path.empty());
     EXPECT_EQ(minimal.options.warmup, kDefaultL2Warmup);
     EXPECT_EQ(minimal.options.iters, kDefaultL2Iters);
 
@@ -1835,7 +1835,7 @@ TEST(BenchCliTest, ParsesL2PplxDeciderFlagsCoexistFileAndCaseFilters) {
     const auto full = parse_bench_cli_args(full_args);
     ASSERT_TRUE(full.ok()) << full.error;
     EXPECT_EQ(full.options.model_id, "pplx-decider:4b");
-    EXPECT_EQ(full.options.coexist_file_path, "/tmp/gemma4.warp");
+    EXPECT_EQ(full.options.l2_policy.coexist_file_path, "/tmp/gemma4.warp");
     EXPECT_EQ(full.options.case_filter, "ram_parking,classify_short_m32,coexist_12b_pplx");
 
     const std::vector<std::vector<std::string_view>> invalid_pplx_cases{
@@ -2190,7 +2190,7 @@ TEST(BenchCliTest, ParsesL2EmbeddingGemma2FlagsCoexistFileAndCaseFilters) {
         };
         const auto coexist = parse_bench_cli_args(coexist_args);
         ASSERT_TRUE(coexist.ok()) << coexist.error;
-        EXPECT_EQ(coexist.options.coexist_file_path, "/tmp/gemma4_12b.warp");
+        EXPECT_EQ(coexist.options.l2_policy.coexist_file_path, "/tmp/gemma4_12b.warp");
 
         const auto subset = parse_l2_case_filter(
             "embed_trimodal_e2e,embed_text_b1_s32,embed_audio_30s,embed_text_b1_s32", model);

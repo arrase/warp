@@ -634,41 +634,14 @@ class DrafterOverlayBackend final : public PipeAModelBackend {
                                                    cudaStream_t stream) noexcept override {
         return inner_->on_slots_committed(commits, stream);
     }
-    [[nodiscard]] warp_status_t on_slot_allocated(size_t slot_idx, uint64_t request_id,
-                                                  cudaStream_t stream) noexcept override {
-        return inner_->on_slot_allocated(slot_idx, request_id, stream);
+    [[nodiscard]] RecurrentPrefixHooks* recurrent_prefix_hooks() noexcept override {
+        return inner_->recurrent_prefix_hooks();
     }
-    void on_slot_released(size_t slot_idx, uint64_t request_id) noexcept override {
-        inner_->on_slot_released(slot_idx, request_id);
+    [[nodiscard]] EngineArenaHandles arena_handles() noexcept override {
+        return inner_->arena_handles();
     }
-    [[nodiscard]] warp_status_t on_prefix_hit_restore(size_t slot_idx, PrefixHash key,
-                                                      int hit_tokens, int32_t& out_mrope_delta,
-                                                      cudaStream_t stream) noexcept override {
-        return inner_->on_prefix_hit_restore(slot_idx, key, hit_tokens, out_mrope_delta, stream);
-    }
-    [[nodiscard]] warp_status_t on_prefix_publish_snapshot(size_t slot_idx, PrefixHash key,
-                                                           int published_tokens,
-                                                           int32_t mrope_delta,
-                                                           cudaStream_t stream) noexcept override {
-        return inner_->on_prefix_publish_snapshot(slot_idx, key, published_tokens, mrope_delta,
-                                                  stream);
-    }
-    [[nodiscard]] bool has_prefix_snapshot(PrefixHash key) const noexcept override {
-        return inner_->has_prefix_snapshot(key);
-    }
-    void on_prefix_snapshot_evicted(PrefixHash key) noexcept override {
-        inner_->on_prefix_snapshot_evicted(key);
-    }
-    void clear_cache() noexcept override { inner_->clear_cache(); }
-    void fill_gdn_cache_metrics(EngineMetrics& out) const noexcept override {
-        inner_->fill_gdn_cache_metrics(out);
-    }
-    [[nodiscard]] warp::gdn::GdnStatePool* gdn_state_pool() noexcept override {
-        return inner_->gdn_state_pool();
-    }
-    [[nodiscard]] warp::MoeArena* moe_arena() noexcept override { return inner_->moe_arena(); }
-    void fill_moe_metrics(EngineMetrics& out) const noexcept override {
-        inner_->fill_moe_metrics(out);
+    void fill_backend_metrics(EngineMetrics& out) const noexcept override {
+        inner_->fill_backend_metrics(out);
     }
 
   private:
@@ -1902,7 +1875,7 @@ TEST(SpeculativeE2eGpu, Gemma4_26bHybridElastic70PctSpeculativeE2e) {
     TestEngineBundle bundle = create_26b_spec_engine(*runtime, cfg);
     ASSERT_NE(bundle.scheduler, nullptr);
     const EngineMemorySnapshot mem_snap = bundle.facade->memory_snapshot();
-    EXPECT_NE(bundle.facade->moe_arena(), nullptr);
+    EXPECT_NE(bundle.facade->arena_handles().moe_arena, nullptr);
     EXPECT_GT(mem_snap.vram_moe_bytes, 0ULL);
     EXPECT_GT(mem_snap.moe_hot_experts, 0U);
     EXPECT_EQ(mem_snap.moe_total_experts, 30U * 128U);

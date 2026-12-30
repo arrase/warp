@@ -281,7 +281,7 @@ pub(crate) fn lark_string_literal(s: &str) -> String {
     out
 }
 
-pub(crate) fn json_schema_pattern_to_lark_regex(pattern: &str) -> Option<String> {
+fn json_schema_pattern_to_lark_regex(pattern: &str) -> Option<String> {
     let branches = split_top_level_alternation(pattern);
     let converted: Vec<String> = branches
         .into_iter()
@@ -437,4 +437,213 @@ pub(crate) fn parse_optional_usize(
     usize::try_from(n)
         .map(Some)
         .map_err(|_| TokenizerError::BadRequest(format!("'{key}' exceeds platform integer range")))
+}
+
+#[derive(Default)]
+pub(crate) struct LarkGrammarWriter {
+    rules: Vec<(String, String)>,
+    terminals: Vec<(String, String)>,
+    next_id: usize,
+}
+
+impl LarkGrammarWriter {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn alloc_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub(crate) fn push_rule(&mut self, name: String, rhs: String) {
+        self.rules.push((name, rhs));
+    }
+
+    pub(crate) fn push_terminal(&mut self, name: String, rhs: String) {
+        self.terminals.push((name, rhs));
+    }
+
+    pub(crate) fn finish_tool_calls(
+        mut self,
+        call_rules: &[String],
+        parallel_tool_calls: bool,
+    ) -> String {
+        let start_rhs = if call_rules.len() == 1 {
+            if parallel_tool_calls {
+                format!("{}+", call_rules[0])
+            } else {
+                call_rules[0].clone()
+            }
+        } else {
+            self.push_rule("tool_call".to_owned(), call_rules.join(" | "));
+            if parallel_tool_calls {
+                "tool_call+".to_owned()
+            } else {
+                "tool_call".to_owned()
+            }
+        };
+        self.finish(start_rhs)
+    }
+
+    fn finish(self, start_rhs: String) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "start: {start_rhs}");
+        for (name, rhs) in self.rules {
+            let _ = writeln!(out, "{name}: {rhs}");
+        }
+        for (name, rhs) in self.terminals {
+            let _ = writeln!(out, "{name}: {rhs}");
+        }
+        out
+    }
+}
+
+pub(crate) type ToolParamsObject<'a> = (
+    &'a serde_json::Value,
+    &'a serde_json::Map<String, serde_json::Value>,
+);
+
+pub(crate) fn validate_tool_parameters_object(
+    tool: &ToolDefinition,
+) -> Result<Option<ToolParamsObject<'_>>, TokenizerError> {
+    let Some(params) = &tool.function.parameters else {
+        return Ok(None);
+    };
+    if params.is_null() {
+        return Ok(None);
+    }
+    let obj = params.as_object().ok_or_else(|| {
+        TokenizerError::BadRequest(format!(
+            "tool '{}' parameters must be a JSON Schema object",
+            tool.function.name
+        ))
+    })?;
+    if obj.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ty) = obj.get("type")
+        && ty.as_str() != Some("object")
+    {
+        return Err(TokenizerError::BadRequest(format!(
+            "tool '{}' parameters root type must be 'object'",
+            tool.function.name
+        )));
+    }
+    Ok(Some((params, obj)))
+}
+
+pub(crate) fn parse_object_properties(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, TokenizerError> {
+    match obj.get("properties") {
+        Some(serde_json::Value::Object(map)) => Ok(Some(map)),
+        Some(serde_json::Value::Null) | None => Ok(None),
+        Some(_) => Err(TokenizerError::BadRequest(
+            "'properties' must be a JSON object".into(),
+        )),
+    }
+}
+
+pub(crate) fn parse_required_keys(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(HashSet<&str>, Vec<&str>), TokenizerError> {
+    let mut required_set = HashSet::new();
+    let mut required_order = Vec::new();
+    let Some(req_val) = obj.get("required") else {
+        return Ok((required_set, required_order));
+    };
+    let arr = req_val.as_array().ok_or_else(|| {
+        TokenizerError::BadRequest("'required' must be an array of strings".into())
+    })?;
+    for item in arr {
+        let name = item.as_str().ok_or_else(|| {
+            TokenizerError::BadRequest("'required' entries must be strings".into())
+        })?;
+        if required_set.insert(name) {
+            required_order.push(name);
+        }
+    }
+    Ok((required_set, required_order))
+}
+
+pub(crate) fn collect_object_keys_in_order<'a>(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    props_map: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    required_order: &[&'a str],
+) -> Result<Vec<&'a str>, TokenizerError> {
+    let forbid_extra = matches!(
+        obj.get("additionalProperties"),
+        Some(serde_json::Value::Bool(false))
+    );
+    let mut keys: Vec<&'a str> = Vec::new();
+    if let Some(props) = props_map {
+        keys.extend(props.keys().map(String::as_str));
+    }
+    for &req_key in required_order {
+        if props_map.is_none_or(|m| !m.contains_key(req_key)) {
+            if forbid_extra {
+                return Err(TokenizerError::BadRequest(format!(
+                    "required property '{req_key}' is missing from properties while additionalProperties=false"
+                )));
+            }
+            keys.push(req_key);
+        }
+    }
+    Ok(keys)
+}
+
+pub(crate) enum StringLarkConstraint {
+    EmptyOnly,
+    Regexes {
+        pat_rx: Option<String>,
+        len_rx: Option<String>,
+    },
+}
+
+pub(crate) fn parse_string_lark_constraint(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<StringLarkConstraint, TokenizerError> {
+    let min_len = parse_optional_usize(obj, "minLength")?;
+    let max_len = parse_optional_usize(obj, "maxLength")?;
+    if let (Some(lo), Some(hi)) = (min_len, max_len)
+        && lo > hi
+    {
+        return Err(TokenizerError::BadRequest(format!(
+            "minLength ({lo}) exceeds maxLength ({hi})"
+        )));
+    }
+
+    let pattern = obj
+        .get("pattern")
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| TokenizerError::BadRequest("'pattern' must be a string".into()))
+        })
+        .transpose()?;
+
+    let len_rx = match (min_len, max_len) {
+        (None | Some(0), None) => None,
+        (Some(lo), None) => Some(format!("/(?s:.){{{lo},}}/")),
+        (None, Some(hi)) => Some(format!("/(?s:.){{0,{hi}}}/")),
+        (Some(lo), Some(hi)) => Some(format!("/(?s:.){{{lo},{hi}}}/")),
+    };
+
+    let pat_rx = match pattern {
+        None => None,
+        Some(pat) => match json_schema_pattern_to_lark_regex(pat) {
+            None => {
+                if min_len.is_some_and(|lo| lo > 0) {
+                    return Err(TokenizerError::BadRequest(
+                        "pattern matches only empty string while minLength > 0".into(),
+                    ));
+                }
+                return Ok(StringLarkConstraint::EmptyOnly);
+            }
+            Some(rx) => Some(rx),
+        },
+    };
+
+    Ok(StringLarkConstraint::Regexes { pat_rx, len_rx })
 }

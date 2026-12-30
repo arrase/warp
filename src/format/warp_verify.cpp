@@ -2,6 +2,7 @@
 
 #include "format_internal.hpp"
 #include "json_parse.hpp"
+#include "warp/json_parse_helpers.hpp"
 #include "warp/moe_layout.hpp"
 #include "warp/ple/ple_types.hpp"
 #include "warp/warp_convert.hpp"
@@ -1069,25 +1070,36 @@ bool verify_meta_vision_config_scalars(const nlohmann::json& vc, std::vector<std
     return dims_ok && std_ok && fused_ok;
 }
 
-[[nodiscard]] bool is_positive_perfect_square_u64(uint64_t n) noexcept {
-    if (n == 0ULL) {
-        return false;
-    }
-    uint64_t lo = 1ULL;
-    uint64_t hi = std::min<uint64_t>(n, 4294967295ULL);
-    while (lo <= hi) {
-        const uint64_t mid = lo + ((hi - lo) / 2ULL);
-        const uint64_t sq = mid * mid;
-        if (sq == n) {
-            return true;
-        }
-        if (sq < n) {
-            lo = mid + 1ULL;
+bool verify_meta_qwen_vit_edge_bounds(const nlohmann::json& vc, std::vector<std::string>& errors) {
+    uint64_t shortest_edge = 0ULL;
+    uint64_t longest_edge = 0ULL;
+    bool has_short = false;
+    bool has_long = false;
+    bool ok = true;
+    if (const auto it = vc.find("shortest_edge"); it != vc.end() && !it->is_null()) {
+        if (!parse_u64(*it, shortest_edge) || shortest_edge == 0ULL) {
+            errors.emplace_back(
+                "meta section vision_config.shortest_edge must be a positive integer");
+            ok = false;
         } else {
-            hi = mid - 1ULL;
+            has_short = true;
         }
     }
-    return false;
+    if (const auto it = vc.find("longest_edge"); it != vc.end() && !it->is_null()) {
+        if (!parse_u64(*it, longest_edge) || longest_edge == 0ULL) {
+            errors.emplace_back(
+                "meta section vision_config.longest_edge must be a positive integer");
+            ok = false;
+        } else {
+            has_long = true;
+        }
+    }
+    if (has_short && has_long && shortest_edge > longest_edge) {
+        errors.emplace_back(
+            "meta section vision_config.shortest_edge must be <= vision_config.longest_edge");
+        ok = false;
+    }
+    return ok;
 }
 
 bool verify_meta_qwen_vit_scalars(const nlohmann::json& vc, std::vector<std::string>& errors) {
@@ -1127,31 +1139,7 @@ bool verify_meta_qwen_vit_scalars(const nlohmann::json& vc, std::vector<std::str
             "meta section vision_config.rope_theta must be a finite positive number");
         ok = false;
     }
-    uint64_t shortest_edge = 0ULL;
-    uint64_t longest_edge = 0ULL;
-    bool has_short = false;
-    bool has_long = false;
-    if (const auto it = vc.find("shortest_edge"); it != vc.end() && !it->is_null()) {
-        if (!parse_u64(*it, shortest_edge) || shortest_edge == 0ULL) {
-            errors.emplace_back(
-                "meta section vision_config.shortest_edge must be a positive integer");
-            ok = false;
-        } else {
-            has_short = true;
-        }
-    }
-    if (const auto it = vc.find("longest_edge"); it != vc.end() && !it->is_null()) {
-        if (!parse_u64(*it, longest_edge) || longest_edge == 0ULL) {
-            errors.emplace_back(
-                "meta section vision_config.longest_edge must be a positive integer");
-            ok = false;
-        } else {
-            has_long = true;
-        }
-    }
-    if (has_short && has_long && shortest_edge > longest_edge) {
-        errors.emplace_back(
-            "meta section vision_config.shortest_edge must be <= vision_config.longest_edge");
+    if (!verify_meta_qwen_vit_edge_bounds(vc, errors)) {
         ok = false;
     }
     for (const std::string_view key :
@@ -1177,15 +1165,15 @@ bool verify_meta_qwen_vit_scalars(const nlohmann::json& vc, std::vector<std::str
     (void)parse_u64(vc.at("head_dim"), head_dim);
     (void)parse_u64(vc.at("num_position_embeddings"), num_pos_emb);
     (void)parse_u64(vc.at("encoder_borrow_pages"), borrow_pages);
-    uint64_t expected_hidden = 0ULL;
-    if (!checked_mul_u64(num_heads, head_dim, expected_hidden) || expected_hidden != hidden_size ||
-        (head_dim % 4ULL) != 0ULL) {
+    if (uint64_t expected_hidden = 0ULL; !checked_mul_u64(num_heads, head_dim, expected_hidden) ||
+                                         expected_hidden != hidden_size ||
+                                         (head_dim % 4ULL) != 0ULL) {
         errors.emplace_back(
             "meta section vision_config requires num_heads * head_dim == hidden_size and "
             "head_dim % 4 == 0");
         return false;
     }
-    if (!is_positive_perfect_square_u64(num_pos_emb)) {
+    if (!json_helpers::is_positive_perfect_square(num_pos_emb)) {
         errors.push_back(std::format(
             "meta section vision_config.num_position_embeddings ({}) must be a positive perfect "
             "square",
@@ -1337,8 +1325,7 @@ void verify_meta_vision(const nlohmann::json& doc, uint32_t arch_id,
         vision_arch = va_it->get<std::string>();
     }
 
-    const bool is_qwen4 = (arch_id == static_cast<uint32_t>(WarpArchId::QWEN4EXP));
-    if (is_qwen4) {
+    if (const bool is_qwen4 = (arch_id == static_cast<uint32_t>(WarpArchId::QWEN4EXP)); is_qwen4) {
         if (vision_arch != "qwen_vit") {
             errors.push_back(std::format(
                 "meta section vision_config.vision_arch '{}' must be 'qwen_vit' for arch '{}'",
@@ -2119,6 +2106,30 @@ void verify_drafter_mtp_section(std::span<const SectionEntry> active_sections,
     }
 }
 
+void verify_qwen_vit_tensor_in_slab(const WarpTensorIndex& index, std::string_view name,
+                                    uint64_t range_lo, uint64_t range_hi,
+                                    std::span<const uint64_t> expected_shape,
+                                    std::vector<std::string>& errors) {
+    const WarpTensorDesc* desc = index.find(name);
+    if (desc == nullptr || desc->section != kSectionVision) {
+        errors.push_back(std::format("vision section is missing required tensor '{}'", name));
+        return;
+    }
+    if (desc->data_offset < range_lo || desc->data_offset > range_hi ||
+        desc->data_size > range_hi - desc->data_offset) {
+        errors.push_back(std::format(
+            "vision tensor '{}' (offset {}, size {}) lies outside expected slab [{}, {})", name,
+            desc->data_offset, desc->data_size, range_lo, range_hi));
+    }
+    if (!desc->fused_slices.empty()) {
+        errors.push_back(std::format("vision tensor '{}' must not have fused_slices", desc->name));
+    }
+    if (!std::ranges::equal(desc->shape, expected_shape)) {
+        errors.push_back(std::format(
+            "vision tensor '{}' shape does not match qwen_vit vision_config", desc->name));
+    }
+}
+
 void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const VerifiedVisionMeta& vm,
                                       size_t actual_tensor_count,
                                       std::vector<std::string>& errors) {
@@ -2131,29 +2142,6 @@ void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const Verifi
         errors.emplace_back("meta section vision_config qwen_vit derived dimensions overflow");
         return;
     }
-
-    auto require_tensor = [&](std::string_view name, uint64_t range_lo, uint64_t range_hi,
-                              std::span<const uint64_t> expected_shape) {
-        const WarpTensorDesc* desc = index.find(name);
-        if (desc == nullptr || desc->section != kSectionVision) {
-            errors.push_back(std::format("vision section is missing required tensor '{}'", name));
-            return;
-        }
-        if (desc->data_offset < range_lo || desc->data_offset > range_hi ||
-            desc->data_size > range_hi - desc->data_offset) {
-            errors.push_back(std::format(
-                "vision tensor '{}' (offset {}, size {}) lies outside expected slab [{}, {})", name,
-                desc->data_offset, desc->data_size, range_lo, range_hi));
-        }
-        if (!desc->fused_slices.empty()) {
-            errors.push_back(
-                std::format("vision tensor '{}' must not have fused_slices", desc->name));
-        }
-        if (!std::ranges::equal(desc->shape, expected_shape)) {
-            errors.push_back(std::format(
-                "vision tensor '{}' shape does not match qwen_vit vision_config", desc->name));
-        }
-    };
 
     const std::array<uint64_t, 5> patch_w_shape{
         vm.hidden_size, vm.in_channels, vm.temporal_patch_size, vm.patch_size, vm.patch_size,
@@ -2168,7 +2156,7 @@ void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const Verifi
         },
     };
     for (const auto& [name, shape] : kNonLayerSpecs) {
-        require_tensor(name, 0ULL, vm.non_layer_bytes, shape);
+        verify_qwen_vit_tensor_in_slab(index, name, 0ULL, vm.non_layer_bytes, shape, errors);
     }
 
     const std::array<uint64_t, 2> qkv_w{qkv_rows, vm.hidden_size};
@@ -2198,7 +2186,7 @@ void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const Verifi
         const uint64_t hi = lo + vm.layer_sizes[static_cast<size_t>(l)];
         const std::string p = std::format("model.visual.blocks.{}.", l);
         for (const auto& [suffix, shape] : kBlockSpecs) {
-            require_tensor(p + std::string(suffix), lo, hi, shape);
+            verify_qwen_vit_tensor_in_slab(index, p + std::string(suffix), lo, hi, shape, errors);
         }
     }
 
@@ -2218,7 +2206,7 @@ void verify_qwen_vit_required_tensors(const WarpTensorIndex& index, const Verifi
     };
     const uint64_t merger_hi = vm.merger_offset + vm.merger_bytes;
     for (const auto& [name, shape] : kMergerSpecs) {
-        require_tensor(name, vm.merger_offset, merger_hi, shape);
+        verify_qwen_vit_tensor_in_slab(index, name, vm.merger_offset, merger_hi, shape, errors);
     }
 
     const size_t expected_count = kNonLayerSpecs.size() +

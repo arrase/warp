@@ -113,6 +113,7 @@ _HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults 
 _HELP_REVISION_MANIFEST = "Revision identifier recorded in manifest.json."
 _HELP_RNG_SEED = "Deterministic RNG seed."
 _HELP_PROMPT_IDS = "Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt)."
+_HELP_TOKENS_FILE = "Path to a JSON integer array or comma/whitespace-separated token IDs file."
 _DEVICE_HELP = "Execution device ('auto', 'cpu', or 'cuda')."
 
 
@@ -158,7 +159,7 @@ def _add_capture_runner_eval_parser(
         "--tokens-file",
         type=Path,
         default=None,
-        help="Path to a JSON integer array or comma/whitespace-separated token IDs file.",
+        help=_HELP_TOKENS_FILE,
     )
     eval_cap.add_argument(
         "--min-tokens",
@@ -228,7 +229,7 @@ def _add_capture_mtp_trace_parser(
         "--tokens-file",
         type=Path,
         default=None,
-        help="Path to a JSON integer array or comma/whitespace-separated token IDs file.",
+        help=_HELP_TOKENS_FILE,
     )
     mtp_cap.add_argument(
         "--num-draft-steps",
@@ -494,7 +495,7 @@ def _add_qwen4_phase22_parsers(
         "--tokens-file",
         type=Path,
         default=None,
-        help="Path to a JSON integer array or comma/whitespace-separated token IDs file.",
+        help=_HELP_TOKENS_FILE,
     )
     cap_q4_eval.add_argument(
         "--min-tokens",

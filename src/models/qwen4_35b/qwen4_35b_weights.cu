@@ -319,13 +319,13 @@ make_qwen_vit_config(const Qwen4VisionMetaConfig& v) {
         .rope_theta = v.rope_theta,
         .ln_eps = v.ln_eps,
         .max_patches = v.max_patches(),
-        .non_layer_bytes = v.non_layer_bytes,
-        .max_layer_bytes = v.max_layer_bytes,
-        .merger_offset = v.merger_offset,
-        .merger_bytes = v.merger_bytes,
-        .layer_offsets = v.layer_offsets,
-        .layer_sizes = v.layer_sizes,
-        .encoder_borrow_pages = v.encoder_borrow_pages,
+        .non_layer_bytes = v.layout.non_layer_bytes,
+        .max_layer_bytes = v.layout.max_layer_bytes,
+        .merger_offset = v.layout.merger_offset,
+        .merger_bytes = v.layout.merger_bytes,
+        .layer_offsets = v.layout.layer_offsets,
+        .layer_sizes = v.layout.layer_sizes,
+        .encoder_borrow_pages = v.layout.encoder_borrow_pages,
     };
 }
 
@@ -372,8 +372,8 @@ build_qwen_vit_weight_source_layout(const WarpTensorIndex& index, const Qwen4Vis
 
     src.layers.resize(vcfg.num_layers);
     for (uint32_t l = 0U; l < vcfg.num_layers; ++l) {
-        const size_t base = static_cast<size_t>(vcfg.layer_offsets[l]);
-        const size_t sz = static_cast<size_t>(vcfg.layer_sizes[l]);
+        const size_t base = static_cast<size_t>(vcfg.layout.layer_offsets[l]);
+        const size_t sz = static_cast<size_t>(vcfg.layout.layer_sizes[l]);
         if ((base % encoders::qwen_vit::kQwenVisionAlignBytes) != 0U || base + sz > section_bytes) {
             return Result<encoders::qwen_vit::QwenViTWeightSource>::failure(
                 std::format("QwenViT layer {} blob out of bounds", l));
@@ -437,8 +437,8 @@ build_qwen_vit_weight_source_layout(const WarpTensorIndex& index, const Qwen4Vis
         }
     }
 
-    const size_t m_base = static_cast<size_t>(vcfg.merger_offset);
-    const size_t m_sz = static_cast<size_t>(vcfg.merger_bytes);
+    const size_t m_base = static_cast<size_t>(vcfg.layout.merger_offset);
+    const size_t m_sz = static_cast<size_t>(vcfg.layout.merger_bytes);
     if ((m_base % encoders::qwen_vit::kQwenVisionAlignBytes) != 0U ||
         m_base + m_sz > section_bytes) {
         return Result<encoders::qwen_vit::QwenViTWeightSource>::failure(
@@ -748,7 +748,7 @@ warp_status_t Qwen4_35bWeights::allocate_slot_state_buffers(int max_batch) {
         round_up_u64(static_cast<uint64_t>(max_slots) * meta_.qsa_tail_layout.bytes_per_slot_layer,
                      kScratchAlign));
     const size_t qsa_total_bytes =
-        qsa_layer_stride * static_cast<size_t>(meta_.config.num_qsa_layers);
+        qsa_layer_stride * static_cast<size_t>(meta_.config.schedule.num_qsa_layers);
     if (ple_conv_bytes == 0ULL || (has_spec && ple_stage_bytes == 0ULL) || qsa_total_bytes == 0U) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -868,18 +868,18 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
 
     const Qwen4_35bConfig& cfg = out->meta_.config;
     const MoeExpertBlobLayout& mlay = out->meta_.moe_blob_layout;
-    if (options.scheduler.max_context_tokens > cfg.max_position_embeddings) {
+    if (options.scheduler.max_context_tokens > cfg.vocab.max_position_embeddings) {
         return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(
             std::format("max_context_tokens ({}) exceeds max_position_embeddings ({})",
-                        options.scheduler.max_context_tokens, cfg.max_position_embeddings));
+                        options.scheduler.max_context_tokens, cfg.vocab.max_position_embeddings));
     }
     if (mlay.codec != WarpCodec::NVFP4_PLANES || mlay.activation != MoeActivation::SwiGlu ||
         mlay.router_policy != MoeRouterPolicy::SoftmaxTopK ||
-        mlay.num_layers != static_cast<uint32_t>(cfg.num_hidden_layers) ||
-        mlay.num_experts != static_cast<uint32_t>(cfg.num_experts) ||
-        mlay.top_k != static_cast<uint32_t>(cfg.num_experts_per_tok) ||
-        mlay.hidden_size != static_cast<uint32_t>(cfg.hidden_size) ||
-        mlay.intermediate_size != static_cast<uint32_t>(cfg.moe_intermediate_size) ||
+        mlay.num_layers != static_cast<uint32_t>(cfg.text.num_hidden_layers) ||
+        mlay.num_experts != static_cast<uint32_t>(cfg.moe.num_experts) ||
+        mlay.top_k != static_cast<uint32_t>(cfg.moe.num_experts_per_tok) ||
+        mlay.hidden_size != static_cast<uint32_t>(cfg.text.hidden_size) ||
+        mlay.intermediate_size != static_cast<uint32_t>(cfg.moe.moe_intermediate_size) ||
         mlay.blob_stride_bytes == 0ULL || (mlay.blob_stride_bytes % kWarpAlign4K) != 0ULL) {
         return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(
             "experts.layout geometry/codec mismatch against Qwen4-35B NVFP4_PLANES specification");
@@ -936,7 +936,7 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
     out->meta_.layer_tap_cfg = hc::LayerTapConfig{
         .tap_layers = {20U, 24U, 28U, 32U, 36U, 0U, 0U, 0U},
         .num_tap_layers = 5U,
-        .hidden_size = static_cast<uint32_t>(cfg.hidden_size),
+        .hidden_size = static_cast<uint32_t>(cfg.text.hidden_size),
         .prefill_lane_capacity = 2048U,
         .decode_lane_capacity = 64U,
     };
@@ -953,15 +953,15 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
     out->meta_.moe_cal = kernels::calibrate_moe_dispatch_from_roofline(
         sm_count, rt.prober_result().bf16_tflops, rt.prober_result().int8_tops);
     out->meta_.moe_geom = kernels::MoeLayerGeometry{
-        .hidden_size = cfg.hidden_size,
-        .intermediate_size = cfg.moe_intermediate_size,
-        .num_experts = cfg.num_experts,
-        .top_k = cfg.num_experts_per_tok,
+        .hidden_size = cfg.text.hidden_size,
+        .intermediate_size = cfg.moe.moe_intermediate_size,
+        .num_experts = cfg.moe.num_experts,
+        .top_k = cfg.moe.num_experts_per_tok,
         .codec = WarpCodec::NVFP4_PLANES,
         .activation = MoeActivation::SwiGlu,
         .router_policy = MoeRouterPolicy::SoftmaxTopK,
-        .norm_topk_prob = cfg.norm_topk_prob,
-        .router_rms_eps = cfg.rms_norm_eps,
+        .norm_topk_prob = cfg.moe.norm_topk_prob,
+        .router_rms_eps = cfg.text.rms_norm_eps,
     };
 
     // 1. Stream dense section into VirtualArena (~2.185 GiB).
@@ -993,20 +993,20 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
     const WarpTensorIndex& tensor_idx = *idx_res.value;
     const auto* dense_base = reinterpret_cast<const std::byte*>(out->arenas_.dense_arena.base_va());
     const uint64_t dense_bytes = dense_sec->size;
-    const auto hidden = static_cast<int64_t>(cfg.hidden_size);
-    const auto hc_hidden = static_cast<int64_t>(cfg.hc_count) * hidden;
-    const auto hc_lowrank = static_cast<int64_t>(cfg.hc_lowrank);
-    const auto vocab = static_cast<int64_t>(cfg.vocab_size);
+    const auto hidden = static_cast<int64_t>(cfg.text.hidden_size);
+    const auto hc_hidden = static_cast<int64_t>(cfg.text.hc_count) * hidden;
+    const auto hc_lowrank = static_cast<int64_t>(cfg.text.hc_lowrank);
+    const auto vocab = static_cast<int64_t>(cfg.vocab.vocab_size);
     const auto gdn_qkv_dim =
-        static_cast<int64_t>(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
-                             cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+        static_cast<int64_t>(2 * cfg.gdn.linear_num_key_heads * cfg.gdn.linear_key_head_dim +
+                             cfg.gdn.linear_num_value_heads * cfg.gdn.linear_value_head_dim);
     const auto gdn_v_dim =
-        static_cast<int64_t>(cfg.linear_num_value_heads * cfg.linear_value_head_dim);
-    const auto qsa_q_dim = static_cast<int64_t>(cfg.num_attention_heads * cfg.head_dim);
-    const auto qsa_kv_dim = static_cast<int64_t>(cfg.num_key_value_heads * cfg.head_dim);
-    const auto idx_qk_dim =
-        static_cast<int64_t>((cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim);
-    const auto shared_inter = static_cast<int64_t>(cfg.shared_expert_intermediate_size);
+        static_cast<int64_t>(cfg.gdn.linear_num_value_heads * cfg.gdn.linear_value_head_dim);
+    const auto qsa_q_dim = static_cast<int64_t>(cfg.text.num_attention_heads * cfg.text.head_dim);
+    const auto qsa_kv_dim = static_cast<int64_t>(cfg.text.num_key_value_heads * cfg.text.head_dim);
+    const auto idx_qk_dim = static_cast<int64_t>(
+        (cfg.qsa.indexer_n_heads + cfg.qsa.indexer_kv_heads) * cfg.qsa.indexer_head_dim);
+    const auto shared_inter = static_cast<int64_t>(cfg.moe.shared_expert_intermediate_size);
 
     Fp8ScaleTableBuilder fp8_scales;
     std::vector<PendingFp8Ref> pending_fp8;
@@ -1019,26 +1019,26 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
         size_t slot_idx = 0U;
     };
     std::vector<PendingGdnBf16Vec> pending_gdn_vecs;
-    pending_gdn_vecs.reserve(static_cast<size_t>(cfg.num_gdn_layers) * 2U);
+    pending_gdn_vecs.reserve(static_cast<size_t>(cfg.schedule.num_gdn_layers) * 2U);
 
-    out->tensors_.layers.resize(static_cast<size_t>(cfg.num_hidden_layers));
+    out->tensors_.layers.resize(static_cast<size_t>(cfg.text.num_hidden_layers));
     int ple_layer_idx = -1;
-    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+    for (int l = 0; l < cfg.text.num_hidden_layers; ++l) {
         Qwen4LayerWeights& lw = out->tensors_.layers[static_cast<size_t>(l)];
-        lw.is_qsa = cfg.is_qsa_layer[static_cast<size_t>(l)];
-        lw.gdn_idx = cfg.gdn_layer_index[static_cast<size_t>(l)];
-        lw.qsa_idx = cfg.qsa_layer_index[static_cast<size_t>(l)];
-        lw.is_ple = cfg.is_ple_layer[static_cast<size_t>(l)];
+        lw.is_qsa = cfg.schedule.is_qsa_layer[static_cast<size_t>(l)];
+        lw.gdn_idx = cfg.schedule.gdn_layer_index[static_cast<size_t>(l)];
+        lw.qsa_idx = cfg.schedule.qsa_layer_index[static_cast<size_t>(l)];
+        lw.is_ple = cfg.schedule.is_ple_layer[static_cast<size_t>(l)];
 
         const std::string pfx = std::format("model.language_model.layers.{}.", l);
         if (auto r = resolve_hc_weights(tensor_idx, pfx + "attn_hyper_connection.", dense_base,
-                                        dense_bytes, hc_hidden, hc_lowrank, cfg.hc_count, true,
+                                        dense_bytes, hc_hidden, hc_lowrank, cfg.text.hc_count, true,
                                         fp8_scales, pending_fp8, lw.attn_hc, active_weight_bytes);
             !r.ok()) {
             return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(std::move(r.error));
         }
         if (auto r = resolve_hc_weights(tensor_idx, pfx + "mlp_hyper_connection.", dense_base,
-                                        dense_bytes, hc_hidden, hc_lowrank, cfg.hc_count, true,
+                                        dense_bytes, hc_hidden, hc_lowrank, cfg.text.hc_count, true,
                                         fp8_scales, pending_fp8, lw.mlp_hc, active_weight_bytes);
             !r.ok()) {
             return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(std::move(r.error));
@@ -1065,14 +1065,15 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
                 return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(std::move(r.error));
             }
             const std::array<uint64_t, 2U> ab_shape{
-                static_cast<uint64_t>(cfg.linear_num_value_heads), static_cast<uint64_t>(hidden)};
+                static_cast<uint64_t>(cfg.gdn.linear_num_value_heads),
+                static_cast<uint64_t>(hidden)};
             const std::array<uint64_t, 3U> conv_shape{
                 static_cast<uint64_t>(gdn_qkv_dim), 1ULL,
-                static_cast<uint64_t>(cfg.linear_conv_kernel_dim)};
+                static_cast<uint64_t>(cfg.gdn.linear_conv_kernel_dim)};
             const std::array<uint64_t, 1U> vh_shape{
-                static_cast<uint64_t>(cfg.linear_num_value_heads)};
+                static_cast<uint64_t>(cfg.gdn.linear_num_value_heads)};
             const std::array<uint64_t, 1U> norm_shape{
-                static_cast<uint64_t>(cfg.linear_value_head_dim)};
+                static_cast<uint64_t>(cfg.gdn.linear_value_head_dim)};
 
             auto pa = resolve_tensor_typed(tensor_idx, lp + "in_proj_a.weight", "dense",
                                            WarpCodec::BF16, dense_base, dense_bytes, ab_shape);
@@ -1105,8 +1106,8 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
                 .slot_idx = pending_gdn_vecs.size(),
             });
             active_weight_bytes +=
-                (2ULL * static_cast<uint64_t>(cfg.linear_num_value_heads * hidden) +
-                 static_cast<uint64_t>(gdn_qkv_dim * cfg.linear_conv_kernel_dim)) *
+                (2ULL * static_cast<uint64_t>(cfg.gdn.linear_num_value_heads * hidden) +
+                 static_cast<uint64_t>(gdn_qkv_dim * cfg.gdn.linear_conv_kernel_dim)) *
                 sizeof(uint16_t);
         } else {
             const std::string sp = pfx + "self_attn.";
@@ -1140,8 +1141,9 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
                 !r.ok()) {
                 return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(std::move(r.error));
             }
-            const std::array<uint64_t, 1U> hd_shape{static_cast<uint64_t>(cfg.head_dim)};
-            const std::array<uint64_t, 1U> ihd_shape{static_cast<uint64_t>(cfg.indexer_head_dim)};
+            const std::array<uint64_t, 1U> hd_shape{static_cast<uint64_t>(cfg.text.head_dim)};
+            const std::array<uint64_t, 1U> ihd_shape{
+                static_cast<uint64_t>(cfg.qsa.indexer_head_dim)};
             auto qn = resolve_tensor_typed(tensor_idx, sp + "q_norm.weight", "dense",
                                            WarpCodec::BF16, dense_base, dense_bytes, hd_shape);
             auto kn = resolve_tensor_typed(tensor_idx, sp + "k_norm.weight", "dense",
@@ -1200,7 +1202,7 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
         }
 
         // MoE router + gated shared_expert
-        const std::array<uint64_t, 2U> gate_shape{static_cast<uint64_t>(cfg.num_experts),
+        const std::array<uint64_t, 2U> gate_shape{static_cast<uint64_t>(cfg.moe.num_experts),
                                                   static_cast<uint64_t>(hidden)};
         const std::array<uint64_t, 2U> sgate_shape{1ULL, static_cast<uint64_t>(hidden)};
         auto rg = resolve_tensor_typed(tensor_idx, pfx + "mlp.gate.weight", "dense",
@@ -1227,15 +1229,17 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
             return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(std::move(r.error));
         }
 
-        active_weight_bytes += static_cast<uint64_t>(cfg.num_experts * hidden) * sizeof(uint16_t);
-        active_weight_bytes += static_cast<uint64_t>(cfg.num_experts_per_tok) * mlay.payload_bytes;
+        active_weight_bytes +=
+            static_cast<uint64_t>(cfg.moe.num_experts * hidden) * sizeof(uint16_t);
+        active_weight_bytes +=
+            static_cast<uint64_t>(cfg.moe.num_experts_per_tok) * mlay.payload_bytes;
     }
 
     // Final hyper_connection_mixer (NO separate norm.weight) + FP8 lm_head.
     if (auto r = resolve_hc_weights(tensor_idx, "model.language_model.hyper_connection_mixer.",
-                                    dense_base, dense_bytes, hc_hidden, hc_lowrank, cfg.hc_count,
-                                    false, fp8_scales, pending_fp8, out->tensors_.final_hc,
-                                    active_weight_bytes);
+                                    dense_base, dense_bytes, hc_hidden, hc_lowrank,
+                                    cfg.text.hc_count, false, fp8_scales, pending_fp8,
+                                    out->tensors_.final_hc, active_weight_bytes);
         !r.ok()) {
         return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(std::move(r.error));
     }
@@ -1274,7 +1278,7 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
     }
 
     // Upcast 30L GDN A_log & dt_bias from BF16 [32] to FP32 [32] in persistent scratch.
-    const size_t n_v_heads = static_cast<size_t>(cfg.linear_num_value_heads);
+    const size_t n_v_heads = static_cast<size_t>(cfg.gdn.linear_num_value_heads);
     const size_t gdn_vec_stride_floats =
         static_cast<size_t>(round_up_u64(n_v_heads * sizeof(float), kScratchAlign) / sizeof(float));
     std::vector<float> h_gdn_params_f32(pending_gdn_vecs.size() * gdn_vec_stride_floats, 0.0F);
@@ -1372,13 +1376,13 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
                  round_up_u64(rt.prober_result().vram_usable_bytes, kVmmPageBytes));
     const size_t kv_arena_max_pages = static_cast<size_t>(kv_arena_va_bytes / kVmmPageBytes);
     const uint64_t global_req_bytes = qsa::compute_qsa_kv_vram_bytes(
-        out->meta_.qsa_cfg, static_cast<uint32_t>(cfg.num_qsa_layers),
+        out->meta_.qsa_cfg, static_cast<uint32_t>(cfg.schedule.num_qsa_layers),
         static_cast<uint64_t>(options.scheduler.max_context_tokens),
         static_cast<uint32_t>(options.scheduler.max_batch));
-    const size_t global_max_pages =
-        compute_bounded_kv_max_pages(global_req_bytes, options.scheduler.max_chunk_tokens,
-                                     out->meta_.qsa_kv_geom.tokens_per_kv_block, cfg.num_qsa_layers,
-                                     options.scheduler.enable_prefix_cache, kv_arena_max_pages);
+    const size_t global_max_pages = compute_bounded_kv_max_pages(
+        global_req_bytes, options.scheduler.max_chunk_tokens,
+        out->meta_.qsa_kv_geom.tokens_per_kv_block, cfg.schedule.num_qsa_layers,
+        options.scheduler.enable_prefix_cache, kv_arena_max_pages);
     auto global_kv_res = KvArena::create(rt.reservoir(), rt.quiescer(),
                                          KvArenaConfig{.va_capacity_bytes = kv_arena_va_bytes,
                                                        .sub_block_bytes = kKvSubBlock64KiB,
@@ -1391,7 +1395,7 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
 
     const gdn::GdnStatePoolConfig gdn_pool_cfg{
         .layer_cfg = out->meta_.gdn_cfg,
-        .n_layers = cfg.num_gdn_layers,
+        .n_layers = cfg.schedule.num_gdn_layers,
         .max_slots = options.scheduler.max_batch,
         .initial_active_slots = options.scheduler.max_batch,
         .max_spec_steps = static_cast<int>(out->recurrent_.max_spec_steps),
@@ -1502,13 +1506,13 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
 
     // Allocate persistent MoE metadata tables (NO TMA tables needed for NVFP4!).
     const size_t total_experts =
-        static_cast<size_t>(cfg.num_hidden_layers) * static_cast<size_t>(cfg.num_experts);
+        static_cast<size_t>(cfg.text.num_hidden_layers) * static_cast<size_t>(cfg.moe.num_experts);
     auto slot_res = alloc_persistent_typed<int32_t>(rt.scratch_arena(), total_experts,
                                                     out->arenas_.d_expert_slot_scratch);
     auto counts_res = alloc_persistent_typed<uint32_t>(rt.scratch_arena(), total_experts,
                                                        out->arenas_.d_online_counts_scratch);
     auto sptrs_res = alloc_persistent_typed<const uint8_t*>(
-        rt.scratch_arena(), 2U * static_cast<size_t>(cfg.num_experts),
+        rt.scratch_arena(), 2U * static_cast<size_t>(cfg.moe.num_experts),
         out->arenas_.d_stream_ptrs_scratch);
     if (!slot_res.ok() || !counts_res.ok() || !sptrs_res.ok()) {
         return Result<std::unique_ptr<Qwen4_35bWeights>>::failure(
@@ -1580,8 +1584,9 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
     moe_cfg.blob_stride_bytes = mlay.blob_stride_bytes;
     moe_cfg.d_expert_slot_va =
         static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out->moe_.d_expert_slot));
-    moe_cfg.min_pages = compute_moe_min_pages(out->moe_.is_hybrid_elastic, out->vision_enabled(),
-                                              cfg.vision.encoder_borrow_pages, target_moe_pages);
+    moe_cfg.min_pages =
+        compute_moe_min_pages(out->moe_.is_hybrid_elastic, out->vision_enabled(),
+                              cfg.vision.layout.encoder_borrow_pages, target_moe_pages);
     moe_cfg.max_pages = target_moe_pages;
     moe_cfg.default_compute_stream = reinterpret_cast<VmmStreamHandle>(rt.compute_stream());
     moe_cfg.transfer_ops = make_cuda_moe_transfer_ops();
@@ -2068,9 +2073,10 @@ warp_status_t Qwen4_35bWeights::set_vision_mode(warp_vision_mode_t target_mode, 
     vision_.mode = target_mode;
     if (moe_.moe_arena != nullptr) {
         const size_t cur_cap = moe_.moe_arena->stats().max_pages;
-        const size_t new_min = compute_moe_min_pages(moe_.is_hybrid_elastic, vision_enabled(),
-                                                     meta_.config.vision.encoder_borrow_pages,
-                                                     std::min(moe_.active_moe_pages, cur_cap));
+        const size_t new_min =
+            compute_moe_min_pages(moe_.is_hybrid_elastic, vision_enabled(),
+                                  meta_.config.vision.layout.encoder_borrow_pages,
+                                  std::min(moe_.active_moe_pages, cur_cap));
         (void)moe_.moe_arena->set_min_pages(new_min);
     }
     return WARP_OK;
@@ -2097,8 +2103,8 @@ size_t Qwen4_35bWeights::restore_borrowed_moe_pages(size_t max_pages) {
         return 0U;
     }
 
-    const size_t total_experts = static_cast<size_t>(meta_.config.num_hidden_layers) *
-                                 static_cast<size_t>(meta_.config.num_experts);
+    const size_t total_experts = static_cast<size_t>(meta_.config.text.num_hidden_layers) *
+                                 static_cast<size_t>(meta_.config.moe.num_experts);
     const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(moe_.copy_stream);
     const auto comp_vmm = reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream());
     auto refilled = moe_.moe_arena->refill_free_slots_async(copy_vmm);
@@ -2135,8 +2141,8 @@ warp_status_t Qwen4_35bWeights::verify_full_resident_moe() const noexcept {
     if (moe_.is_hybrid_elastic) {
         return WARP_OK;
     }
-    const size_t total_experts = static_cast<size_t>(meta_.config.num_hidden_layers) *
-                                 static_cast<size_t>(meta_.config.num_experts);
+    const size_t total_experts = static_cast<size_t>(meta_.config.text.num_hidden_layers) *
+                                 static_cast<size_t>(meta_.config.moe.num_experts);
     if (vision_.moe_restore_failed || moe_.moe_arena == nullptr ||
         moe_.moe_arena->stats().hot_expert_count != total_experts) {
         return WARP_ERR_INTERNAL;
@@ -2150,7 +2156,7 @@ warp_status_t Qwen4_35bWeights::reconfigure(const scheduler::SchedulerConfig& ne
         return WARP_ERR_INTERNAL;
     }
     if (new_cfg.max_context_tokens <= 0 ||
-        new_cfg.max_context_tokens > meta_.config.max_position_embeddings ||
+        new_cfg.max_context_tokens > meta_.config.vocab.max_position_embeddings ||
         new_cfg.max_batch <= 0 || new_cfg.max_chunk_tokens <= 0) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -2204,7 +2210,7 @@ warp_status_t Qwen4_35bWeights::reconfigure(const scheduler::SchedulerConfig& ne
                                  uint32_t max_spec) -> warp_status_t {
         const gdn::GdnStatePoolConfig pool_cfg{
             .layer_cfg = meta_.gdn_cfg,
-            .n_layers = meta_.config.num_gdn_layers,
+            .n_layers = meta_.config.schedule.num_gdn_layers,
             .max_slots = max_slots,
             .initial_active_slots = is_parked ? 0 : active_slots,
             .max_spec_steps = static_cast<int>(max_spec),
@@ -2304,12 +2310,12 @@ warp_status_t Qwen4_35bWeights::reconfigure(const scheduler::SchedulerConfig& ne
             // Validate reservoir headroom BEFORE tearing down the old pool so failed growth is
             // side-effect-free and live growth never transiently doubles GDN VRAM.
             const size_t slot_pages =
-                gdn::gdn_slot_vmm_pages(meta_.config.num_gdn_layers, meta_.gdn_cfg);
-            const size_t commit_pages = (new_max_spec > 0U)
-                                            ? gdn::gdn_commit_buffer_vmm_pages(
-                                                  meta_.config.num_gdn_layers, new_cfg.max_batch,
-                                                  static_cast<int>(new_max_spec), meta_.gdn_cfg)
-                                            : 0U;
+                gdn::gdn_slot_vmm_pages(meta_.config.schedule.num_gdn_layers, meta_.gdn_cfg);
+            const size_t commit_pages =
+                (new_max_spec > 0U) ? gdn::gdn_commit_buffer_vmm_pages(
+                                          meta_.config.schedule.num_gdn_layers, new_cfg.max_batch,
+                                          static_cast<int>(new_max_spec), meta_.gdn_cfg)
+                                    : 0U;
             const size_t new_needed_pages =
                 ((static_cast<size_t>(is_parked ? 0 : new_cfg.max_batch) + 1U) * slot_pages) +
                 commit_pages;
@@ -2368,7 +2374,7 @@ warp_status_t Qwen4_35bWeights::reconfigure(const scheduler::SchedulerConfig& ne
         }
         const size_t target_min_pages =
             compute_moe_min_pages(moe_.is_hybrid_elastic, eff_vision_enabled,
-                                  meta_.config.vision.encoder_borrow_pages, target_pages);
+                                  meta_.config.vision.layout.encoder_borrow_pages, target_pages);
         const auto comp_vmm = reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream());
         const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(moe_.copy_stream);
         const size_t cur_mapped = moe_.moe_arena->stats().mapped_pages;

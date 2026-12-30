@@ -37,7 +37,7 @@ struct Qwen4_35bOptions {
     warp::core::PipelineARuntime* runtime = nullptr;
     const Qwen4_35bTraceHooks* qwen_trace_hooks = nullptr;
     // Optional Phase 23 DFlash tap buffer override (nullptr in Phase 22 production -> 0 B VRAM).
-    void* external_layer_tap_va = nullptr;
+    std::byte* external_layer_tap_va = nullptr;
 };
 
 [[nodiscard]] Result<std::unique_ptr<scheduler::PipeAEngineFacade>>

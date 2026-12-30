@@ -62,30 +62,30 @@ template <typename T>
 
 [[nodiscard]] const int32_t* d_expert_slot_layer(const Qwen4_35bWeights& w, int layer) noexcept {
     return w.moe().d_expert_slot +
-           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.num_experts));
+           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.moe.num_experts));
 }
 
 [[nodiscard]] uint32_t* d_online_counts_layer(const Qwen4_35bWeights& w, int layer) noexcept {
     return w.moe().d_online_counts +
-           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.num_experts));
+           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.moe.num_experts));
 }
 
 [[nodiscard]] const float* d_experts_scales_layer(const Qwen4_35bWeights& w, int layer) noexcept {
     return w.tensors().d_experts_scales +
-           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.num_experts) *
+           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.moe.num_experts) *
             kWarpMoeNvfp4GlobalScalesPerExpert);
 }
 
 [[nodiscard]] const uint8_t** d_stream_ptrs_bank(const Qwen4_35bWeights& w,
                                                  uint32_t bank) noexcept {
     return w.moe().d_stream_ptrs +
-           (static_cast<size_t>(bank) * static_cast<size_t>(w.meta().config.num_experts));
+           (static_cast<size_t>(bank) * static_cast<size_t>(w.meta().config.moe.num_experts));
 }
 
 [[nodiscard]] kernels::CpuMoeLayerView cpu_layer_view(const Qwen4_35bWeights& w,
                                                       int layer) noexcept {
     const size_t scale_off = static_cast<size_t>(layer) *
-                             static_cast<size_t>(w.meta().config.num_experts) *
+                             static_cast<size_t>(w.meta().config.moe.num_experts) *
                              kWarpMoeNvfp4GlobalScalesPerExpert;
     return kernels::CpuMoeLayerView{
         .layout = w.meta().moe_blob_layout,
@@ -247,7 +247,7 @@ struct Qwen4_35bBackendOps {
     }
 
     [[nodiscard]] static warp_status_t init_events(Qwen4_35bBackend& self) noexcept {
-        const int num_layers = self.weights_->meta().config.num_hidden_layers;
+        const int num_layers = self.weights_->meta().config.text.num_hidden_layers;
         auto create_ev = [](cudaEvent_t& ev, unsigned int flags) noexcept -> warp_status_t {
             const cudaError_t err = cudaEventCreateWithFlags(&ev, flags);
             return (err == cudaSuccess) ? WARP_OK : cuda_to_warp(err);
@@ -322,7 +322,8 @@ struct Qwen4_35bBackendOps {
     }
 
     [[nodiscard]] static size_t compute_step_meta_layout(Qwen4_35bBackend& self) noexcept {
-        const auto num_gdn = static_cast<size_t>(self.weights_->meta().config.num_gdn_layers);
+        const auto num_gdn =
+            static_cast<size_t>(self.weights_->meta().config.schedule.num_gdn_layers);
         const auto max_slices = static_cast<size_t>(std::max(1, self.limits_.max_decode_rows));
         const auto max_batch = static_cast<size_t>(std::max(1, self.limits_.max_batch));
 
@@ -351,9 +352,9 @@ struct Qwen4_35bBackendOps {
     [[nodiscard]] static warp_status_t init_host_ipc(Qwen4_35bBackend& self) {
         const Qwen4_35bConfig& cfg = self.weights_->meta().config;
         const auto max_rows = static_cast<size_t>(self.limits_.max_rows);
-        const auto h = static_cast<size_t>(cfg.hidden_size);
-        const auto num_experts = static_cast<size_t>(cfg.num_experts);
-        const size_t total_experts = static_cast<size_t>(cfg.num_hidden_layers) * num_experts;
+        const auto h = static_cast<size_t>(cfg.text.hidden_size);
+        const auto num_experts = static_cast<size_t>(cfg.moe.num_experts);
+        const size_t total_experts = static_cast<size_t>(cfg.text.num_hidden_layers) * num_experts;
         const size_t ple_heads =
             static_cast<size_t>(ple::ple_ngram_heads(self.weights_->meta().ple_cfg));
         const size_t step_meta_bytes = compute_step_meta_layout(self);
@@ -422,18 +423,20 @@ struct Qwen4_35bBackendOps {
         const int sm_count = static_cast<int>(self.weights_->runtime().prober_result().sm_count);
 
         const auto max_rows = static_cast<size_t>(self.limits_.max_rows);
-        const auto h = static_cast<size_t>(cfg.hidden_size);
-        const auto hc_h = static_cast<size_t>(cfg.hc_count) * h;
+        const auto h = static_cast<size_t>(cfg.text.hidden_size);
+        const auto hc_h = static_cast<size_t>(cfg.text.hc_count) * h;
         const auto gdn_qkv_dim =
-            static_cast<size_t>(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
-                                cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+            static_cast<size_t>(2 * cfg.gdn.linear_num_key_heads * cfg.gdn.linear_key_head_dim +
+                                cfg.gdn.linear_num_value_heads * cfg.gdn.linear_value_head_dim);
         const auto gdn_v_dim =
-            static_cast<size_t>(cfg.linear_num_value_heads * cfg.linear_value_head_dim);
-        const auto qsa_q_dim = static_cast<size_t>(cfg.num_attention_heads * cfg.head_dim);
-        const auto qsa_kv_dim = static_cast<size_t>(cfg.num_key_value_heads * cfg.head_dim);
-        const auto idx_qk_dim = static_cast<size_t>((cfg.indexer_n_heads + cfg.indexer_kv_heads) *
-                                                    cfg.indexer_head_dim);
-        const auto shared_inter = static_cast<size_t>(cfg.shared_expert_intermediate_size);
+            static_cast<size_t>(cfg.gdn.linear_num_value_heads * cfg.gdn.linear_value_head_dim);
+        const auto qsa_q_dim =
+            static_cast<size_t>(cfg.text.num_attention_heads * cfg.text.head_dim);
+        const auto qsa_kv_dim =
+            static_cast<size_t>(cfg.text.num_key_value_heads * cfg.text.head_dim);
+        const auto idx_qk_dim = static_cast<size_t>(
+            (cfg.qsa.indexer_n_heads + cfg.qsa.indexer_kv_heads) * cfg.qsa.indexer_head_dim);
+        const auto shared_inter = static_cast<size_t>(cfg.moe.shared_expert_intermediate_size);
 
         const uint64_t transient_cap = scratch.transient_bytes();
         scratch.reset_all();
@@ -447,12 +450,12 @@ struct Qwen4_35bBackendOps {
         if (alloc_scratch_typed(scratch, max_rows * hc_h, core.d_streams) != WARP_OK ||
             alloc_scratch_typed(scratch, max_rows * h, core.d_block_in) != WARP_OK ||
             alloc_scratch_typed(scratch, max_rows * h, core.d_sublayer_out) != WARP_OK ||
-            alloc_scratch_typed(scratch, max_rows * static_cast<size_t>(cfg.hc_count),
+            alloc_scratch_typed(scratch, max_rows * static_cast<size_t>(cfg.text.hc_count),
                                 core.d_inject_w) != WARP_OK ||
             alloc_scratch_typed(scratch, max_rows * h, core.d_final_hidden) != WARP_OK ||
-            alloc_scratch_typed(scratch, max_rows * (cfg.rotary_dim / 2U), core.d_mrope_cos) !=
+            alloc_scratch_typed(scratch, max_rows * (cfg.text.rotary_dim / 2U), core.d_mrope_cos) !=
                 WARP_OK ||
-            alloc_scratch_typed(scratch, max_rows * (cfg.rotary_dim / 2U), core.d_mrope_sin) !=
+            alloc_scratch_typed(scratch, max_rows * (cfg.text.rotary_dim / 2U), core.d_mrope_sin) !=
                 WARP_OK ||
             alloc_scratch_typed(scratch, max_rows, core.d_logical_pos) != WARP_OK ||
             alloc_scratch_typed(scratch, 3U * max_rows, core.d_positions_3d) != WARP_OK ||
@@ -540,9 +543,11 @@ struct Qwen4_35bBackendOps {
         std::byte* d_gdn_sc = nullptr;
         if (alloc_scratch_typed(scratch, max_rows * gdn_qkv_dim, seq.d_gdn_qkv) != WARP_OK ||
             alloc_scratch_typed(scratch, max_rows * gdn_v_dim, seq.d_gdn_z) != WARP_OK ||
-            alloc_scratch_typed(scratch, max_rows * static_cast<size_t>(cfg.linear_num_value_heads),
+            alloc_scratch_typed(scratch,
+                                max_rows * static_cast<size_t>(cfg.gdn.linear_num_value_heads),
                                 seq.d_gdn_a) != WARP_OK ||
-            alloc_scratch_typed(scratch, max_rows * static_cast<size_t>(cfg.linear_num_value_heads),
+            alloc_scratch_typed(scratch,
+                                max_rows * static_cast<size_t>(cfg.gdn.linear_num_value_heads),
                                 seq.d_gdn_b) != WARP_OK ||
             alloc_scratch_typed(scratch, max_rows * gdn_v_dim, seq.d_gdn_out) != WARP_OK ||
             alloc_scratch_typed(scratch, seq.gdn_scratch_bytes, d_gdn_sc) != WARP_OK) {
@@ -610,9 +615,11 @@ struct Qwen4_35bBackendOps {
         });
         std::byte* d_moe_w8a16 = nullptr;
         std::byte* d_moe_amax = nullptr;
-        if (alloc_scratch_typed(scratch, max_rows * static_cast<size_t>(cfg.num_experts_per_tok),
+        if (alloc_scratch_typed(scratch,
+                                max_rows * static_cast<size_t>(cfg.moe.num_experts_per_tok),
                                 moe.d_topk_indices) != WARP_OK ||
-            alloc_scratch_typed(scratch, max_rows * static_cast<size_t>(cfg.num_experts_per_tok),
+            alloc_scratch_typed(scratch,
+                                max_rows * static_cast<size_t>(cfg.moe.num_experts_per_tok),
                                 moe.d_topk_weights) != WARP_OK ||
             alloc_scratch_typed(scratch, moe.router_scratch_bytes, moe.d_router_scratch) !=
                 WARP_OK ||
@@ -644,7 +651,7 @@ struct Qwen4_35bBackendOps {
                                                  : 0ULL;
             const uint64_t max_pairs = avail_for_banks / (2ULL * blob_stride);
             batch_slots = static_cast<uint32_t>(
-                std::min<uint64_t>(max_pairs, static_cast<uint64_t>(cfg.num_experts)));
+                std::min<uint64_t>(max_pairs, static_cast<uint64_t>(cfg.moe.num_experts)));
             batch_slots = std::max<uint32_t>(1U, std::min<uint32_t>(batch_slots, 32U));
             const size_t bank_bytes = static_cast<size_t>(2ULL * batch_slots * blob_stride);
             auto stream_sl = scratch.alloc(bank_bytes, kScratchAlign);
@@ -670,7 +677,7 @@ struct Qwen4_35bBackendOps {
         std::byte* d_lm_amax = nullptr;
         if (alloc_scratch_typed(scratch,
                                 static_cast<size_t>(self.limits_.max_logits_rows) *
-                                    static_cast<size_t>(cfg.vocab_size),
+                                    static_cast<size_t>(cfg.vocab.vocab_size),
                                 core.d_decode_logits) != WARP_OK ||
             alloc_scratch_typed(scratch, static_cast<size_t>(self.limits_.max_logits_rows) * h,
                                 core.d_lm_act_fp8) != WARP_OK ||
@@ -798,7 +805,7 @@ struct Qwen4_35bBackendOps {
         }
 
         // Prepare 3D M-RoPE positions if multimodal and caller did not pass d_positions_3d.
-        if (args.d_positions_3d != nullptr) {
+        if (args.mrope.d_positions_3d != nullptr) {
             self.step_plan_.mrope_is_3d = true;
         } else if (self.active_media_request_id_.has_value() &&
                    *self.active_media_request_id_ == args.request_id &&
@@ -813,7 +820,7 @@ struct Qwen4_35bBackendOps {
                     prior_grids_delta += std::max({g.grid_t, llm_h, llm_w}) - g.token_count;
                 }
             }
-            const int32_t cached_delta = args.mrope_position_delta - prior_grids_delta;
+            const int32_t cached_delta = args.mrope.position_delta - prior_grids_delta;
             std::span<int32_t> out_3d(self.host_ipc_.h_step_positions_3d, 3U * rows);
             if (const warp_status_t st = build_prefill_chunk_positions_3d(
                     max_end, self.active_image_grids_, args.q_offset, args.chunk_len, out_3d,
@@ -846,7 +853,7 @@ struct Qwen4_35bBackendOps {
         __nv_bfloat16* const d_embed = self.scratch_.core.d_block_in;
         if (const warp_status_t st = qwen4_embed_gather_bf16(
                 self.weights_->tensors().embed_table_dev, args.d_token_ids, d_embed, args.chunk_len,
-                cfg.hidden_size, cfg.vocab_size, stream);
+                cfg.text.hidden_size, cfg.vocab.vocab_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -860,7 +867,7 @@ struct Qwen4_35bBackendOps {
             for (const scheduler::EncodedMediaScatter& sc : self.encoded_media_scatters_) {
                 if (const warp_status_t st = qwen4_scatter_vision_embeds_bf16(
                         d_vis, d_embed, sc.token_offset, sc.token_count, sc.embed_row_offset,
-                        args.q_offset, args.chunk_len, cfg.hidden_size, stream);
+                        args.q_offset, args.chunk_len, cfg.text.hidden_size, stream);
                     st != WARP_OK) {
                     return st;
                 }
@@ -985,7 +992,7 @@ struct Qwen4_35bBackendOps {
         std::byte* const hm = self.host_ipc_.h_step_meta;
         const size_t num_slices = self.step_plan_.decode_slices.size();
         const size_t max_slices = self.step_plan_.max_slices;
-        const int num_gdn = cfg.num_gdn_layers;
+        const int num_gdn = cfg.schedule.num_gdn_layers;
         const gdn::GdnStatePool& gdn_pool = self.weights_->recurrent().gdn_pool;
 
         auto** gdn_s = reinterpret_cast<float**>(hm + self.step_plan_.off_gdn_state_ptrs);
@@ -1055,7 +1062,7 @@ struct Qwen4_35bBackendOps {
         __nv_bfloat16* const d_embed = self.scratch_.core.d_block_in;
         if (const warp_status_t st = qwen4_embed_gather_bf16(
                 self.weights_->tensors().embed_table_dev, args.d_token_ids, d_embed, active_rows,
-                cfg.hidden_size, cfg.vocab_size, stream);
+                cfg.text.hidden_size, cfg.vocab.vocab_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1221,7 +1228,7 @@ struct Qwen4_35bBackendOps {
                 rows);
             return kernels::residual_add_bf16(
                 self.scratch_.core.d_streams, self.scratch_.hc_ple.d_ple_delta, rows,
-                static_cast<int>(meta.config.hc_count) * meta.config.hidden_size, stream);
+                static_cast<int>(meta.config.text.hc_count) * meta.config.text.hidden_size, stream);
         }
         return WARP_OK;
     }
@@ -1242,9 +1249,9 @@ struct Qwen4_35bBackendOps {
         const uint8_t* preq_codes = nullptr;
         const float* preq_scale = nullptr;
         if (should_prequant_fp8(meta.fp8_cal, m, lw.gdn.in_proj_qkv.n, lw.gdn.in_proj_qkv.k)) {
-            if (const warp_status_t st =
-                    kernels::act_fp8_bf16(d_in, seq.d_act_fp8, seq.d_act_scale, m, cfg.hidden_size,
-                                          seq.d_act_amax, kernels::kActAmaxScratchBytes, stream);
+            if (const warp_status_t st = kernels::act_fp8_bf16(
+                    d_in, seq.d_act_fp8, seq.d_act_scale, m, cfg.text.hidden_size, seq.d_act_amax,
+                    kernels::kActAmaxScratchBytes, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -1268,7 +1275,7 @@ struct Qwen4_35bBackendOps {
         }
         if (const warp_status_t st = kernels::bf16_dual_proj_split_out(
                 d_in, lw.gdn.in_proj_a_w, lw.gdn.in_proj_b_w, seq.d_gdn_a, seq.d_gdn_b, m,
-                cfg.linear_num_value_heads, cfg.hidden_size, stream);
+                cfg.gdn.linear_num_value_heads, cfg.text.hidden_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1327,11 +1334,11 @@ struct Qwen4_35bBackendOps {
             const bool uniform_cnt = std::ranges::all_of(
                 slices, [first_cnt](const auto& s) noexcept { return s.row_count == first_cnt; });
             const auto qkv_dim =
-                static_cast<size_t>(2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
-                                    cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+                static_cast<size_t>(2 * cfg.gdn.linear_num_key_heads * cfg.gdn.linear_key_head_dim +
+                                    cfg.gdn.linear_num_value_heads * cfg.gdn.linear_value_head_dim);
             const auto v_dim =
-                static_cast<size_t>(cfg.linear_num_value_heads * cfg.linear_value_head_dim);
-            const auto vh = static_cast<size_t>(cfg.linear_num_value_heads);
+                static_cast<size_t>(cfg.gdn.linear_num_value_heads * cfg.gdn.linear_value_head_dim);
+            const auto vh = static_cast<size_t>(cfg.gdn.linear_num_value_heads);
 
             if (!is_spec_verify && mutate_state) {
                 if (uniform_cnt && first_cnt == 1) {
@@ -1513,9 +1520,9 @@ struct Qwen4_35bBackendOps {
         const uint8_t* preq_codes = nullptr;
         const float* preq_scale = nullptr;
         if (should_prequant_fp8(meta.fp8_cal, m, lw.qsa.q_proj.n, lw.qsa.q_proj.k)) {
-            if (const warp_status_t st =
-                    kernels::act_fp8_bf16(d_in, seq.d_act_fp8, seq.d_act_scale, m, cfg.hidden_size,
-                                          seq.d_act_amax, kernels::kActAmaxScratchBytes, stream);
+            if (const warp_status_t st = kernels::act_fp8_bf16(
+                    d_in, seq.d_act_fp8, seq.d_act_scale, m, cfg.text.hidden_size, seq.d_act_amax,
+                    kernels::kActAmaxScratchBytes, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -1586,9 +1593,9 @@ struct Qwen4_35bBackendOps {
             reinterpret_cast<const int32_t*>(dm + self.step_plan_.off_qsa_slot_ids);
 
         const int64_t idx_q_width =
-            static_cast<int64_t>(cfg.indexer_n_heads * cfg.indexer_head_dim);
+            static_cast<int64_t>(cfg.qsa.indexer_n_heads * cfg.qsa.indexer_head_dim);
         const int64_t idx_row_stride = static_cast<int64_t>(
-            (cfg.indexer_n_heads + cfg.indexer_kv_heads) * cfg.indexer_head_dim);
+            (cfg.qsa.indexer_n_heads + cfg.qsa.indexer_kv_heads) * cfg.qsa.indexer_head_dim);
 
         void* qsa_tail_ptr = self.weights_->qsa_tail_layer_ptr(lw.qsa_idx);
         bool qsa_spec_verify = is_spec_verify;
@@ -1675,7 +1682,8 @@ struct Qwen4_35bBackendOps {
         const qsa::QsaAttnParams sp{
             .q = seq.d_qsa_q_rot,
             .gate = seq.d_qsa_q_proj,
-            .gate_row_stride = static_cast<int64_t>(2 * cfg.num_attention_heads * cfg.head_dim),
+            .gate_row_stride =
+                static_cast<int64_t>(2 * cfg.text.num_attention_heads * cfg.text.head_dim),
             .gate_interleaved_q_proj = true,
             .selected_indices = d_sel_idx,
             .selected_counts = d_sel_cnt,
@@ -1711,8 +1719,8 @@ struct Qwen4_35bBackendOps {
         const Qwen4_35bConfig& cfg = meta.config;
         const MoeArena& arena = *moe_st.moe_arena;
         const auto u_layer = static_cast<uint32_t>(layer_idx);
-        const int32_t num_experts = cfg.num_experts;
-        const int64_t h = cfg.hidden_size;
+        const int32_t num_experts = cfg.moe.num_experts;
+        const int64_t h = cfg.text.hidden_size;
         auto& moe = self.scratch_.moe;
         const float* const d_scales = d_experts_scales_layer(*self.weights_, layer_idx);
 
@@ -1879,7 +1887,8 @@ struct Qwen4_35bBackendOps {
         if (batches.size() > 1U) {
             if (const warp_status_t st = kernels::moe_weighted_finalize_bf16(
                     d_slot_out_bf16, moe.d_topk_indices, moe.d_topk_weights, nullptr, nullptr,
-                    moe.d_moe_routed_bf16, rows, h, num_experts, cfg.num_experts_per_tok, stream);
+                    moe.d_moe_routed_bf16, rows, h, num_experts, cfg.moe.num_experts_per_tok,
+                    stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -1908,7 +1917,7 @@ struct Qwen4_35bBackendOps {
         }
         if (const warp_status_t st =
                 kernels::swiglu_bf16(moe.d_shared_gate_up, moe.d_shared_mid, rows,
-                                     cfg.shared_expert_intermediate_size, stream);
+                                     cfg.moe.shared_expert_intermediate_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1927,7 +1936,7 @@ struct Qwen4_35bBackendOps {
         }
         const Qwen4_35bWeights::ModelMeta& meta = self.weights_->meta();
         const Qwen4_35bConfig& cfg = meta.config;
-        const int64_t h = cfg.hidden_size;
+        const int64_t h = cfg.text.hidden_size;
         const size_t x_bytes =
             static_cast<size_t>(rows) * static_cast<size_t>(h) * sizeof(__nv_bfloat16);
         auto& moe = self.scratch_.moe;
@@ -2053,13 +2062,13 @@ struct Qwen4_35bBackendOps {
             }
             if (const warp_status_t st = kernels::moe_merge_gpu_cpu_f32_to_bf16(
                     moe.d_moe_accum_f32, self.host_ipc_.h_y_cpu_f32_dev, moe.d_moe_routed_bf16,
-                    rows, cfg.hidden_size, stream);
+                    rows, cfg.text.hidden_size, stream);
                 st != WARP_OK) {
                 return st;
             }
             return qwen4_shared_gate_combine_bf16(
                 moe.d_moe_routed_bf16, d_in, lw.mlp.shared_gate_w, moe.d_shared_out,
-                self.scratch_.core.d_sublayer_out, rows, cfg.hidden_size, stream);
+                self.scratch_.core.d_sublayer_out, rows, cfg.text.hidden_size, stream);
         }
 
         if (const warp_status_t st = run_shared_expert_eager(self, layer_idx, rows, stream);
@@ -2098,7 +2107,7 @@ struct Qwen4_35bBackendOps {
         // 4. Fused FP32 gated shared-expert combine -> d_sublayer_out.
         return qwen4_shared_gate_combine_bf16(moe.d_moe_routed_bf16, d_in, lw.mlp.shared_gate_w,
                                               moe.d_shared_out, self.scratch_.core.d_sublayer_out,
-                                              rows, cfg.hidden_size, stream);
+                                              rows, cfg.text.hidden_size, stream);
     }
 
     // ---- Shared 40-Layer Transformer Loop ----
@@ -2124,7 +2133,7 @@ struct Qwen4_35bBackendOps {
         }
         ScopedExpertPoolStep pool_step(use_hybrid_ovl_e2 ? self.expert_pool_.get() : nullptr,
                                        /*start_step=*/(layer_begin == 0),
-                                       /*end_step=*/(layer_end == cfg.num_hidden_layers));
+                                       /*end_step=*/(layer_end == cfg.text.num_hidden_layers));
 
         const PdlScope pdl_scope;
         for (int l = layer_begin; l < layer_end; ++l) {
@@ -2153,8 +2162,8 @@ struct Qwen4_35bBackendOps {
                     const int64_t off = hc::layer_tap_slice_offset_bytes(
                         meta.layer_tap_cfg, lane, static_cast<uint32_t>(tap_slot), 0LL);
                     if (off >= 0LL) {
-                        tap_lane_base = reinterpret_cast<__nv_bfloat16*>(
-                            static_cast<std::byte*>(self.external_layer_tap_va_) + off);
+                        tap_lane_base =
+                            reinterpret_cast<__nv_bfloat16*>(self.external_layer_tap_va_ + off);
                         tap_lane_cap = self.step_plan_.is_prefill
                                            ? meta.layer_tap_cfg.prefill_lane_capacity
                                            : meta.layer_tap_cfg.decode_lane_capacity;
@@ -2401,8 +2410,8 @@ scheduler::BackendAttnGeometry Qwen4_35bBackend::attn_geometry() const noexcept 
         .swa_attn_config = nullptr,
         .global_attn_config = nullptr,
         .num_swa_layers = 0,
-        .num_global_layers = meta.config.num_qsa_layers,
-        .num_transformer_layers = meta.config.num_hidden_layers,
+        .num_global_layers = meta.config.schedule.num_qsa_layers,
+        .num_transformer_layers = meta.config.text.num_hidden_layers,
         .lm_head_vocab_slices = meta.lm_head_vocab_slices,
         .final_logit_softcap = 0.0F,
         .supports_full_resident_graphs = false,
@@ -2455,8 +2464,8 @@ warp_status_t Qwen4_35bBackend::forward_prefill_chunk(const scheduler::PrefillRu
     const Qwen4_35bConfig& cfg = weights_->meta().config;
     const int layer_begin = args.layer_range.layer_begin;
     const int layer_end =
-        (args.layer_range.layer_end < 0) ? cfg.num_hidden_layers : args.layer_range.layer_end;
-    if (layer_begin < 0 || layer_end > cfg.num_hidden_layers || layer_begin > layer_end) {
+        (args.layer_range.layer_end < 0) ? cfg.text.num_hidden_layers : args.layer_range.layer_end;
+    if (layer_begin < 0 || layer_end > cfg.text.num_hidden_layers || layer_begin > layer_end) {
         return WARP_ERR_INVALID_ARG;
     }
 
@@ -2471,7 +2480,7 @@ warp_status_t Qwen4_35bBackend::forward_prefill_chunk(const scheduler::PrefillRu
     if (layer_begin < layer_end) {
         if (const warp_status_t st = Qwen4_35bBackendOps::run_transformer_layers(
                 *this, layer_begin, layer_end, args.chunk_len, args.kv_len_after, args.d_positions,
-                args.d_positions_3d, args.d_row_to_seq, nullptr, args.d_global_block_tables,
+                args.mrope.d_positions_3d, args.d_row_to_seq, nullptr, args.d_global_block_tables,
                 args.max_global_blocks_per_seq, args.global_layer_stride_entries, args.mutate_state,
                 /*is_spec_verify=*/false, stream);
             st != WARP_OK) {
@@ -2494,10 +2503,10 @@ warp_status_t Qwen4_35bBackend::forward_prefill_chunk(const scheduler::PrefillRu
             }
             if (d_final_norm_bf16_out != nullptr && !compute_all_norm_rows) {
                 const size_t row_bytes =
-                    static_cast<size_t>(cfg.hidden_size) * sizeof(__nv_bfloat16);
+                    static_cast<size_t>(cfg.text.hidden_size) * sizeof(__nv_bfloat16);
                 const __nv_bfloat16* const last_row =
                     dst + (static_cast<size_t>(args.chunk_len - 1) *
-                           static_cast<size_t>(cfg.hidden_size));
+                           static_cast<size_t>(cfg.text.hidden_size));
                 if (reinterpret_cast<void*>(d_final_norm_bf16_out) !=
                     reinterpret_cast<const void*>(last_row)) {
                     if (const cudaError_t err =
@@ -2521,8 +2530,8 @@ warp_status_t Qwen4_35bBackend::forward_decode_batch(const scheduler::DecodeRunA
     const Qwen4_35bConfig& cfg = weights_->meta().config;
     const int layer_begin = args.layer_range.layer_begin;
     const int layer_end =
-        (args.layer_range.layer_end < 0) ? cfg.num_hidden_layers : args.layer_range.layer_end;
-    if (layer_begin < 0 || layer_end > cfg.num_hidden_layers || layer_begin > layer_end) {
+        (args.layer_range.layer_end < 0) ? cfg.text.num_hidden_layers : args.layer_range.layer_end;
+    if (layer_begin < 0 || layer_end > cfg.text.num_hidden_layers || layer_begin > layer_end) {
         return WARP_ERR_INVALID_ARG;
     }
 
@@ -2559,7 +2568,7 @@ warp_status_t Qwen4_35bBackend::forward_decode_batch(const scheduler::DecodeRunA
         }
         if (args.d_final_norm_out_optional != nullptr) {
             const size_t copy_bytes = static_cast<size_t>(active_rows) *
-                                      static_cast<size_t>(cfg.hidden_size) * sizeof(uint16_t);
+                                      static_cast<size_t>(cfg.text.hidden_size) * sizeof(uint16_t);
             if (const cudaError_t err =
                     cudaMemcpyAsync(args.d_final_norm_out_optional, d_hidden, copy_bytes,
                                     cudaMemcpyDeviceToDevice, stream);
@@ -2677,125 +2686,124 @@ warp_status_t Qwen4_35bBackend::forward_lm_head_rows_slice(const uint16_t* d_nor
     return rt.cublaslt_executor().execute(rt.cublaslt_pipeline(), key, ops, stream);
 }
 
-warp_status_t Qwen4_35bBackend::on_slot_allocated(size_t slot_idx, uint64_t /*request_id*/,
-                                                  cudaStream_t stream) noexcept {
-    if (slot_idx >= slot_states_.size()) {
+warp_status_t Qwen4_35bBackend::RecurrentHooks::on_slot_allocated(size_t slot_idx,
+                                                                  uint64_t /*request_id*/,
+                                                                  cudaStream_t stream) noexcept {
+    if (slot_idx >= owner_.slot_states_.size()) {
         return WARP_ERR_INVALID_ARG;
     }
-    const Qwen4_35bConfig& cfg = weights_->meta().config;
-    slot_states_[slot_idx].reset(cfg.ple.eos_token_id);
-    ple_trackers_[slot_idx].reset(cfg.ple.eos_token_id);
+    const Qwen4_35bConfig& cfg = owner_.weights_->meta().config;
+    owner_.slot_states_[slot_idx].reset(cfg.ple.eos_token_id);
+    owner_.ple_trackers_[slot_idx].reset(cfg.ple.eos_token_id);
 
     const Qwen4GpuResetSlotParams rp{
-        .gdn_pool = &weights_->recurrent().gdn_pool,
+        .gdn_pool = &owner_.weights_->recurrent().gdn_pool,
         .slot_id = static_cast<int>(slot_idx),
-        .d_ple_conv_state = weights_->ple_conv_slot_ptr(slot_idx),
-        .ple_cfg = weights_->meta().ple_cfg,
-        .d_qsa_tail_states_base = weights_->recurrent().d_qsa_tail_states,
-        .num_qsa_layers = static_cast<uint32_t>(cfg.num_qsa_layers),
-        .qsa_tail_slot_bytes = weights_->meta().qsa_tail_layout.bytes_per_slot_layer,
-        .qsa_tail_layer_stride_bytes = weights_->recurrent().qsa_tail_layer_stride_bytes,
-        .stream = (stream != nullptr) ? stream : weights_->runtime().compute_stream(),
+        .d_ple_conv_state = owner_.weights_->ple_conv_slot_ptr(slot_idx),
+        .ple_cfg = owner_.weights_->meta().ple_cfg,
+        .d_qsa_tail_states_base = owner_.weights_->recurrent().d_qsa_tail_states,
+        .num_qsa_layers = static_cast<uint32_t>(cfg.schedule.num_qsa_layers),
+        .qsa_tail_slot_bytes = owner_.weights_->meta().qsa_tail_layout.bytes_per_slot_layer,
+        .qsa_tail_layer_stride_bytes = owner_.weights_->recurrent().qsa_tail_layer_stride_bytes,
+        .stream = (stream != nullptr) ? stream : owner_.weights_->runtime().compute_stream(),
     };
     return reset_qwen4_slot_device_state(rp);
 }
 
-void Qwen4_35bBackend::on_slot_released(size_t slot_idx, uint64_t request_id) noexcept {
-    release_request_media(request_id);
-    if (slot_idx < slot_states_.size()) {
-        const int64_t ple_eos = weights_->meta().config.ple.eos_token_id;
-        slot_states_[slot_idx].reset(ple_eos);
-        ple_trackers_[slot_idx].reset(ple_eos);
+void Qwen4_35bBackend::RecurrentHooks::on_slot_released(size_t slot_idx,
+                                                        uint64_t request_id) noexcept {
+    owner_.release_request_media(request_id);
+    if (slot_idx < owner_.slot_states_.size()) {
+        const int64_t ple_eos = owner_.weights_->meta().config.ple.eos_token_id;
+        owner_.slot_states_[slot_idx].reset(ple_eos);
+        owner_.ple_trackers_[slot_idx].reset(ple_eos);
     }
 }
 
-warp_status_t Qwen4_35bBackend::on_prefix_hit_restore(size_t slot_idx, scheduler::PrefixHash key,
-                                                      int /*hit_tokens*/, int32_t& out_mrope_delta,
-                                                      cudaStream_t stream) noexcept {
+warp_status_t Qwen4_35bBackend::RecurrentHooks::on_prefix_hit_restore(
+    size_t slot_idx, scheduler::PrefixHash key, int /*hit_tokens*/, int32_t& out_mrope_delta,
+    cudaStream_t stream) noexcept {
     out_mrope_delta = 0;
-    if (slot_idx >= slot_states_.size() || snapshot_cache_ == nullptr) {
+    if (slot_idx >= owner_.slot_states_.size() || owner_.snapshot_cache_ == nullptr) {
         return WARP_ERR_NOT_FOUND;
     }
-    const cudaStream_t s = (stream != nullptr) ? stream : weights_->runtime().compute_stream();
+    const cudaStream_t s =
+        (stream != nullptr) ? stream : owner_.weights_->runtime().compute_stream();
     const Qwen4GpuRestoreParams rp{
         .key = key,
-        .gdn_pool = &weights_->recurrent().gdn_pool,
+        .gdn_pool = &owner_.weights_->recurrent().gdn_pool,
         .dst_slot_id = static_cast<int>(slot_idx),
-        .d_ple_conv_state = weights_->ple_conv_slot_ptr(slot_idx),
+        .d_ple_conv_state = owner_.weights_->ple_conv_slot_ptr(slot_idx),
         .compute_stream = s,
-        .copy_stream = weights_->moe().copy_stream,
+        .copy_stream = owner_.weights_->moe().copy_stream,
     };
     Qwen4SnapshotMetadata meta{};
-    const warp_status_t st = snapshot_cache_->restore_snapshot(rp, meta);
+    const warp_status_t st = owner_.snapshot_cache_->restore_snapshot(rp, meta);
     if (st != WARP_OK) {
         return st;
     }
     // Snapshot cache is sub-block-snapped (0 B QSA tail storage); unconditionally zero QSA tail
     // state on the target slot so no stale 0..3 tail from an earlier request can ever leak.
-    const uint32_t n_qsa = static_cast<uint32_t>(weights_->meta().config.num_qsa_layers);
-    const size_t slot_bytes = weights_->meta().qsa_tail_layout.bytes_per_slot_layer;
-    const size_t stride = weights_->recurrent().qsa_tail_layer_stride_bytes;
-    auto* const base = static_cast<std::byte*>(weights_->recurrent().d_qsa_tail_states);
+    const uint32_t n_qsa =
+        static_cast<uint32_t>(owner_.weights_->meta().config.schedule.num_qsa_layers);
+    const size_t slot_bytes = owner_.weights_->meta().qsa_tail_layout.bytes_per_slot_layer;
+    const size_t stride = owner_.weights_->recurrent().qsa_tail_layer_stride_bytes;
+    auto* const base = static_cast<std::byte*>(owner_.weights_->recurrent().d_qsa_tail_states);
     for (uint32_t l = 0U; l < n_qsa; ++l) {
         std::byte* const dst = base + (l * stride) + (slot_idx * slot_bytes);
         if (const cudaError_t err = cudaMemsetAsync(dst, 0, slot_bytes, s); err != cudaSuccess) {
             return cuda_to_warp(err);
         }
     }
-    slot_states_[slot_idx].restore_from(meta);
-    ple_trackers_[slot_idx].restore(meta.ple_ngram_state);
+    owner_.slot_states_[slot_idx].restore_from(meta);
+    owner_.ple_trackers_[slot_idx].restore(meta.ple_ngram_state);
     out_mrope_delta = meta.mrope_position_delta;
     return WARP_OK;
 }
 
-warp_status_t Qwen4_35bBackend::on_prefix_publish_snapshot(size_t slot_idx,
-                                                           scheduler::PrefixHash key,
-                                                           int published_tokens,
-                                                           int32_t mrope_delta,
-                                                           cudaStream_t stream) noexcept {
-    if (slot_idx >= slot_states_.size()) {
+warp_status_t Qwen4_35bBackend::RecurrentHooks::on_prefix_publish_snapshot(
+    size_t slot_idx, scheduler::PrefixHash key, int published_tokens, int32_t mrope_delta,
+    cudaStream_t stream) noexcept {
+    if (slot_idx >= owner_.slot_states_.size()) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (snapshot_cache_ == nullptr || snapshot_cache_->capacity_slots() == 0U) {
+    if (owner_.snapshot_cache_ == nullptr || owner_.snapshot_cache_->capacity_slots() == 0U) {
         return WARP_OK;
     }
-    slot_states_[slot_idx].mrope_position_delta = mrope_delta;
+    owner_.slot_states_[slot_idx].mrope_position_delta = mrope_delta;
     const Qwen4SnapshotMetadata meta{
-        .ple_ngram_state = slot_states_[slot_idx].ple_ngram_state,
+        .ple_ngram_state = owner_.slot_states_[slot_idx].ple_ngram_state,
         .mrope_position_delta = mrope_delta,
         .published_tokens = published_tokens,
     };
     const Qwen4GpuPublishParams pp{
         .key = key,
         .meta = meta,
-        .gdn_pool = &weights_->recurrent().gdn_pool,
+        .gdn_pool = &owner_.weights_->recurrent().gdn_pool,
         .slot_id = static_cast<int>(slot_idx),
-        .d_ple_conv_state = weights_->ple_conv_slot_ptr(slot_idx),
-        .compute_stream = (stream != nullptr) ? stream : weights_->runtime().compute_stream(),
-        .copy_stream = weights_->moe().copy_stream,
+        .d_ple_conv_state = owner_.weights_->ple_conv_slot_ptr(slot_idx),
+        .compute_stream =
+            (stream != nullptr) ? stream : owner_.weights_->runtime().compute_stream(),
+        .copy_stream = owner_.weights_->moe().copy_stream,
     };
-    return snapshot_cache_->publish_snapshot(pp);
+    return owner_.snapshot_cache_->publish_snapshot(pp);
 }
 
-bool Qwen4_35bBackend::has_prefix_snapshot(scheduler::PrefixHash key) const noexcept {
-    return (snapshot_cache_ != nullptr) && snapshot_cache_->has_snapshot(key);
+bool Qwen4_35bBackend::RecurrentHooks::has_prefix_snapshot(
+    scheduler::PrefixHash key) const noexcept {
+    return (owner_.snapshot_cache_ != nullptr) && owner_.snapshot_cache_->has_snapshot(key);
 }
 
-void Qwen4_35bBackend::on_prefix_snapshot_evicted(scheduler::PrefixHash key) noexcept {
-    if (snapshot_cache_ != nullptr) {
-        (void)snapshot_cache_->evict_key(key);
+void Qwen4_35bBackend::RecurrentHooks::on_prefix_snapshot_evicted(
+    scheduler::PrefixHash key) noexcept {
+    if (owner_.snapshot_cache_ != nullptr) {
+        (void)owner_.snapshot_cache_->evict_key(key);
     }
 }
 
-void Qwen4_35bBackend::clear_cache() noexcept {
-    if (snapshot_cache_ != nullptr) {
-        snapshot_cache_->clear();
-    }
-}
-
-void Qwen4_35bBackend::fill_gdn_cache_metrics(scheduler::EngineMetrics& out) const noexcept {
-    if (snapshot_cache_ != nullptr) {
-        snapshot_cache_->fill_gdn_cache_metrics(out);
+void Qwen4_35bBackend::RecurrentHooks::clear_cache() noexcept {
+    if (owner_.snapshot_cache_ != nullptr) {
+        owner_.snapshot_cache_->clear();
     }
 }
 
@@ -2845,7 +2853,7 @@ Qwen4_35bBackend::on_slots_committed(std::span<const scheduler::SlotCommitDesc> 
             return WARP_ERR_INVALID_ARG;
         }
         const size_t b = spec_slots.size();
-        const int num_gdn = cfg.num_gdn_layers;
+        const int num_gdn = cfg.schedule.num_gdn_layers;
         const gdn::GdnStatePool& gdn_pool = weights_->recurrent().gdn_pool;
         std::byte* const hm = host_ipc_.h_step_meta + step_plan_.off_commit_meta;
         std::byte* const dm = scratch_.core.d_step_meta + step_plan_.off_commit_meta;
@@ -2922,7 +2930,7 @@ Qwen4_35bBackend::on_slots_committed(std::span<const scheduler::SlotCommitDesc> 
             return st;
         }
 
-        for (int ql = 0; ql < cfg.num_qsa_layers; ++ql) {
+        for (int ql = 0; ql < cfg.schedule.num_qsa_layers; ++ql) {
             const qsa::QsaRollbackParams qrp{
                 .d_tail_states = weights_->qsa_tail_layer_ptr(ql),
                 .d_slot_ids = d_sids,
@@ -2943,7 +2951,7 @@ Qwen4_35bBackend::on_slots_committed(std::span<const scheduler::SlotCommitDesc> 
         return WARP_OK;
     }
     const size_t total_experts =
-        static_cast<size_t>(cfg.num_hidden_layers) * static_cast<size_t>(cfg.num_experts);
+        static_cast<size_t>(cfg.text.num_hidden_layers) * static_cast<size_t>(cfg.moe.num_experts);
     const size_t counts_bytes = total_experts * sizeof(uint32_t);
     if (const cudaError_t err =
             cudaMemcpyAsync(host_ipc_.h_online_counts_pinned, moe.d_online_counts, counts_bytes,
@@ -3089,7 +3097,7 @@ void Qwen4_35bBackend::on_weights_parked() noexcept {
     if (expert_pool_ != nullptr) {
         expert_pool_->quiesce();
     }
-    clear_cache();
+    recurrent_hooks_.clear_cache();
     weights_->on_weights_parked();
     weights_parked_ = true;
 }
@@ -3118,19 +3126,22 @@ scheduler::BackendMemoryStats Qwen4_35bBackend::memory_stats() const noexcept {
         .pinned_vision_bytes = weights_->pinned_vision_bytes(),
         .moe_hot_experts =
             (arena != nullptr) ? static_cast<uint32_t>(arena->stats().hot_expert_count) : 0U,
-        .moe_total_experts =
-            static_cast<uint32_t>(cfg.num_hidden_layers) * static_cast<uint32_t>(cfg.num_experts),
+        .moe_total_experts = static_cast<uint32_t>(cfg.text.num_hidden_layers) *
+                             static_cast<uint32_t>(cfg.moe.num_experts),
         .vram_gdn_bytes = gdn_m.vram_bytes,
         .pinned_gdn_snapshot_bytes = gdn_snap_pinned,
         .host_ple_bytes = weights_->ple_backing().host_ple_bytes,
     };
 }
 
-void Qwen4_35bBackend::fill_moe_metrics(scheduler::EngineMetrics& out) const noexcept {
+void Qwen4_35bBackend::fill_backend_metrics(scheduler::EngineMetrics& out) const noexcept {
     Qwen4_35bBackendOps::drain_pending_moe_gpu_timing(*this);
     out.moe.gpu_time_us = moe_gpu_time_us_;
     out.moe.cpu_time_us = telemetry_.moe_cpu_time_us;
     out.moe.cold_experts_total = telemetry_.moe_cold_experts_total;
+    if (snapshot_cache_ != nullptr) {
+        snapshot_cache_->fill_gdn_cache_metrics(out);
+    }
 }
 
 scheduler::BackendMediaInfo Qwen4_35bBackend::media_info() const noexcept {
@@ -3210,7 +3221,7 @@ Qwen4_35bBackend::encode_request_media(uint64_t request_id,
     }
 
     const size_t embed_bytes = static_cast<size_t>(total_merged) *
-                               static_cast<size_t>(weights_->meta().config.hidden_size) *
+                               static_cast<size_t>(weights_->meta().config.text.hidden_size) *
                                sizeof(__nv_bfloat16);
     const size_t needed_pages =
         static_cast<size_t>(round_up_u64(embed_bytes, kVmmPageBytes) / kVmmPageBytes);
@@ -3322,8 +3333,8 @@ Qwen4TargetViews Qwen4_35bBackend::target_views() const noexcept {
         .d_lm_head_scale_inv = tv.lm_head.d_scale_inv,
         .d_embed_tokens_bf16 = tv.embed_table_dev,
         .embed_is_uva = tv.embed_is_uva,
-        .vocab_size = meta.config.vocab_size,
-        .hidden_size = meta.config.hidden_size,
+        .vocab_size = meta.config.vocab.vocab_size,
+        .hidden_size = meta.config.text.hidden_size,
         .layer_tap_va = external_layer_tap_va_,
         .layer_tap_cfg = meta.layer_tap_cfg,
     };

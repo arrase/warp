@@ -214,31 +214,31 @@ TEST(Qwen4_35bConfigTest, ParsesFullMultimodalMetaAndHelpers) {
     const Qwen4_35bConfig& cfg = *res.value;
 
     EXPECT_EQ(cfg.model_id, "qwen4:35b-a3b");
-    EXPECT_EQ(cfg.num_hidden_layers, 40);
-    EXPECT_EQ(cfg.hidden_size, 2048);
-    EXPECT_EQ(cfg.hc_count, 4U);
-    EXPECT_EQ(cfg.hc_lowrank, 256U);
-    EXPECT_EQ(cfg.num_attention_heads, 16);
-    EXPECT_EQ(cfg.num_key_value_heads, 2);
-    EXPECT_EQ(cfg.head_dim, 256);
-    EXPECT_FLOAT_EQ(cfg.partial_rotary_factor, 0.25F);
-    EXPECT_EQ(cfg.rotary_dim, 64U);
-    EXPECT_FLOAT_EQ(cfg.rope_theta, 1.0e7F);
-    EXPECT_EQ(cfg.mrope_section, (std::array<uint32_t, 3U>{11U, 11U, 10U}));
-    EXPECT_TRUE(cfg.mrope_interleaved);
-    EXPECT_FLOAT_EQ(cfg.rms_norm_eps, 1.0e-6F);
-    EXPECT_EQ(cfg.output_gate, gdn::GdnGate::Sigmoid);
-    EXPECT_EQ(cfg.num_experts, 256);
-    EXPECT_EQ(cfg.num_experts_per_tok, 8);
-    EXPECT_EQ(cfg.moe_intermediate_size, 512);
-    EXPECT_EQ(cfg.shared_expert_intermediate_size, 512);
-    EXPECT_EQ(cfg.vocab_size, 248320);
-    EXPECT_EQ(cfg.max_position_embeddings, 1048576);
-    EXPECT_FALSE(cfg.tie_word_embeddings);
+    EXPECT_EQ(cfg.text.num_hidden_layers, 40);
+    EXPECT_EQ(cfg.text.hidden_size, 2048);
+    EXPECT_EQ(cfg.text.hc_count, 4U);
+    EXPECT_EQ(cfg.text.hc_lowrank, 256U);
+    EXPECT_EQ(cfg.text.num_attention_heads, 16);
+    EXPECT_EQ(cfg.text.num_key_value_heads, 2);
+    EXPECT_EQ(cfg.text.head_dim, 256);
+    EXPECT_FLOAT_EQ(cfg.text.partial_rotary_factor, 0.25F);
+    EXPECT_EQ(cfg.text.rotary_dim, 64U);
+    EXPECT_FLOAT_EQ(cfg.text.rope_theta, 1.0e7F);
+    EXPECT_EQ(cfg.text.mrope_section, (std::array<uint32_t, 3U>{11U, 11U, 10U}));
+    EXPECT_TRUE(cfg.text.mrope_interleaved);
+    EXPECT_FLOAT_EQ(cfg.text.rms_norm_eps, 1.0e-6F);
+    EXPECT_EQ(cfg.gdn.output_gate, gdn::GdnGate::Sigmoid);
+    EXPECT_EQ(cfg.moe.num_experts, 256);
+    EXPECT_EQ(cfg.moe.num_experts_per_tok, 8);
+    EXPECT_EQ(cfg.moe.moe_intermediate_size, 512);
+    EXPECT_EQ(cfg.moe.shared_expert_intermediate_size, 512);
+    EXPECT_EQ(cfg.vocab.vocab_size, 248320);
+    EXPECT_EQ(cfg.vocab.max_position_embeddings, 1048576);
+    EXPECT_FALSE(cfg.vocab.tie_word_embeddings);
 
     // Critical PLE EOS invariant: 248044 (<|endoftext|>), NEVER 248046 (<|im_end|>).
-    EXPECT_EQ(cfg.bos_token_id, kEosEndOfText);
-    EXPECT_EQ(cfg.eos_token_id, kEosEndOfText);
+    EXPECT_EQ(cfg.vocab.bos_token_id, kEosEndOfText);
+    EXPECT_EQ(cfg.vocab.eos_token_id, kEosEndOfText);
     EXPECT_EQ(cfg.ple.eos_token_id, static_cast<int64_t>(kEosEndOfText));
     EXPECT_NE(cfg.ple.eos_token_id, static_cast<int64_t>(kImEnd));
     EXPECT_EQ(cfg.ple.ple_layer_ids, (std::vector<uint32_t>{2U}));
@@ -246,25 +246,25 @@ TEST(Qwen4_35bConfigTest, ParsesFullMultimodalMetaAndHelpers) {
     EXPECT_EQ(cfg.ple.row_count, 160003584ULL);
 
     // Layer schedules (3:1 GDN:QSA, PLE on 0-based layer 1).
-    EXPECT_EQ(cfg.num_gdn_layers, 30);
-    EXPECT_EQ(cfg.num_qsa_layers, 10);
-    ASSERT_EQ(cfg.is_qsa_layer.size(), 40U);
-    ASSERT_EQ(cfg.gdn_layer_index.size(), 40U);
-    ASSERT_EQ(cfg.qsa_layer_index.size(), 40U);
-    ASSERT_EQ(cfg.is_ple_layer.size(), 40U);
+    EXPECT_EQ(cfg.schedule.num_gdn_layers, 30);
+    EXPECT_EQ(cfg.schedule.num_qsa_layers, 10);
+    ASSERT_EQ(cfg.schedule.is_qsa_layer.size(), 40U);
+    ASSERT_EQ(cfg.schedule.gdn_layer_index.size(), 40U);
+    ASSERT_EQ(cfg.schedule.qsa_layer_index.size(), 40U);
+    ASSERT_EQ(cfg.schedule.is_ple_layer.size(), 40U);
     int gdn_seen = 0;
     int qsa_seen = 0;
     for (int l = 0; l < 40; ++l) {
         const bool expect_qsa = ((l % 4) == 3);
-        EXPECT_EQ(cfg.is_qsa_layer[static_cast<size_t>(l)], expect_qsa);
+        EXPECT_EQ(cfg.schedule.is_qsa_layer[static_cast<size_t>(l)], expect_qsa);
         if (expect_qsa) {
-            EXPECT_EQ(cfg.qsa_layer_index[static_cast<size_t>(l)], qsa_seen++);
-            EXPECT_EQ(cfg.gdn_layer_index[static_cast<size_t>(l)], -1);
+            EXPECT_EQ(cfg.schedule.qsa_layer_index[static_cast<size_t>(l)], qsa_seen++);
+            EXPECT_EQ(cfg.schedule.gdn_layer_index[static_cast<size_t>(l)], -1);
         } else {
-            EXPECT_EQ(cfg.gdn_layer_index[static_cast<size_t>(l)], gdn_seen++);
-            EXPECT_EQ(cfg.qsa_layer_index[static_cast<size_t>(l)], -1);
+            EXPECT_EQ(cfg.schedule.gdn_layer_index[static_cast<size_t>(l)], gdn_seen++);
+            EXPECT_EQ(cfg.schedule.qsa_layer_index[static_cast<size_t>(l)], -1);
         }
-        EXPECT_EQ(cfg.is_ple_layer[static_cast<size_t>(l)], l == 1);
+        EXPECT_EQ(cfg.schedule.is_ple_layer[static_cast<size_t>(l)], l == 1);
     }
 
     // ReasoningDialect & special tokens.
@@ -294,13 +294,13 @@ TEST(Qwen4_35bConfigTest, ParsesFullMultimodalMetaAndHelpers) {
     EXPECT_EQ(cfg.vision.temporal_patch_size, 2U);
     EXPECT_EQ(cfg.vision.num_position_embeddings, 2304U);
     EXPECT_FLOAT_EQ(cfg.vision.rope_theta, 10000.0F);
-    EXPECT_EQ(cfg.vision.encoder_borrow_pages, 456U);
+    EXPECT_EQ(cfg.vision.layout.encoder_borrow_pages, 456U);
     EXPECT_EQ(cfg.vision.side_multiple(), 32U);
     EXPECT_EQ(cfg.vision.max_patches(), 65536U);
     EXPECT_EQ(cfg.vision.max_tokens_per_image(), 16384U);
     EXPECT_EQ(cfg.vision.max_rgb8_bytes(), 48ULL * kMiB);
-    EXPECT_EQ(cfg.vision.layer_offsets.size(), 27U);
-    EXPECT_EQ(cfg.vision.layer_sizes.size(), 27U);
+    EXPECT_EQ(cfg.vision.layout.layer_offsets.size(), 27U);
+    EXPECT_EQ(cfg.vision.layout.layer_sizes.size(), 27U);
 
     // Primitive config helpers & strict KV codec rejection of BF16.
     EXPECT_EQ(gdn::validate_gdn_config(cfg.to_gdn_config()), WARP_OK);
@@ -379,9 +379,9 @@ TEST(Qwen4_35bConfigTest, ParsesRealGoldenWarpFileIfPresent) {
     auto cfg_res = parse_qwen4_35b_config(*meta_res.value, &(*vocab_res.value));
     ASSERT_TRUE(cfg_res.ok()) << cfg_res.error;
     const Qwen4_35bConfig& cfg = *cfg_res.value;
-    EXPECT_EQ(cfg.num_hidden_layers, 40);
-    EXPECT_EQ(cfg.num_gdn_layers, 30);
-    EXPECT_EQ(cfg.num_qsa_layers, 10);
+    EXPECT_EQ(cfg.text.num_hidden_layers, 40);
+    EXPECT_EQ(cfg.schedule.num_gdn_layers, 30);
+    EXPECT_EQ(cfg.schedule.num_qsa_layers, 10);
     EXPECT_EQ(cfg.ple.ple_zero_based_layers, (std::vector<uint32_t>{1U}));
     EXPECT_EQ(cfg.ple.eos_token_id, static_cast<int64_t>(kEosEndOfText));
     EXPECT_TRUE(cfg.vision.present);

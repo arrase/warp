@@ -435,8 +435,9 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
                                         ModelFootprintSpec& spec) noexcept {
     const scheduler::EngineModelInfo& info = facade.model_info();
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
-    const MoeArena* moe = facade.moe_arena();
-    const gdn::GdnStatePool* gdn = facade.gdn_state_pool();
+    const scheduler::EngineArenaHandles arenas = facade.arena_handles();
+    const MoeArena* moe = arenas.moe_arena;
+    const gdn::GdnStatePool* gdn = arenas.gdn_state_pool;
     const uint64_t live_moe_bytes = facade_vram_moe_bytes(mem, moe);
     const uint32_t live_moe_total = facade_moe_total_experts(mem, moe);
     const bool is_moe = (moe != nullptr || live_moe_total > 0U || live_moe_bytes > 0ULL);
@@ -540,7 +541,9 @@ resolve_kv_block_caps(const detail::LoadedModelEntry& entry, uint64_t planned_sw
     if (entry.kind != ModelKind::Generate || entry.chat_facade == nullptr) {
         return {0U, 0U};
     }
-    auto [swa_cap, global_cap] = entry.chat_facade->available_kv_blocks();
+    const scheduler::EngineAvailability avail = entry.chat_facade->availability();
+    uint32_t swa_cap = avail.available_swa_kv_blocks;
+    uint32_t global_cap = avail.available_global_kv_blocks;
     constexpr uint64_t kBlocksPer2MiBPage = kVmmPageBytes / kKvSubBlock64KiB;
     if (swa_cap == 0U && planned_swa_pages > 0ULL) {
         swa_cap = clamp_u64_to_u32(planned_swa_pages * kBlocksPer2MiBPage);
@@ -624,34 +627,35 @@ void sync_admission_media_caps(detail::ModelAdmissionRecord& rec,
     using enum ModelKind;
     if (entry.kind == Generate && entry.chat_facade != nullptr) {
         const scheduler::MediaCapabilities media_caps = entry.chat_facade->media_capabilities();
-        rec.supports_vision.store(media_caps.vision.supported);
-        rec.supports_audio.store(media_caps.audio.supported);
-        rec.vision_side_multiple.store(media_caps.vision.side_multiple > 0U
-                                           ? media_caps.vision.side_multiple
-                                           : kDefaultVisionSideMultiple);
-        rec.vision_max_tokens_per_image.store(media_caps.vision.max_tokens_per_image > 0U
-                                                  ? media_caps.vision.max_tokens_per_image
-                                                  : kDefaultVisionMaxTokensPerImage);
-        rec.vision_media_embed_va_bytes.store(media_caps.vision.media_embed_va_bytes > 0ULL
-                                                  ? media_caps.vision.media_embed_va_bytes
-                                                  : kDefaultMediaEmbedVaBytes);
-        rec.vision_is_causal.store(media_caps.vision.vision_is_causal);
+        rec.media.supports_vision.store(media_caps.vision.supported);
+        rec.media.supports_audio.store(media_caps.audio.supported);
+        rec.media.vision_side_multiple.store(media_caps.vision.side_multiple > 0U
+                                                 ? media_caps.vision.side_multiple
+                                                 : kDefaultVisionSideMultiple);
+        rec.media.vision_max_tokens_per_image.store(media_caps.vision.max_tokens_per_image > 0U
+                                                        ? media_caps.vision.max_tokens_per_image
+                                                        : kDefaultVisionMaxTokensPerImage);
+        rec.media.vision_media_embed_va_bytes.store(media_caps.vision.media_embed_va_bytes > 0ULL
+                                                        ? media_caps.vision.media_embed_va_bytes
+                                                        : kDefaultMediaEmbedVaBytes);
+        rec.media.vision_is_causal.store(media_caps.vision.vision_is_causal);
     } else if (entry.kind == Embed && entry.embed_facade != nullptr) {
         const EmbedModelSpec es = entry.embed_facade->spec();
-        rec.supports_vision.store(es.supports_vision &&
-                                  es.vision_mode != WARP_VISION_MODE_DISABLED);
-        rec.supports_audio.store(es.supports_audio && es.audio_mode != WARP_AUDIO_MODE_DISABLED);
-        rec.vision_side_multiple.store(kDefaultVisionSideMultiple);
-        rec.vision_max_tokens_per_image.store(kDefaultVisionMaxTokensPerImage);
-        rec.vision_media_embed_va_bytes.store(kDefaultMediaEmbedVaBytes);
-        rec.vision_is_causal.store(false);
+        rec.media.supports_vision.store(es.supports_vision &&
+                                        es.vision_mode != WARP_VISION_MODE_DISABLED);
+        rec.media.supports_audio.store(es.supports_audio &&
+                                       es.audio_mode != WARP_AUDIO_MODE_DISABLED);
+        rec.media.vision_side_multiple.store(kDefaultVisionSideMultiple);
+        rec.media.vision_max_tokens_per_image.store(kDefaultVisionMaxTokensPerImage);
+        rec.media.vision_media_embed_va_bytes.store(kDefaultMediaEmbedVaBytes);
+        rec.media.vision_is_causal.store(false);
     } else {
-        rec.supports_vision.store(false);
-        rec.supports_audio.store(false);
-        rec.vision_side_multiple.store(0U);
-        rec.vision_max_tokens_per_image.store(0U);
-        rec.vision_media_embed_va_bytes.store(0ULL);
-        rec.vision_is_causal.store(false);
+        rec.media.supports_vision.store(false);
+        rec.media.supports_audio.store(false);
+        rec.media.vision_side_multiple.store(0U);
+        rec.media.vision_max_tokens_per_image.store(0U);
+        rec.media.vision_media_embed_va_bytes.store(0ULL);
+        rec.media.vision_is_causal.store(false);
     }
 }
 
@@ -687,6 +691,7 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
 [[nodiscard]] RegisteredModelRecord build_governor_record(const detail::LoadedModelEntry& entry,
                                                           ModelLifecycleState state,
                                                           uint64_t last_active_ns) {
+    using enum ModelLifecycleState;
     RegisteredModelRecord rec{};
     rec.model_id = entry.model_id;
     rec.spec = entry.spec;
@@ -696,26 +701,19 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.in_flight_requests = (entry.admission != nullptr) ? entry.admission->slot.in_flight() : 0U;
     rec.last_active_ns = last_active_ns;
     rec.vram_weights_bytes = entry.mem.vram_weights_bytes;
-    rec.moe.vram_budget_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.moe.vram_budget_bytes : 0ULL;
-    rec.moe.vram_mapped_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.moe.vram_bytes : 0ULL;
-    rec.moe.hot_experts =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.moe.hot_experts : 0U;
+    rec.moe.vram_budget_bytes = (state != RamParked) ? entry.mem.moe.vram_budget_bytes : 0ULL;
+    rec.moe.vram_mapped_bytes = (state != RamParked) ? entry.mem.moe.vram_bytes : 0ULL;
+    rec.moe.hot_experts = (state != RamParked) ? entry.mem.moe.hot_experts : 0U;
     rec.moe.total_experts = entry.mem.moe.total_experts;
     rec.vram_kv_budget_bytes = entry.mem.vram_kv_budget_bytes;
-    if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
-        state != ModelLifecycleState::RamParked) {
+    if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr && state != RamParked) {
         const scheduler::EngineMemorySnapshot mem = entry.chat_facade->memory_snapshot();
         rec.vram_kv_mapped_bytes = mem.kv_swa_mapped_bytes + mem.kv_global_mapped_bytes;
     }
-    rec.vram_gdn_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_gdn_bytes : 0ULL;
+    rec.vram_gdn_bytes = (state != RamParked) ? entry.mem.vram_gdn_bytes : 0ULL;
     rec.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
-    rec.vision.vram_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.vision.vram_bytes : 0ULL;
-    rec.audio.vram_bytes =
-        (state != ModelLifecycleState::RamParked) ? entry.mem.audio.vram_bytes : 0ULL;
+    rec.vision.vram_bytes = (state != RamParked) ? entry.mem.vision.vram_bytes : 0ULL;
+    rec.audio.vram_bytes = (state != RamParked) ? entry.mem.audio.vram_bytes : 0ULL;
     rec.persistent_scratch_bytes = entry.mem.persistent_scratch_bytes;
     rec.vision.pinned_bytes = entry.mem.vision.pinned_bytes;
     rec.audio.pinned_bytes = entry.mem.audio.pinned_bytes;
@@ -1740,8 +1738,8 @@ struct EmbedMediaPayloadCtx {
 
     const auto* const base_bytes = static_cast<const std::byte*>(lease.data);
     const uint64_t min_media_offset = std::max(items_end, seq_idx_end);
-    const bool supports_vision = rec.supports_vision.load();
-    const bool supports_audio = rec.supports_audio.load();
+    const bool supports_vision = rec.media.supports_vision.load();
+    const bool supports_audio = rec.media.supports_audio.load();
     std::vector prev_end_per_seq(static_cast<size_t>(hdr.batch_size), 0U);
     out_spans.reserve(hdr.item_count);
 
@@ -1760,8 +1758,8 @@ struct EmbedMediaPayloadCtx {
         const EmbedMediaPayloadCtx media_ctx{
             .min_media_offset = min_media_offset,
             .total_payload_bytes = hdr.total_payload_bytes,
-            .vision_side_multiple = rec.vision_side_multiple.load(),
-            .vision_max_tokens_per_image = rec.vision_max_tokens_per_image.load(),
+            .vision_side_multiple = rec.media.vision_side_multiple.load(),
+            .vision_max_tokens_per_image = rec.media.vision_max_tokens_per_image.load(),
             .supports_vision = supports_vision,
             .supports_audio = supports_audio,
             .base_bytes = base_bytes,
@@ -2016,7 +2014,8 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     const scheduler::EngineModelInfo& info = entry.chat_facade->model_info();
     const scheduler::EngineMetrics init_metrics = entry.chat_facade->metrics();
     const scheduler::EngineMemorySnapshot mem = entry.chat_facade->memory_snapshot();
-    const MoeArena* moe = entry.chat_facade->moe_arena();
+    const scheduler::EngineArenaHandles arenas = entry.chat_facade->arena_handles();
+    const MoeArena* moe = arenas.moe_arena;
     entry.mem.vram_weights_bytes = facade_total_vram_weights_bytes(*entry.chat_facade, mem);
     entry.mem.moe.vram_bytes = facade_vram_moe_bytes(mem, moe);
     entry.mem.moe.hot_experts = facade_moe_hot_experts(mem, moe);
@@ -2033,7 +2032,7 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     } else if (plan.feasibility.vram_kv_budget_bytes > 0ULL) {
         entry.mem.vram_kv_budget_bytes = plan.feasibility.vram_kv_budget_bytes;
     }
-    const gdn::GdnStatePool* gdn = entry.chat_facade->gdn_state_pool();
+    const gdn::GdnStatePool* gdn = arenas.gdn_state_pool;
     const uint64_t live_gdn_vram = facade_vram_gdn_bytes(mem, gdn);
     entry.mem.vram_gdn_bytes =
         (live_gdn_vram > 0ULL || gdn != nullptr) ? live_gdn_vram : plan.feasibility.vram_gdn_bytes;
@@ -2080,7 +2079,7 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
 
     scheduler::PipeAEngineFacade* raw_chat = entry.chat_facade.get();
     parkable_arenas = raw_chat->weight_arenas();
-    if (MoeArena* raw_moe = raw_chat->moe_arena(); raw_moe != nullptr) {
+    if (MoeArena* raw_moe = raw_chat->arena_handles().moe_arena; raw_moe != nullptr) {
         unmap_only_hooks.push_back(UnmapOnlyHook{
             .mapped_pages_fn = [raw_moe]() noexcept { return raw_moe->stats().mapped_pages; },
             .retract_all_fn =
@@ -2215,8 +2214,8 @@ capture_reconfig_snapshot(const detail::LoadedModelEntry& entry) noexcept {
 }
 
 void sync_gdn_pinned_ram_delta(detail::HostMemoryUsage& host, uint64_t live_gdn_pinned) noexcept {
-    const uint64_t prev_gdn_pinned = host.pinned_gdn_snapshot_bytes;
-    if (live_gdn_pinned >= prev_gdn_pinned) {
+    if (const uint64_t prev_gdn_pinned = host.pinned_gdn_snapshot_bytes;
+        live_gdn_pinned >= prev_gdn_pinned) {
         host.pinned_ram_bytes += (live_gdn_pinned - prev_gdn_pinned);
     } else {
         host.pinned_ram_bytes =
@@ -2228,7 +2227,8 @@ void sync_gdn_pinned_ram_delta(detail::HostMemoryUsage& host, uint64_t live_gdn_
 void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept {
     scheduler::PipeAEngineFacade& facade = *entry.chat_facade;
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
-    const MoeArena* moe = facade.moe_arena();
+    const scheduler::EngineArenaHandles arenas = facade.arena_handles();
+    const MoeArena* moe = arenas.moe_arena;
     entry.mem.vram_weights_bytes = facade_total_vram_weights_bytes(facade, mem);
     entry.mem.moe.vram_bytes = facade_vram_moe_bytes(mem, moe);
     entry.mem.moe.hot_experts = facade_moe_hot_experts(mem, moe);
@@ -2239,7 +2239,7 @@ void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept
     const scheduler::MediaCapabilities media_caps = facade.media_capabilities();
     entry.mem.vision.vram_bytes = mem.vram_vision_bytes;
     entry.mem.vision.pinned_bytes = mem.pinned_vision_bytes;
-    const gdn::GdnStatePool* gdn = facade.gdn_state_pool();
+    const gdn::GdnStatePool* gdn = arenas.gdn_state_pool;
     if (const uint64_t live_gdn_vram = facade_vram_gdn_bytes(mem, gdn);
         live_gdn_vram > 0ULL || gdn != nullptr) {
         entry.mem.vram_gdn_bytes = live_gdn_vram;
@@ -2275,7 +2275,7 @@ void rollback_facade_reconfigure(detail::LoadedModelEntry& entry,
 
 [[nodiscard]] uint64_t
 compute_generate_pinned_moe_bytes(const detail::LoadedModelEntry& entry) noexcept {
-    if (const MoeArena* moe = entry.chat_facade->moe_arena(); moe != nullptr) {
+    if (const MoeArena* moe = entry.chat_facade->arena_handles().moe_arena; moe != nullptr) {
         return (moe->config().backing_mode == MoeBackingMode::HybridPinned)
                    ? round_up_u64(moe->config().host_experts_bytes, 4096ULL)
                    : 0ULL;
@@ -2292,7 +2292,8 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
     if (active) {
         sync_active_generate_facade_stats(entry);
-        if (entry.mem.vram_gdn_bytes == 0ULL && entry.chat_facade->gdn_state_pool() == nullptr) {
+        if (entry.mem.vram_gdn_bytes == 0ULL &&
+            entry.chat_facade->arena_handles().gdn_state_pool == nullptr) {
             entry.mem.vram_gdn_bytes = plan.feasibility.vram_gdn_bytes;
         }
         entry.mem.vram_kv_budget_bytes = (mem.kv_budget_bytes > 0ULL)
@@ -2564,6 +2565,19 @@ void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
     dst.host_ple_bytes = snap.mem.host.ple_bytes;
 }
 
+struct MediaTelemetry {
+    uint64_t vram_vision_bytes = 0ULL;
+    uint64_t pinned_vision_bytes = 0ULL;
+    uint64_t vram_audio_bytes = 0ULL;
+    uint64_t pinned_audio_bytes = 0ULL;
+    warp_vision_mode_t vision_mode = WARP_VISION_MODE_DISABLED;
+    warp_audio_mode_t audio_mode = WARP_AUDIO_MODE_DISABLED;
+    bool has_vision_mode = false;
+    bool has_audio_mode = false;
+    bool has_vision = false;
+    bool has_audio = false;
+};
+
 struct ModelTelemetry {
     std::string model_id;
     uint64_t vram_weights_bytes = 0ULL;
@@ -2574,20 +2588,11 @@ struct ModelTelemetry {
     uint64_t host_ple_bytes = 0ULL;
     uint64_t vram_graphs_bytes = 0ULL;
     uint64_t vram_moe_bytes = 0ULL;
-    uint64_t vram_vision_bytes = 0ULL;
-    uint64_t pinned_vision_bytes = 0ULL;
-    uint64_t vram_audio_bytes = 0ULL;
-    uint64_t pinned_audio_bytes = 0ULL;
+    MediaTelemetry media{};
     uint32_t moe_hot_experts = 0U;
     uint32_t moe_total_experts = 0U;
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_DISABLED;
-    warp_vision_mode_t vision_mode = WARP_VISION_MODE_DISABLED;
-    warp_audio_mode_t audio_mode = WARP_AUDIO_MODE_DISABLED;
     bool has_speculative = false;
-    bool has_vision_mode = false;
-    bool has_audio_mode = false;
-    bool has_vision = false;
-    bool has_audio = false;
     bool has_gdn_ple = false;
 };
 
@@ -2639,8 +2644,8 @@ void apply_model_telemetry_locked(std::vector<detail::ModelSnapshot>& snapshots,
     snap->mem.vram_kv_bytes = tel.vram_kv_bytes;
     snap->mem.vram_graphs_bytes = tel.vram_graphs_bytes;
     snap->mem.moe.vram_bytes = tel.vram_moe_bytes;
-    snap->mem.vision.vram_bytes = tel.vram_vision_bytes;
-    snap->mem.vision.pinned_bytes = tel.pinned_vision_bytes;
+    snap->mem.vision.vram_bytes = tel.media.vram_vision_bytes;
+    snap->mem.vision.pinned_bytes = tel.media.pinned_vision_bytes;
     snap->mem.moe.hot_experts = tel.moe_hot_experts;
     snap->mem.moe.total_experts = tel.moe_total_experts;
     if (tel.has_gdn_ple) {
@@ -2652,15 +2657,15 @@ void apply_model_telemetry_locked(std::vector<detail::ModelSnapshot>& snapshots,
     if (tel.has_speculative) {
         snap->active_config.speculative = tel.speculative;
     }
-    if (tel.has_vision_mode) {
-        snap->active_config.vision_mode = tel.vision_mode;
-        snap->mem.vision.present = tel.has_vision;
-        snap->mem.audio.present = tel.has_audio;
+    if (tel.media.has_vision_mode) {
+        snap->active_config.vision_mode = tel.media.vision_mode;
+        snap->mem.vision.present = tel.media.has_vision;
+        snap->mem.audio.present = tel.media.has_audio;
     }
-    if (tel.has_audio_mode) {
-        snap->mem.audio.vram_bytes = tel.vram_audio_bytes;
-        snap->mem.audio.pinned_bytes = tel.pinned_audio_bytes;
-        snap->active_config.audio_mode = tel.audio_mode;
+    if (tel.media.has_audio_mode) {
+        snap->mem.audio.vram_bytes = tel.media.vram_audio_bytes;
+        snap->mem.audio.pinned_bytes = tel.media.pinned_audio_bytes;
+        snap->active_config.audio_mode = tel.media.audio_mode;
     }
 }
 
@@ -2687,7 +2692,7 @@ void apply_pipe_b_runtime_budget(BudgetSnapshot& budget, uint64_t pipe_b_scratch
         planned_moe_pages == 0ULL) {
         return nullptr;
     }
-    MoeArena* moe = entry.chat_facade->moe_arena();
+    MoeArena* moe = entry.chat_facade->arena_handles().moe_arena;
     if (moe != nullptr) {
         old_cap_out = moe->stats().max_pages;
         (void)moe->set_page_cap(static_cast<size_t>(planned_moe_pages));
@@ -3191,7 +3196,7 @@ struct ModelLifecycleOps {
         template <typename Fn, typename Fallback> auto with_moe(Fn&& fn, Fallback fallback) const {
             return with_chat(
                 [&fn, fallback](scheduler::PipeAEngineFacade& chat) {
-                    MoeArena* const moe = chat.moe_arena();
+                    MoeArena* const moe = chat.arena_handles().moe_arena;
                     if (moe == nullptr) {
                         return fallback;
                     }
@@ -3277,7 +3282,8 @@ struct ModelLifecycleOps {
         scheduler::PipeAEngineFacade& facade = *entry.chat_facade;
         const scheduler::EngineMetrics m = facade.metrics();
         const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
-        const MoeArena* moe = facade.moe_arena();
+        const scheduler::EngineArenaHandles arenas = facade.arena_handles();
+        const MoeArena* moe = arenas.moe_arena;
         const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
         const uint32_t facade_moe_total = facade_moe_total_experts(mem, moe);
         const uint32_t live_moe_total =
@@ -3303,7 +3309,7 @@ struct ModelLifecycleOps {
             live_weights = facade_total_vram_weights_bytes(facade, mem);
             live_moe_bytes = facade_vram_moe_bytes(mem, moe);
             live_vision_vram = mem.vram_vision_bytes;
-            const gdn::GdnStatePool* gdn = facade.gdn_state_pool();
+            const gdn::GdnStatePool* gdn = arenas.gdn_state_pool;
             const uint64_t facade_gdn_vram = facade_vram_gdn_bytes(mem, gdn);
             live_gdn_vram = (facade_gdn_vram > 0ULL || gdn != nullptr) ? facade_gdn_vram
                                                                        : entry.mem.vram_gdn_bytes;
@@ -3357,16 +3363,19 @@ struct ModelLifecycleOps {
             .host_ple_bytes = live_ple_host,
             .vram_graphs_bytes = graphs_bytes,
             .vram_moe_bytes = live_moe_bytes,
-            .vram_vision_bytes = live_vision_vram,
-            .pinned_vision_bytes = live_vision_pinned,
+            .media =
+                MediaTelemetry{
+                    .vram_vision_bytes = live_vision_vram,
+                    .pinned_vision_bytes = live_vision_pinned,
+                    .vision_mode = entry.active_config.vision_mode,
+                    .has_vision_mode = true,
+                    .has_vision = entry.mem.vision.present,
+                    .has_audio = entry.mem.audio.present,
+                },
             .moe_hot_experts = live_moe_hot,
             .moe_total_experts = live_moe_total,
             .speculative = entry.active_config.speculative,
-            .vision_mode = entry.active_config.vision_mode,
             .has_speculative = true,
-            .has_vision_mode = true,
-            .has_vision = entry.mem.vision.present,
-            .has_audio = entry.mem.audio.present,
             .has_gdn_ple = true,
         };
     }
@@ -3438,7 +3447,7 @@ struct ModelLifecycleOps {
         if (stored.kind != ModelKind::Generate || stored.chat_facade == nullptr) {
             return;
         }
-        MoeArena* const initial_moe = stored.chat_facade->moe_arena();
+        MoeArena* const initial_moe = stored.chat_facade->arena_handles().moe_arena;
         if (initial_moe == nullptr) {
             return;
         }
@@ -3465,7 +3474,7 @@ struct ModelLifecycleOps {
         desc.callbacks.restore_pages_fn = [ctx](size_t max_pages) {
             return ctx->with_chat(
                 [max_pages](scheduler::PipeAEngineFacade& chat) {
-                    return (chat.moe_arena() != nullptr)
+                    return (chat.arena_handles().moe_arena != nullptr)
                                ? chat.restore_borrowed_moe_pages(max_pages)
                                : size_t{0U};
                 },
@@ -3520,12 +3529,12 @@ struct ModelLifecycleOps {
         const std::string arena_id = stored.model_id + ":va_gdn";
         (void)eng.rt_.governor.unregister_arena(arena_id);
 
-        const gdn::GdnStatePool* pool = stored.chat_facade->gdn_state_pool();
+        const gdn::GdnStatePool* pool = stored.chat_facade->arena_handles().gdn_state_pool;
         const uint64_t facade_gdn_bytes =
             facade_vram_gdn_bytes(stored.chat_facade->memory_snapshot(), pool);
-        const bool has_gdn = (pool != nullptr) || (facade_gdn_bytes > 0ULL) ||
-                             (stored.mem.vram_gdn_bytes > 0ULL) || stored.spec.has_gdn_state();
-        if (!has_gdn) {
+        if (const bool has_gdn = (pool != nullptr) || (facade_gdn_bytes > 0ULL) ||
+                                 (stored.mem.vram_gdn_bytes > 0ULL) || stored.spec.has_gdn_state();
+            !has_gdn) {
             return;
         }
 
@@ -3546,7 +3555,8 @@ struct ModelLifecycleOps {
         gdn_desc.callbacks.mapped_pages_fn = [ctx] {
             return ctx->with_entry(
                 [](const detail::LoadedModelEntry& entry) {
-                    if (const gdn::GdnStatePool* gdn = entry.chat_facade->gdn_state_pool();
+                    if (const gdn::GdnStatePool* gdn =
+                            entry.chat_facade->arena_handles().gdn_state_pool;
                         gdn != nullptr && gdn->valid()) {
                         return gdn->metrics().mapped_pages;
                     }
@@ -3747,7 +3757,7 @@ struct ModelLifecycleOps {
         if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
             sync_active_generate_facade_stats(entry);
             if (entry.mem.vram_gdn_bytes == 0ULL &&
-                entry.chat_facade->gdn_state_pool() == nullptr) {
+                entry.chat_facade->arena_handles().gdn_state_pool == nullptr) {
                 entry.mem.vram_gdn_bytes = out_plan.feasibility.vram_gdn_bytes;
             }
         }
@@ -3773,6 +3783,72 @@ struct ModelLifecycleOps {
         }
         (void)eng.rt_.residency_manager->update_model_arenas(entry.model_id,
                                                              entry.chat_facade->weight_arenas());
+    }
+
+    [[nodiscard]] static size_t
+    current_moe_page_cap(const WarpEngine::LoadedModelEntry& entry) noexcept {
+        if (entry.kind != ModelKind::Generate || entry.chat_facade == nullptr) {
+            return 0U;
+        }
+        const MoeArena* moe = entry.chat_facade->arena_handles().moe_arena;
+        return (moe != nullptr) ? moe->stats().max_pages : 0U;
+    }
+
+    [[nodiscard]] static warp_model_load_result_t
+    build_reconfig_load_result(const WarpEngine::LoadedModelEntry& entry,
+                               const LoadPlanOutcome& plan) noexcept {
+        const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+        const uint64_t gdn_slot_bytes =
+            (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr)
+                ? facade_vram_gdn_slot_bytes(entry.chat_facade->arena_handles().gdn_state_pool)
+                : 0ULL;
+        return make_load_result_from_plan(
+            plan, LoadResultOverrides{
+                      .residency = entry.residency,
+                      .vram_weights = active ? entry.mem.vram_weights_bytes : 0ULL,
+                      .vram_kv_budget = active ? entry.mem.vram_kv_budget_bytes : 0ULL,
+                      .vram_gdn = active ? entry.mem.vram_gdn_bytes : 0ULL,
+                      .vram_gdn_slot = gdn_slot_bytes,
+                      .pinned_ram = entry.mem.host.pinned_ram_bytes,
+                      .vision_mode = entry.active_config.vision_mode,
+                      .vram_vision = active ? entry.mem.vision.vram_bytes : 0ULL,
+                      .pinned_vision = entry.mem.vision.pinned_bytes,
+                      .ple_placement = entry.active_config.ple_placement,
+                      .host_ple_bytes = entry.mem.host.ple_bytes,
+                  });
+    }
+
+    [[nodiscard]] bool unpark_reconfig_entry(WarpEngine::LoadedModelEntry& entry,
+                                             const WarpEngine::PendingTransition& tr,
+                                             WarpEngine::ModelLoadPayload& payload,
+                                             LoadPlanOutcome& plan,
+                                             const ReconfigFacadeSnapshot& old_snap,
+                                             size_t old_moe_cap) {
+        MoeArena* moe_for_cap = (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr)
+                                    ? entry.chat_facade->arena_handles().moe_arena
+                                    : nullptr;
+        if (moe_for_cap != nullptr && plan.planned_moe_pages > 0ULL &&
+            plan.planned_moe_pages < moe_for_cap->stats().max_pages) {
+            (void)moe_for_cap->set_page_cap(static_cast<size_t>(plan.planned_moe_pages));
+        }
+        if (const warp_status_t up_st = eng.rt_.residency_manager->unpark(entry.model_id);
+            up_st != WARP_OK) {
+            sync_residency_from_manager(eng.rt_.residency_manager.get(), entry);
+            rollback_facade_reconfigure(entry, old_snap, true);
+            if (moe_for_cap != nullptr) {
+                (void)moe_for_cap->set_page_cap(old_moe_cap);
+            }
+            PipelineSharedOps::fail_reconfig_transition(
+                *this, entry, tr, payload, plan, residency_to_settled_lifecycle(entry.residency),
+                up_st);
+            return false;
+        }
+        entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+        entry.mem.host.parked_bytes = 0ULL;
+        entry.mem.host.mlocked_bytes = 0ULL;
+        entry.mem.host.is_mlocked = false;
+        sync_residency_model_arenas(entry);
+        return true;
     }
 
     void execute_reconfig_transition(WarpEngine::LoadedModelEntry& entry,
@@ -3806,11 +3882,7 @@ struct ModelLifecycleOps {
             parking_from_active ? old_snap.swa_pages : plan.planned_swa_kv_pages;
         const uint64_t global_pages =
             parking_from_active ? old_snap.global_pages : plan.planned_global_kv_pages;
-
-        MoeArena* moe_for_cap = (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr)
-                                    ? entry.chat_facade->moe_arena()
-                                    : nullptr;
-        const size_t old_moe_cap = (moe_for_cap != nullptr) ? moe_for_cap->stats().max_pages : 0U;
+        const size_t old_moe_cap = current_moe_page_cap(entry);
 
         // Run facade reconfigure before unpark() on RAM_PARKED -> VRAM_ACTIVE so
         // on_weights_reactivated() never maps a newly disabled MTP drafter under tight VRAM.
@@ -3823,29 +3895,11 @@ struct ModelLifecycleOps {
         }
         sync_residency_model_arenas(entry);
 
-        if (unparking_from_parked) {
-            if (moe_for_cap != nullptr && plan.planned_moe_pages > 0ULL &&
-                plan.planned_moe_pages < moe_for_cap->stats().max_pages) {
-                (void)moe_for_cap->set_page_cap(static_cast<size_t>(plan.planned_moe_pages));
-            }
-            if (const warp_status_t up_st = eng.rt_.residency_manager->unpark(entry.model_id);
-                up_st != WARP_OK) {
-                sync_residency_from_manager(eng.rt_.residency_manager.get(), entry);
-                rollback_facade_reconfigure(entry, old_snap, true);
-                if (moe_for_cap != nullptr) {
-                    (void)moe_for_cap->set_page_cap(old_moe_cap);
-                }
-                PipelineSharedOps::fail_reconfig_transition(
-                    *this, entry, tr, *payload, plan,
-                    residency_to_settled_lifecycle(entry.residency), up_st);
-                return;
-            }
-            entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-            entry.mem.host.parked_bytes = 0ULL;
-            entry.mem.host.mlocked_bytes = 0ULL;
-            entry.mem.host.is_mlocked = false;
-            sync_residency_model_arenas(entry);
-        } else if (parking_from_active) {
+        if (unparking_from_parked &&
+            !unpark_reconfig_entry(entry, tr, *payload, plan, old_snap, old_moe_cap)) {
+            return;
+        }
+        if (parking_from_active) {
             if (const warp_status_t pk_st = eng.rt_.residency_manager->park(entry.model_id, 0U);
                 pk_st != WARP_OK) {
                 sync_residency_from_manager(eng.rt_.residency_manager.get(), entry);
@@ -3861,26 +3915,7 @@ struct ModelLifecycleOps {
 
         commit_reconfigured_entry(entry, plan);
         publish_settled_model_state(entry, residency_to_settled_lifecycle(entry.residency));
-
-        const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
-        const uint64_t gdn_slot_bytes =
-            (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr)
-                ? facade_vram_gdn_slot_bytes(entry.chat_facade->gdn_state_pool())
-                : 0ULL;
-        payload->result = make_load_result_from_plan(
-            plan, LoadResultOverrides{
-                      .residency = entry.residency,
-                      .vram_weights = active ? entry.mem.vram_weights_bytes : 0ULL,
-                      .vram_kv_budget = active ? entry.mem.vram_kv_budget_bytes : 0ULL,
-                      .vram_gdn = active ? entry.mem.vram_gdn_bytes : 0ULL,
-                      .vram_gdn_slot = gdn_slot_bytes,
-                      .pinned_ram = entry.mem.host.pinned_ram_bytes,
-                      .vision_mode = entry.active_config.vision_mode,
-                      .vram_vision = active ? entry.mem.vision.vram_bytes : 0ULL,
-                      .pinned_vision = entry.mem.vision.pinned_bytes,
-                      .ple_placement = entry.active_config.ple_placement,
-                      .host_ple_bytes = entry.mem.host.ple_bytes,
-                  });
+        payload->result = build_reconfig_load_result(entry, plan);
         complete_command(tr.cmd, WARP_OK);
     }
 
@@ -4259,7 +4294,7 @@ struct ModelLifecycleOps {
         const bool active = (stored.residency == WARP_RESIDENCY_VRAM_ACTIVE);
         const uint64_t gdn_slot_bytes =
             (stored.kind == ModelKind::Generate && stored.chat_facade != nullptr)
-                ? facade_vram_gdn_slot_bytes(stored.chat_facade->gdn_state_pool())
+                ? facade_vram_gdn_slot_bytes(stored.chat_facade->arena_handles().gdn_state_pool)
                 : 0ULL;
         payload->result = make_load_result_from_plan(
             plan, LoadResultOverrides{
@@ -4383,16 +4418,19 @@ struct PipeBModelLifecycleOps {
             .vram_weights_bytes = active ? entry.mem.vram_weights_bytes : 0ULL,
             .vram_kv_bytes = 0ULL,
             .vram_graphs_bytes = graphs_bytes,
-            .vram_vision_bytes = entry.mem.vision.vram_bytes,
-            .pinned_vision_bytes = entry.mem.vision.pinned_bytes,
-            .vram_audio_bytes = entry.mem.audio.vram_bytes,
-            .pinned_audio_bytes = entry.mem.audio.pinned_bytes,
-            .vision_mode = es.vision_mode,
-            .audio_mode = entry.active_config.audio_mode,
-            .has_vision_mode = true,
-            .has_audio_mode = true,
-            .has_vision = es.supports_vision,
-            .has_audio = es.supports_audio,
+            .media =
+                MediaTelemetry{
+                    .vram_vision_bytes = entry.mem.vision.vram_bytes,
+                    .pinned_vision_bytes = entry.mem.vision.pinned_bytes,
+                    .vram_audio_bytes = entry.mem.audio.vram_bytes,
+                    .pinned_audio_bytes = entry.mem.audio.pinned_bytes,
+                    .vision_mode = es.vision_mode,
+                    .audio_mode = entry.active_config.audio_mode,
+                    .has_vision_mode = true,
+                    .has_audio_mode = true,
+                    .has_vision = es.supports_vision,
+                    .has_audio = es.supports_audio,
+                },
         };
     }
 
@@ -5320,11 +5358,11 @@ struct EngineWorker {
         if (auto& submits = eng.worker_state_.pending_submits;
             !submits.empty() && submits.front().task_kind == WARP_TASK_SCORE_FORCED) {
             const auto target_it = eng.models_.find(submits.front().model_id);
-            const bool defer_score =
-                (target_it != eng.models_.end() && target_it->second.chat_facade != nullptr &&
-                 (target_it->second.chat_facade->has_active_prefill() ||
-                  target_it->second.chat_facade->available_slots() == 0U));
-            if (!defer_score) {
+            if (const scheduler::EngineAvailability avail =
+                    (target_it != eng.models_.end() && target_it->second.chat_facade != nullptr)
+                        ? target_it->second.chat_facade->availability()
+                        : scheduler::EngineAvailability{};
+                !avail.has_active_prefill && avail.available_slots > 0U) {
                 const WarpEngine::SubmitItem score_item = std::move(submits.front());
                 submits.pop_front();
                 execute_score_forced(score_item, stop_requested);
@@ -6835,8 +6873,8 @@ validate_submit_multimodal(const warp_request_t& req, const detail::ModelAdmissi
                            const std::optional<StagingLeaseView>& lease_view, uint32_t max_ctx,
                            uint32_t max_chunk, warp_task_kind_t task_kind,
                            std::vector<scheduler::MediaSpanDesc>& spans_out) {
-    const bool supports_vision = rec.supports_vision.load();
-    const bool supports_audio = rec.supports_audio.load();
+    const bool supports_vision = rec.media.supports_vision.load();
+    const bool supports_audio = rec.media.supports_audio.load();
     if (!supports_vision && !supports_audio) {
         return WARP_ERR_UNSUPPORTED;
     }
@@ -6850,12 +6888,12 @@ validate_submit_multimodal(const warp_request_t& req, const detail::ModelAdmissi
         .max_context_tokens = max_ctx,
         .max_chunk_tokens = effective_chunk,
         .hidden_size = rec.hidden_size.load(),
-        .vision_side_multiple = rec.vision_side_multiple.load(),
-        .vision_max_tokens_per_image = rec.vision_max_tokens_per_image.load(),
-        .vision_media_embed_va_bytes = rec.vision_media_embed_va_bytes.load(),
+        .vision_side_multiple = rec.media.vision_side_multiple.load(),
+        .vision_max_tokens_per_image = rec.media.vision_max_tokens_per_image.load(),
+        .vision_media_embed_va_bytes = rec.media.vision_media_embed_va_bytes.load(),
         .supports_vision = supports_vision,
         .supports_audio = supports_audio,
-        .vision_is_causal = rec.vision_is_causal.load(),
+        .vision_is_causal = rec.media.vision_is_causal.load(),
     };
     return validate_multimodal_payload(req, *lease_view, limits, spans_out);
 }

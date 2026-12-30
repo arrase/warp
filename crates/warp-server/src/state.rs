@@ -989,12 +989,141 @@ fn resolve_warp_model_id(
         .ok_or_else(|| WarpError::with_detail(sys::WARP_ERR_FORMAT, "unable to determine model_id"))
 }
 
-pub struct LoadedModel {
-    pub model_id: String,
+struct ChatModelRuntime {
     limits: AtomicModelLimits,
     hidden_size: AtomicU32,
     vision_profile: Option<ImageProfile>,
     vision_enabled: AtomicBool,
+}
+
+impl ChatModelRuntime {
+    fn new(
+        max_context_tokens: u32,
+        max_batch: u32,
+        hidden_size: u32,
+        vision_profile: Option<ImageProfile>,
+    ) -> Self {
+        let has_vision = vision_profile.is_some();
+        Self {
+            limits: AtomicModelLimits::new(max_context_tokens, max_batch),
+            hidden_size: AtomicU32::new(hidden_size),
+            vision_profile,
+            vision_enabled: AtomicBool::new(has_vision),
+        }
+    }
+
+    #[must_use]
+    fn max_context_tokens(&self) -> u32 {
+        self.limits.max_context_tokens()
+    }
+
+    #[must_use]
+    fn max_batch(&self) -> u32 {
+        self.limits.max_batch()
+    }
+
+    fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
+        self.limits.update(max_context_tokens, max_batch);
+    }
+
+    fn update_vision_mode(&self, vision_mode: u32) -> bool {
+        let active = vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
+        self.vision_enabled
+            .store(self.vision_profile.is_some() && active, Ordering::Release);
+        active
+    }
+
+    fn sync_from_model_info(&self, info: &sys::warp_model_info_t) {
+        self.update_limits(info.max_context_tokens, info.max_batch);
+        let vision_ok = self.vision_profile.is_some()
+            && info.has_vision != 0
+            && info.vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
+        self.vision_enabled.store(vision_ok, Ordering::Release);
+        if info.hidden_size > 0 {
+            self.hidden_size.store(info.hidden_size, Ordering::Release);
+        }
+    }
+
+    fn vision_profile(&self) -> Option<&ImageProfile> {
+        if self.vision_enabled.load(Ordering::Acquire) {
+            self.vision_profile.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn hidden_size(&self) -> u32 {
+        self.hidden_size.load(Ordering::Acquire)
+    }
+}
+
+macro_rules! impl_chat_model_runtime_accessors {
+    ($ty:ty) => {
+        impl $ty {
+            #[must_use]
+            pub fn max_context_tokens(&self) -> u32 {
+                self.runtime.max_context_tokens()
+            }
+
+            #[must_use]
+            pub fn max_batch(&self) -> u32 {
+                self.runtime.max_batch()
+            }
+
+            pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
+                self.runtime.update_limits(max_context_tokens, max_batch);
+            }
+        }
+    };
+}
+
+macro_rules! impl_chat_model_handle_basics {
+    () => {
+        fn model_id(&self) -> &str {
+            &self.model_id
+        }
+
+        fn max_context_tokens(&self) -> u32 {
+            self.runtime.max_context_tokens()
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.tokenizer.vocab_size()
+        }
+
+        fn default_temperature(&self) -> f32 {
+            self.default_temperature
+        }
+
+        fn default_top_k(&self) -> i32 {
+            self.default_top_k
+        }
+
+        fn default_top_p(&self) -> f32 {
+            self.default_top_p
+        }
+
+        fn vision_profile(&self) -> Option<&ImageProfile> {
+            self.runtime.vision_profile()
+        }
+
+        fn hidden_size(&self) -> u32 {
+            self.runtime.hidden_size()
+        }
+
+        fn token_bytes(&self, token_id: i32) -> &[u8] {
+            self.tokenizer.token_bytes(token_id)
+        }
+
+        fn is_special_token(&self, token_id: i32) -> bool {
+            self.tokenizer.is_special_token(token_id)
+        }
+    };
+}
+
+pub struct LoadedModel {
+    pub model_id: String,
+    runtime: ChatModelRuntime,
     audio_profile: Option<AudioProfile>,
     audio_enabled: AtomicBool,
     pub default_temperature: f32,
@@ -1005,6 +1134,8 @@ pub struct LoadedModel {
     pub template: Gemma4Template,
     pub tokenizer: Gemma4Tokenizer,
 }
+
+impl_chat_model_runtime_accessors!(LoadedModel);
 
 struct ParsedWarpMeta {
     model_id: String,
@@ -1055,14 +1186,10 @@ impl LoadedModel {
                 )
             })?;
 
-        let has_vision = parsed.vision_profile.is_some();
         let has_audio = parsed.audio_profile.is_some();
         Ok(Self {
             model_id: parsed.model_id,
-            limits: AtomicModelLimits::new(32768, 4),
-            hidden_size: AtomicU32::new(parsed.hidden_size),
-            vision_profile: parsed.vision_profile,
-            vision_enabled: AtomicBool::new(has_vision),
+            runtime: ChatModelRuntime::new(32768, 4, parsed.hidden_size, parsed.vision_profile),
             audio_profile: parsed.audio_profile,
             audio_enabled: AtomicBool::new(has_audio),
             default_temperature: parsed.default_temperature,
@@ -1074,24 +1201,8 @@ impl LoadedModel {
         })
     }
 
-    #[must_use]
-    pub fn max_context_tokens(&self) -> u32 {
-        self.limits.max_context_tokens()
-    }
-
-    #[must_use]
-    pub fn max_batch(&self) -> u32 {
-        self.limits.max_batch()
-    }
-
-    pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
-        self.limits.update(max_context_tokens, max_batch);
-    }
-
     pub fn update_vision_mode(&self, vision_mode: u32) {
-        let active = vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
-        self.vision_enabled
-            .store(self.vision_profile.is_some() && active, Ordering::Release);
+        let active = self.runtime.update_vision_mode(vision_mode);
         self.audio_enabled
             .store(self.audio_profile.is_some() && active, Ordering::Release);
     }
@@ -1103,53 +1214,16 @@ impl LoadedModel {
     }
 
     pub fn sync_from_model_info(&self, info: &sys::warp_model_info_t) {
-        self.update_limits(info.max_context_tokens, info.max_batch);
-        let vision_ok = self.vision_profile.is_some()
-            && info.has_vision != 0
-            && info.vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
-        self.vision_enabled.store(vision_ok, Ordering::Release);
+        self.runtime.sync_from_model_info(info);
         let audio_ok = self.audio_profile.is_some()
             && info.has_audio != 0
             && info.audio_mode != sys::WARP_AUDIO_MODE_DISABLED as u32;
         self.audio_enabled.store(audio_ok, Ordering::Release);
-        if info.hidden_size > 0 {
-            self.hidden_size.store(info.hidden_size, Ordering::Release);
-        }
     }
 }
 
 impl ModelHandle for LoadedModel {
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn max_context_tokens(&self) -> u32 {
-        self.limits.max_context_tokens()
-    }
-
-    fn vocab_size(&self) -> usize {
-        self.tokenizer.vocab_size()
-    }
-
-    fn default_temperature(&self) -> f32 {
-        self.default_temperature
-    }
-
-    fn default_top_k(&self) -> i32 {
-        self.default_top_k
-    }
-
-    fn default_top_p(&self) -> f32 {
-        self.default_top_p
-    }
-
-    fn vision_profile(&self) -> Option<&ImageProfile> {
-        if self.vision_enabled.load(Ordering::Acquire) {
-            self.vision_profile.as_ref()
-        } else {
-            None
-        }
-    }
+    impl_chat_model_handle_basics!();
 
     fn audio_profile(&self) -> Option<AudioProfile> {
         if self.audio_enabled.load(Ordering::Acquire) {
@@ -1157,10 +1231,6 @@ impl ModelHandle for LoadedModel {
         } else {
             None
         }
-    }
-
-    fn hidden_size(&self) -> u32 {
-        self.hidden_size.load(Ordering::Acquire)
     }
 
     fn render_prompt(
@@ -1259,14 +1329,6 @@ impl ModelHandle for LoadedModel {
             grammar,
         })
     }
-
-    fn token_bytes(&self, token_id: i32) -> &[u8] {
-        self.tokenizer.token_bytes(token_id)
-    }
-
-    fn is_special_token(&self, token_id: i32) -> bool {
-        self.tokenizer.is_special_token(token_id)
-    }
 }
 
 fn resolve_gemma4_thinking(input: &PrepareInput) -> (bool, bool) {
@@ -1288,45 +1350,68 @@ fn resolve_gemma4_thinking(input: &PrepareInput) -> (bool, bool) {
     (enable_thinking, preserve_thinking)
 }
 
-fn compile_request_grammar(
-    compiler: &Gemma4GrammarCompiler,
+fn compile_request_grammar_with(
     input: &PrepareInput,
-    enable_thinking: bool,
+    grammar_after_thought: bool,
+    compile_format: impl FnOnce(&ResponseFormat, bool) -> Result<CompiledGrammar, TokenizerError>,
+    compile_tools: impl FnOnce(
+        &[ToolDefinition],
+        &ToolChoice,
+        bool,
+        bool,
+    ) -> Result<CompiledGrammar, TokenizerError>,
 ) -> Result<CompiledGrammar, TokenizerError> {
     if let Some(format) = &input.response_format
         && !matches!(format, ResponseFormat::Text)
     {
-        return compiler.compile_response_format(format, enable_thinking);
+        return compile_format(format, grammar_after_thought);
     }
 
     let tools = input.tools.as_deref().unwrap_or(&[]);
     if let Some(choice) = &input.tool_choice {
-        return compiler.compile_tools(tools, choice, input.parallel_tool_calls, enable_thinking);
+        return compile_tools(
+            tools,
+            choice,
+            input.parallel_tool_calls,
+            grammar_after_thought,
+        );
     }
 
     if !tools.is_empty() {
-        return compiler.compile_tools(
+        return compile_tools(
             tools,
             &ToolChoice::Auto,
             input.parallel_tool_calls,
-            enable_thinking,
+            grammar_after_thought,
         );
     }
 
     Ok(CompiledGrammar {
         matcher: None,
         lazy_tool_trigger: false,
-        grammar_after_thought: enable_thinking,
+        grammar_after_thought,
         extra_logit_biases: Vec::new(),
     })
 }
 
+fn compile_request_grammar(
+    compiler: &Gemma4GrammarCompiler,
+    input: &PrepareInput,
+    enable_thinking: bool,
+) -> Result<CompiledGrammar, TokenizerError> {
+    compile_request_grammar_with(
+        input,
+        enable_thinking,
+        |format, after_thought| compiler.compile_response_format(format, after_thought),
+        |tools, choice, parallel, after_thought| {
+            compiler.compile_tools(tools, choice, parallel, after_thought)
+        },
+    )
+}
+
 pub struct LoadedQwen4Model {
     pub model_id: String,
-    limits: AtomicModelLimits,
-    hidden_size: AtomicU32,
-    vision_profile: Option<ImageProfile>,
-    vision_enabled: AtomicBool,
+    runtime: ChatModelRuntime,
     pub default_temperature: f32,
     pub default_top_k: i32,
     pub default_top_p: f32,
@@ -1335,6 +1420,8 @@ pub struct LoadedQwen4Model {
     pub encoder: Qwen4ChatEncoder,
     pub tokenizer: Qwen4Tokenizer,
 }
+
+impl_chat_model_runtime_accessors!(LoadedQwen4Model);
 
 impl LoadedQwen4Model {
     #[must_use]
@@ -1351,13 +1438,14 @@ impl LoadedQwen4Model {
         tokenizer: Qwen4Tokenizer,
         grammar_compiler: Qwen4GrammarCompiler,
     ) -> Self {
-        let has_vision = vision_profile.is_some();
         Self {
             model_id: model_id.into(),
-            limits: AtomicModelLimits::new(max_context_tokens.max(1), max_batch.max(1)),
-            hidden_size: AtomicU32::new(hidden_size.max(1)),
-            vision_profile,
-            vision_enabled: AtomicBool::new(has_vision),
+            runtime: ChatModelRuntime::new(
+                max_context_tokens.max(1),
+                max_batch.max(1),
+                hidden_size.max(1),
+                vision_profile,
+            ),
             default_temperature,
             default_top_k,
             default_top_p,
@@ -1433,77 +1521,23 @@ impl LoadedQwen4Model {
         ))
     }
 
-    #[must_use]
-    pub fn max_context_tokens(&self) -> u32 {
-        self.limits.max_context_tokens()
-    }
-
-    #[must_use]
-    pub fn max_batch(&self) -> u32 {
-        self.limits.max_batch()
-    }
-
-    pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
-        self.limits.update(max_context_tokens, max_batch);
-    }
-
     pub fn update_vision_mode(&self, vision_mode: u32) {
-        let active = vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
-        self.vision_enabled
-            .store(self.vision_profile.is_some() && active, Ordering::Release);
+        self.runtime.update_vision_mode(vision_mode);
     }
 
     pub fn sync_from_model_info(&self, info: &sys::warp_model_info_t) {
-        self.update_limits(info.max_context_tokens, info.max_batch);
-        let vision_ok = self.vision_profile.is_some()
-            && info.has_vision != 0
-            && info.vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
-        self.vision_enabled.store(vision_ok, Ordering::Release);
-        if info.hidden_size > 0 {
-            self.hidden_size.store(info.hidden_size, Ordering::Release);
-        }
+        self.runtime.sync_from_model_info(info);
     }
 }
 
 impl ModelHandle for LoadedQwen4Model {
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn max_context_tokens(&self) -> u32 {
-        self.limits.max_context_tokens()
-    }
-
-    fn vocab_size(&self) -> usize {
-        self.tokenizer.vocab_size()
-    }
-
-    fn default_temperature(&self) -> f32 {
-        self.default_temperature
-    }
-
-    fn default_top_k(&self) -> i32 {
-        self.default_top_k
-    }
-
-    fn default_top_p(&self) -> f32 {
-        self.default_top_p
-    }
-
-    fn vision_profile(&self) -> Option<&ImageProfile> {
-        if self.vision_enabled.load(Ordering::Acquire) {
-            self.vision_profile.as_ref()
-        } else {
-            None
-        }
-    }
-
-    fn hidden_size(&self) -> u32 {
-        self.hidden_size.load(Ordering::Acquire)
-    }
+    impl_chat_model_handle_basics!();
 
     fn media_embed_arena_bytes(&self) -> usize {
-        compute_qwen4_media_embed_arena_bytes(self.vision_profile.as_ref(), self.hidden_size())
+        compute_qwen4_media_embed_arena_bytes(
+            self.runtime.vision_profile.as_ref(),
+            self.hidden_size(),
+        )
     }
 
     fn create_stream_parser(
@@ -1632,14 +1666,6 @@ impl ModelHandle for LoadedQwen4Model {
             grammar,
         })
     }
-
-    fn token_bytes(&self, token_id: i32) -> &[u8] {
-        self.tokenizer.token_bytes(token_id)
-    }
-
-    fn is_special_token(&self, token_id: i32) -> bool {
-        self.tokenizer.is_special_token(token_id)
-    }
 }
 
 fn map_qwen4_reasoning_effort(
@@ -1679,37 +1705,14 @@ fn compile_qwen4_request_grammar(
     input: &PrepareInput,
     prompt_opens_thought: bool,
 ) -> Result<CompiledGrammar, TokenizerError> {
-    if let Some(format) = &input.response_format
-        && !matches!(format, ResponseFormat::Text)
-    {
-        return compiler.compile_response_format(format, prompt_opens_thought);
-    }
-
-    let tools = input.tools.as_deref().unwrap_or(&[]);
-    if let Some(choice) = &input.tool_choice {
-        return compiler.compile_tools(
-            tools,
-            choice,
-            input.parallel_tool_calls,
-            prompt_opens_thought,
-        );
-    }
-
-    if !tools.is_empty() {
-        return compiler.compile_tools(
-            tools,
-            &ToolChoice::Auto,
-            input.parallel_tool_calls,
-            prompt_opens_thought,
-        );
-    }
-
-    Ok(CompiledGrammar {
-        matcher: None,
-        lazy_tool_trigger: false,
-        grammar_after_thought: prompt_opens_thought,
-        extra_logit_biases: Vec::new(),
-    })
+    compile_request_grammar_with(
+        input,
+        prompt_opens_thought,
+        |format, after_thought| compiler.compile_response_format(format, after_thought),
+        |tools, choice, parallel, after_thought| {
+            compiler.compile_tools(tools, choice, parallel, after_thought)
+        },
+    )
 }
 
 fn compute_qwen4_media_embed_arena_bytes(

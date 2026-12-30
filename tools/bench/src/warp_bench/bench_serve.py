@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 import zlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -38,6 +38,7 @@ from warp_bench.bench_suite import (
 )
 from warp_bench.nvml_helper import (
     HostRamPeakPoller,
+    HostRamPollSummary,
     NvmlMonitor,
     PollSummary,
     VramPeakPoller,
@@ -823,6 +824,25 @@ def _default_embgemma2_cases(
     return tuple(cases)
 
 
+def _default_qwen4_cases(
+    *,
+    has_extra_models: bool,
+    coexist_models: tuple[str, ...],
+    include_vision: bool,
+) -> tuple[str, ...]:
+    cases = list(L3_QWEN4_TEXT_CASES)
+    if include_vision:
+        cases.extend(L3_QWEN4_VISION_CASES)
+    if has_extra_models or any(is_embedding_gemma2_model(mid) for mid in coexist_models):
+        cases.append(L3_QWEN4_COEXIST_65K_CASE)
+    return tuple(cases)
+
+
+def _default_gemma4_26b_cases(*, speculative: str | None, include_vision: bool) -> tuple[str, ...]:
+    text_cases = L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_TEXT_CASES
+    return (*text_cases, *L3_GEMMA4_26B_VISION_CASES) if include_vision else text_cases
+
+
 def default_l3_cases(
     model_id: str | None,
     *,
@@ -837,17 +857,13 @@ def default_l3_cases(
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES if has_extra_models else L3_PPLX_VALID_CASES
     if model_id == QWEN4_35B_MODEL_ID:
-        qwen_cases = list(L3_QWEN4_TEXT_CASES)
-        if include_vision:
-            qwen_cases.extend(L3_QWEN4_VISION_CASES)
-        if has_extra_models or any(is_embedding_gemma2_model(mid) for mid in coexist_models):
-            qwen_cases.append(L3_QWEN4_COEXIST_65K_CASE)
-        return tuple(qwen_cases)
-    if model_id == GEMMA4_26B_MODEL_ID:
-        text_cases: tuple[str, ...] = (
-            L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_TEXT_CASES
+        return _default_qwen4_cases(
+            has_extra_models=has_extra_models,
+            coexist_models=coexist_models,
+            include_vision=include_vision,
         )
-        return (*text_cases, *L3_GEMMA4_26B_VISION_CASES) if include_vision else text_cases
+    if model_id == GEMMA4_26B_MODEL_ID:
+        return _default_gemma4_26b_cases(speculative=speculative, include_vision=include_vision)
     gemma12b_text: tuple[str, ...] = (
         L3_GEMMA4_12B_TEXT_ALL_CASES if speculative in ("enabled", "suffix_only") else L3_VALID_CASES
     )
@@ -2698,6 +2714,21 @@ def _merge_multimodal_telemetry_extras(
     return merged or None
 
 
+async def _measure_payload_ttfts(
+    ctx: _RunContext,
+    pass_payloads: Sequence[dict[str, Any]],
+) -> tuple[list[float], PollSummary, HostRamPollSummary]:
+    ttft_samples: list[float] = []
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for payload in pass_payloads:
+            metrics = await ctx.client.stream_chat_completion(payload)
+            ttft_samples.append(metrics.ttft_ms)
+        return ttft_samples, poller.stop(), ram_poller.stop()
+
+
 async def _run_multimodal_case(ctx: _RunContext, spec: _MultimodalCaseSpec) -> list[dict[str, Any]]:
     await ctx.client.prewarm(1)
     gen_tokens = spec.default_gen_tokens if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
@@ -2709,17 +2740,7 @@ async def _run_multimodal_case(ctx: _RunContext, spec: _MultimodalCaseSpec) -> l
     pass_payloads = [_build_multimodal_payload(ctx, spec, ctx.next_nonce(), gen_tokens) for _ in range(ctx.passes)]
     prom_before_text = await scrape_prometheus_text(ctx.client)
     p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
-
-    ttft_samples: list[float] = []
-    with (
-        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
-        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
-    ):
-        for payload in pass_payloads:
-            metrics = await ctx.client.stream_chat_completion(payload)
-            ttft_samples.append(metrics.ttft_ms)
-        poll = poller.stop()
-        ram_poll = ram_poller.stop()
+    ttft_samples, poll, ram_poll = await _measure_payload_ttfts(ctx, pass_payloads)
 
     prom_after_text = await scrape_prometheus_text(ctx.client)
     p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
@@ -4028,6 +4049,41 @@ def _resolve_qwen4_coexist_embed_id(ctx: _RunContext) -> str:
     return EMBEDDING_GEMMA2_MODEL_ID
 
 
+async def _collect_qwen4_case_extras(
+    ctx: _RunContext,
+    prom_before_text: str,
+    poll: PollSummary,
+    ram_poll: HostRamPollSummary,
+    *,
+    multimodal_passes: int | None = None,
+) -> tuple[str, float, dict[str, int | float]]:
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
+    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
+    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
+    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
+    p16_delta = compute_phase16_metrics_delta(p16_before, p16_after)
+    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
+    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    base_extras = build_phase16_case_extras(
+        p16_delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        force_include=True,
+    )
+    if multimodal_passes is not None:
+        base_extras = _merge_multimodal_telemetry_extras(
+            base_extras,
+            prom_before_text,
+            prom_after_text,
+            model_id=ctx.model_id,
+            passes=multimodal_passes,
+        )
+    extras = merge_gdn_cache_extras(base_extras, gdn_delta)
+    return prom_after_text, pinned_mib, extras
+
+
 async def _run_qwen4_ttft_case(ctx: _RunContext) -> list[dict[str, Any]]:
     await ctx.client.prewarm(1)
 
@@ -4043,8 +4099,6 @@ async def _run_qwen4_ttft_case(ctx: _RunContext) -> list[dict[str, Any]]:
         next_nonce=ctx.next_nonce,
     )
     prom_before_text = await scrape_prometheus_text(ctx.client)
-    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
-    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
 
     ttft_samples: list[float] = []
     with (
@@ -4058,22 +4112,7 @@ async def _run_qwen4_ttft_case(ctx: _RunContext) -> list[dict[str, Any]]:
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    prom_after_text = await scrape_prometheus_text(ctx.client)
-    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
-    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
-    p16_delta = compute_phase16_metrics_delta(p16_before, p16_after)
-    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
-    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
-    extras = merge_gdn_cache_extras(
-        build_phase16_case_extras(
-            p16_delta,
-            vram_peak_mib=poll.vram_peak_mib,
-            rss_peak_mib=ram_poll.rss_peak_mib,
-            vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
-            force_include=True,
-        ),
-        gdn_delta,
-    )
+    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
     return [
         _make_l3_case(
             case_id="l3_qwen4_ttft_p50_ms",
@@ -4106,8 +4145,6 @@ async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
         await run_once()
 
     prom_before_text = await scrape_prometheus_text(ctx.client)
-    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
-    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
 
     tok_s_samples: list[float] = []
     itl_samples: list[float] = []
@@ -4125,12 +4162,7 @@ async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    prom_after_text = await scrape_prometheus_text(ctx.client)
-    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
-    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
-    p16_delta = compute_phase16_metrics_delta(p16_before, p16_after)
-    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
-    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    prom_after_text, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
     tok_s_stats = compute_stats(tok_s_samples)
     mbu_pct = _resolve_case_mbu(
         ctx,
@@ -4142,16 +4174,6 @@ async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
             gen_tokens=gen_tokens,
         ),
         prom_after_text,
-    )
-    extras = merge_gdn_cache_extras(
-        build_phase16_case_extras(
-            p16_delta,
-            vram_peak_mib=poll.vram_peak_mib,
-            rss_peak_mib=ram_poll.rss_peak_mib,
-            vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
-            force_include=True,
-        ),
-        gdn_delta,
     )
     if itl_samples:
         extras["itl_p50_ms"] = compute_stats(itl_samples).p50
@@ -4188,8 +4210,6 @@ async def _run_qwen4_prefix_cached_case(ctx: _RunContext) -> list[dict[str, Any]
         await send_turn(ctx.next_nonce())
 
     prom_before_text = await scrape_prometheus_text(ctx.client)
-    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
-    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
 
     ttft_samples: list[float] = []
     with (
@@ -4202,22 +4222,7 @@ async def _run_qwen4_prefix_cached_case(ctx: _RunContext) -> list[dict[str, Any]
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    prom_after_text = await scrape_prometheus_text(ctx.client)
-    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
-    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
-    p16_delta = compute_phase16_metrics_delta(p16_before, p16_after)
-    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
-    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
-    extras = merge_gdn_cache_extras(
-        build_phase16_case_extras(
-            p16_delta,
-            vram_peak_mib=poll.vram_peak_mib,
-            rss_peak_mib=ram_poll.rss_peak_mib,
-            vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
-            force_include=True,
-        ),
-        gdn_delta,
-    )
+    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
     return [
         _make_l3_case(
             case_id="l3_qwen4_prefix_cached_ttft_ms",
@@ -4240,8 +4245,6 @@ async def _run_qwen4_tools_xml_sse_case(ctx: _RunContext) -> list[dict[str, Any]
         await ctx.client.stream_chat_completion(_build_llg_payload(ctx, "tg128_b1_llg_tools", ctx.next_nonce()))
 
     prom_before_text = await scrape_prometheus_text(ctx.client)
-    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
-    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
 
     e2e_samples: list[float] = []
     ttft_samples: list[float] = []
@@ -4260,22 +4263,7 @@ async def _run_qwen4_tools_xml_sse_case(ctx: _RunContext) -> list[dict[str, Any]
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    prom_after_text = await scrape_prometheus_text(ctx.client)
-    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
-    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
-    p16_delta = compute_phase16_metrics_delta(p16_before, p16_after)
-    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
-    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
-    extras = merge_gdn_cache_extras(
-        build_phase16_case_extras(
-            p16_delta,
-            vram_peak_mib=poll.vram_peak_mib,
-            rss_peak_mib=ram_poll.rss_peak_mib,
-            vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
-            force_include=True,
-        ),
-        gdn_delta,
-    )
+    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
     extras["ttft_p50_ms"] = compute_stats(ttft_samples).p50
     extras["decode_tok_s_p50"] = compute_stats(tok_s_samples).p50
     return [
@@ -4304,51 +4292,26 @@ async def _run_qwen4_vision_4096_case(ctx: _RunContext) -> list[dict[str, Any]]:
         )
         await ctx.client.stream_chat_completion(payload)
 
+    pass_nonces = [ctx.next_nonce() for _ in range(ctx.passes)]
     pass_payloads = [
         _build_qwen4_image_payload(
             ctx,
             image_size=_QWEN4_4K_IMAGE_SIZE,
-            seed=(n := ctx.next_nonce()),
-            nonce=n,
+            seed=nonce,
+            nonce=nonce,
             max_tokens=gen_tokens,
         )
-        for _ in range(ctx.passes)
+        for nonce in pass_nonces
     ]
     prom_before_text = await scrape_prometheus_text(ctx.client)
-    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
-    gdn_before = parse_gdn_cache_metrics(prom_before_text, model_id=ctx.model_id)
-
-    ttft_samples: list[float] = []
-    with (
-        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
-        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
-    ):
-        for payload in pass_payloads:
-            metrics = await ctx.client.stream_chat_completion(payload)
-            ttft_samples.append(metrics.ttft_ms)
-        poll = poller.stop()
-        ram_poll = ram_poller.stop()
-
-    prom_after_text = await scrape_prometheus_text(ctx.client)
-    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
-    gdn_after = parse_gdn_cache_metrics(prom_after_text, model_id=ctx.model_id)
-    p16_delta = compute_phase16_metrics_delta(p16_before, p16_after)
-    gdn_delta = compute_gdn_cache_metrics_delta(gdn_before, gdn_after)
-    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
-    extras = _merge_multimodal_telemetry_extras(
-        build_phase16_case_extras(
-            p16_delta,
-            vram_peak_mib=poll.vram_peak_mib,
-            rss_peak_mib=ram_poll.rss_peak_mib,
-            vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
-            force_include=True,
-        ),
+    ttft_samples, poll, ram_poll = await _measure_payload_ttfts(ctx, pass_payloads)
+    _, pinned_mib, merged = await _collect_qwen4_case_extras(
+        ctx,
         prom_before_text,
-        prom_after_text,
-        model_id=ctx.model_id,
-        passes=ctx.passes,
+        poll,
+        ram_poll,
+        multimodal_passes=ctx.passes,
     )
-    merged = merge_gdn_cache_extras(extras, gdn_delta)
     merged["patches"] = _QWEN4_4K_PATCHES
     merged["image_size"] = _QWEN4_4K_IMAGE_SIZE
     return [

@@ -113,6 +113,13 @@ template <typename Fn>
 [[nodiscard]] std::string to_json(const BenchResult& result);
 
 struct BenchCliOptions {
+    struct L2PolicyOptions {
+        std::string coexist_file_path;
+        bool tied_bf16_lm_head = false;
+        warp_kv_codec_t kv_codec = WARP_KV_CODEC_AUTO;
+        warp_ple_placement_t ple_placement = WARP_PLE_PLACEMENT_AUTO;
+    };
+
     bool show_help = false;
     bool self_test = false;
     std::string level;
@@ -120,7 +127,6 @@ struct BenchCliOptions {
     std::string model_id;
     std::string file_path;
     std::string embed_file_path;
-    std::string coexist_file_path;
     std::string reference_path;
     int device_index = 0;
     int io_mib = 512;
@@ -128,13 +134,11 @@ struct BenchCliOptions {
     std::string output_path;
     int warmup = 10;
     int iters = 50;
-    bool tied_bf16_lm_head = false;
     std::string case_filter;
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
     bool speculative_explicit = false;
     uint64_t moe_vram_budget_bytes = 0ULL;
-    warp_kv_codec_t kv_codec = WARP_KV_CODEC_AUTO;
-    warp_ple_placement_t ple_placement = WARP_PLE_PLACEMENT_AUTO;
+    L2PolicyOptions l2_policy{};
 };
 
 struct IoBenchOptions {

@@ -246,6 +246,18 @@ using ScoreChunkCallback =
     std::function<warp_status_t(uint32_t chunk_offset, std::span<const warp_score_entry_t> entries,
                                 uint32_t prefix_hit_tokens, bool is_final)>;
 
+struct EngineArenaHandles {
+    warp::MoeArena* moe_arena = nullptr;
+    warp::gdn::GdnStatePool* gdn_state_pool = nullptr;
+};
+
+struct EngineAvailability {
+    uint32_t available_slots = 1U;
+    uint32_t available_swa_kv_blocks = 0U;
+    uint32_t available_global_kv_blocks = 0U;
+    bool has_active_prefill = false;
+};
+
 class PipeAEngineFacade {
   public:
     virtual ~PipeAEngineFacade() = default;
@@ -304,12 +316,8 @@ class PipeAEngineFacade {
     }
     [[nodiscard]] virtual EngineMemorySnapshot memory_snapshot() const noexcept { return {}; }
     [[nodiscard]] virtual SchedulerConfig active_config() const noexcept { return {}; }
-    [[nodiscard]] virtual std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept {
-        return {0U, 0U};
-    }
-    [[nodiscard]] virtual uint32_t available_slots() const noexcept { return 1U; }
-    [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
-    [[nodiscard]] virtual warp::gdn::GdnStatePool* gdn_state_pool() noexcept { return nullptr; }
+    [[nodiscard]] virtual EngineAvailability availability() const noexcept { return {}; }
+    [[nodiscard]] virtual EngineArenaHandles arena_handles() noexcept { return {}; }
     [[nodiscard]] virtual size_t restore_borrowed_moe_pages(size_t max_pages) {
         (void)max_pages;
         return 0U;
@@ -318,7 +326,6 @@ class PipeAEngineFacade {
     [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
         return WARP_SPECULATIVE_DISABLED;
     }
-    [[nodiscard]] virtual bool has_active_prefill() const noexcept { return false; }
 
   protected:
     PipeAEngineFacade() = default;

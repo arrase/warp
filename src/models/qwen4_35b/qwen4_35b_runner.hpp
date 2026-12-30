@@ -36,7 +36,7 @@ struct Qwen4TargetViews {
     bool embed_is_uva = false;
     int32_t vocab_size = 0;
     int32_t hidden_size = 0;
-    void* layer_tap_va = nullptr;
+    std::byte* layer_tap_va = nullptr;
     hc::LayerTapConfig layer_tap_cfg{};
 };
 
@@ -67,6 +67,64 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
     Qwen4_35bBackend(Qwen4_35bBackend&&) = delete;
     Qwen4_35bBackend& operator=(Qwen4_35bBackend&&) = delete;
 
+    // Lifecycle & residency control.
+    [[nodiscard]] warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg,
+                                            size_t new_swa_max_pages,
+                                            size_t new_global_max_pages) override;
+    [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
+                                                    cudaStream_t stream) override;
+    void on_weights_parked() noexcept override;
+    [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override;
+
+    // Recurrent prefix hooks, arenas, and metrics.
+    [[nodiscard]] scheduler::RecurrentPrefixHooks* recurrent_prefix_hooks() noexcept override {
+        return &recurrent_hooks_;
+    }
+    [[nodiscard]] scheduler::EngineArenaHandles arena_handles() noexcept override {
+        return scheduler::EngineArenaHandles{
+            .moe_arena = weights_->moe().moe_arena.get(),
+            .gdn_state_pool = &weights_->recurrent().gdn_pool,
+        };
+    }
+    [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override {
+        return weights_->restore_borrowed_moe_pages(max_pages);
+    }
+    [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override {
+        return weights_->weight_arenas();
+    }
+    [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
+    void fill_backend_metrics(scheduler::EngineMetrics& out) const noexcept override;
+
+    // Forward execution & slot commit entry points.
+    [[nodiscard]] warp_status_t forward_decode_batch(const scheduler::DecodeRunArgs& args,
+                                                     float* d_logits_out,
+                                                     cudaStream_t stream) override;
+    [[nodiscard]] warp_status_t forward_prefill_chunk(const scheduler::PrefillRunArgs& args,
+                                                      uint16_t* d_final_norm_bf16_out,
+                                                      bool compute_all_norm_rows,
+                                                      cudaStream_t stream) override;
+    [[nodiscard]] warp_status_t
+    on_slots_committed(std::span<const scheduler::SlotCommitDesc> commits,
+                       cudaStream_t stream) noexcept override;
+    [[nodiscard]] warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
+                                                           int64_t rows, int slice_idx,
+                                                           float* d_logits_f32_out,
+                                                           cudaStream_t stream) override;
+    [[nodiscard]] warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
+                                                     float* d_logits_f32_out,
+                                                     cudaStream_t stream) override;
+
+    // Multimodal vision hooks.
+    [[nodiscard]] scheduler::BackendMediaInfo media_info() const noexcept override;
+    [[nodiscard]] warp_status_t
+    encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
+                         scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;
+    void release_request_media(uint64_t request_id) noexcept override;
+
+    // Model metadata, attention geometry, runtime references, and Phase 23 DFlash diagnostics.
+    [[nodiscard]] scheduler::BackendAttnGeometry attn_geometry() const noexcept override;
+    [[nodiscard]] scheduler::BackendRuntimeRefs runtime_refs() noexcept override;
+    [[nodiscard]] scheduler::BackendOutputBuffers output_buffers() noexcept override;
     [[nodiscard]] const scheduler::EngineModelInfo& model_info() const noexcept override {
         return weights_->meta().model_info;
     }
@@ -76,78 +134,6 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] const WarpVocabTable& vocab_table() const noexcept override {
         return weights_->meta().vocab;
     }
-    [[nodiscard]] scheduler::BackendAttnGeometry attn_geometry() const noexcept override;
-    [[nodiscard]] scheduler::BackendRuntimeRefs runtime_refs() noexcept override;
-    [[nodiscard]] scheduler::BackendOutputBuffers output_buffers() noexcept override;
-
-    [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
-                                                    cudaStream_t stream) override;
-
-    [[nodiscard]] warp_status_t forward_prefill_chunk(const scheduler::PrefillRunArgs& args,
-                                                      uint16_t* d_final_norm_bf16_out,
-                                                      bool compute_all_norm_rows,
-                                                      cudaStream_t stream) override;
-
-    [[nodiscard]] warp_status_t forward_decode_batch(const scheduler::DecodeRunArgs& args,
-                                                     float* d_logits_out,
-                                                     cudaStream_t stream) override;
-
-    [[nodiscard]] warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
-                                                     float* d_logits_f32_out,
-                                                     cudaStream_t stream) override;
-
-    [[nodiscard]] warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
-                                                           int64_t rows, int slice_idx,
-                                                           float* d_logits_f32_out,
-                                                           cudaStream_t stream) override;
-
-    [[nodiscard]] warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg,
-                                            size_t new_swa_max_pages,
-                                            size_t new_global_max_pages) override;
-
-    [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override {
-        return weights_->weight_arenas();
-    }
-    [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
-    void on_weights_parked() noexcept override;
-    [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override;
-
-    [[nodiscard]] warp_status_t
-    on_slots_committed(std::span<const scheduler::SlotCommitDesc> commits,
-                       cudaStream_t stream) noexcept override;
-    [[nodiscard]] warp_status_t on_slot_allocated(size_t slot_idx, uint64_t request_id,
-                                                  cudaStream_t stream) noexcept override;
-    void on_slot_released(size_t slot_idx, uint64_t request_id) noexcept override;
-
-    [[nodiscard]] warp_status_t on_prefix_hit_restore(size_t slot_idx, scheduler::PrefixHash key,
-                                                      int hit_tokens, int32_t& out_mrope_delta,
-                                                      cudaStream_t stream) noexcept override;
-    [[nodiscard]] warp_status_t
-    on_prefix_publish_snapshot(size_t slot_idx, scheduler::PrefixHash key, int published_tokens,
-                               int32_t mrope_delta, cudaStream_t stream) noexcept override;
-    [[nodiscard]] bool has_prefix_snapshot(scheduler::PrefixHash key) const noexcept override;
-    void on_prefix_snapshot_evicted(scheduler::PrefixHash key) noexcept override;
-    void clear_cache() noexcept override;
-    void fill_gdn_cache_metrics(scheduler::EngineMetrics& out) const noexcept override;
-
-    [[nodiscard]] gdn::GdnStatePool* gdn_state_pool() noexcept override {
-        return &weights_->recurrent().gdn_pool;
-    }
-    [[nodiscard]] MoeArena* moe_arena() noexcept override {
-        return weights_->moe().moe_arena.get();
-    }
-    [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override {
-        return weights_->restore_borrowed_moe_pages(max_pages);
-    }
-    void fill_moe_metrics(scheduler::EngineMetrics& out) const noexcept override;
-
-    [[nodiscard]] scheduler::BackendMediaInfo media_info() const noexcept override;
-    [[nodiscard]] warp_status_t
-    encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
-                         scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;
-    void release_request_media(uint64_t request_id) noexcept override;
-
-    // Phase 23 DFlash target views & diagnostics.
     [[nodiscard]] Qwen4TargetViews target_views() const noexcept;
     [[nodiscard]] const Qwen4_35bScratchBudget& scratch_budget() const noexcept {
         return scratch_budget_;
@@ -159,6 +145,28 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
 
   private:
     friend struct Qwen4_35bBackendOps;
+
+    class RecurrentHooks final : public scheduler::RecurrentPrefixHooks {
+      public:
+        explicit RecurrentHooks(Qwen4_35bBackend& owner) noexcept : owner_(owner) {}
+
+        [[nodiscard]] warp_status_t on_slot_allocated(size_t slot_idx, uint64_t request_id,
+                                                      cudaStream_t stream) noexcept override;
+        void on_slot_released(size_t slot_idx, uint64_t request_id) noexcept override;
+        [[nodiscard]] warp_status_t on_prefix_hit_restore(size_t slot_idx,
+                                                          scheduler::PrefixHash key, int hit_tokens,
+                                                          int32_t& out_mrope_delta,
+                                                          cudaStream_t stream) noexcept override;
+        [[nodiscard]] warp_status_t
+        on_prefix_publish_snapshot(size_t slot_idx, scheduler::PrefixHash key, int published_tokens,
+                                   int32_t mrope_delta, cudaStream_t stream) noexcept override;
+        [[nodiscard]] bool has_prefix_snapshot(scheduler::PrefixHash key) const noexcept override;
+        void on_prefix_snapshot_evicted(scheduler::PrefixHash key) noexcept override;
+        void clear_cache() noexcept override;
+
+      private:
+        Qwen4_35bBackend& owner_;
+    };
 
     struct PrivateTag {};
 
@@ -338,7 +346,7 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
     std::unique_ptr<kernels::ExpertPool> expert_pool_;
     std::unique_ptr<Qwen4SnapshotCache> snapshot_cache_;
     const Qwen4_35bTraceHooks* qwen_trace_hooks_ = nullptr;
-    void* external_layer_tap_va_ = nullptr;
+    std::byte* external_layer_tap_va_ = nullptr;
     Limits limits_{};
     scheduler::SchedulerConfig last_cfg_{};
     ScratchState scratch_{};
@@ -359,6 +367,7 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
     std::optional<uint64_t> active_media_request_id_;
     std::vector<scheduler::EncodedMediaScatter> encoded_media_scatters_;
     std::vector<Qwen4ImageGrid> active_image_grids_;
+    RecurrentHooks recurrent_hooks_{*this};
 };
 
 } // namespace warp::models::qwen4_35b

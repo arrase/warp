@@ -585,24 +585,28 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
         return kMaxQwenVisionEncoderBorrowPages;
     }
 
-    uint64_t hidden_size = 0ULL;
-    uint64_t num_heads = 0ULL;
-    uint64_t head_dim = 0ULL;
-    uint64_t intermediate_size = 0ULL;
-    uint64_t patch_size = 0ULL;
-    if (read_json_u64(vc, "hidden_size", hidden_size) && hidden_size > 0ULL &&
-        read_json_u64(vc, "num_heads", num_heads) && num_heads > 0ULL &&
-        read_json_u64(vc, "intermediate_size", intermediate_size) && intermediate_size > 0ULL &&
-        read_json_u64(vc, "patch_size", patch_size) && patch_size > 0ULL) {
+    struct QwenVisDims {
+        uint64_t hidden_size = 0ULL;
+        uint64_t num_heads = 0ULL;
+        uint64_t intermediate_size = 0ULL;
+        uint64_t patch_size = 0ULL;
+    };
+    if (QwenVisDims dims{};
+        read_json_u64(vc, "hidden_size", dims.hidden_size) && dims.hidden_size > 0ULL &&
+        read_json_u64(vc, "num_heads", dims.num_heads) && dims.num_heads > 0ULL &&
+        read_json_u64(vc, "intermediate_size", dims.intermediate_size) &&
+        dims.intermediate_size > 0ULL && read_json_u64(vc, "patch_size", dims.patch_size) &&
+        dims.patch_size > 0ULL) {
+        uint64_t head_dim = 0ULL;
         if (!read_json_u64(vc, "head_dim", head_dim) || head_dim == 0ULL) {
-            head_dim = hidden_size / num_heads;
+            head_dim = dims.hidden_size / dims.num_heads;
         }
         uint64_t longest_edge = kDefaultQwenVisLongestEdge;
         if (uint64_t le = 0ULL; read_json_u64(vc, "longest_edge", le) && le > 0ULL) {
             longest_edge = le;
         }
-        uint64_t patch_area = 0ULL;
-        if (head_dim > 0ULL && checked_mul_u64(patch_size, patch_size, patch_area) &&
+        if (uint64_t patch_area = 0ULL;
+            head_dim > 0ULL && checked_mul_u64(dims.patch_size, dims.patch_size, patch_area) &&
             patch_area > 0ULL) {
             if (head_dim > std::numeric_limits<uint64_t>::max() - (kQwenVisDpAlign - 1ULL)) {
                 return kMaxQwenVisionEncoderBorrowPages;
@@ -619,14 +623,14 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
             uint64_t qkv_chunk_bytes = 0ULL;
             uint64_t mlp_chunk_bytes = 0ULL;
             uint64_t act_bytes = 0ULL;
-            if (!checked_mul_u64(hidden_size, 2ULL, x_stride) ||
+            if (!checked_mul_u64(dims.hidden_size, 2ULL, x_stride) ||
                 !checked_mul_u64(max_patches, x_stride, x_bytes) ||
-                !checked_mul_u64(num_heads, dp, qkv_o_stride) ||
+                !checked_mul_u64(dims.num_heads, dp, qkv_o_stride) ||
                 !checked_mul_u64(qkv_o_stride, 8ULL, qkv_o_stride) ||
                 !checked_mul_u64(max_patches, qkv_o_stride, qkv_o_dp_bytes) ||
-                !checked_mul_u64(hidden_size, 6ULL, qkv_c_stride) ||
+                !checked_mul_u64(dims.hidden_size, 6ULL, qkv_c_stride) ||
                 !checked_mul_u64(m_chunk, qkv_c_stride, qkv_chunk_bytes) ||
-                !checked_mul_u64(intermediate_size, 2ULL, mlp_c_stride) ||
+                !checked_mul_u64(dims.intermediate_size, 2ULL, mlp_c_stride) ||
                 !checked_mul_u64(m_chunk, mlp_c_stride, mlp_chunk_bytes) ||
                 !checked_add_u64(x_bytes, qkv_o_dp_bytes, act_bytes) ||
                 !checked_add_u64(act_bytes, qkv_chunk_bytes, act_bytes) ||
@@ -1172,6 +1176,53 @@ struct PersistentAndStagingSizes {
                         kStageFieldAlign);
 }
 
+void fill_stateless_readout_persistent_and_staging(const ModelFootprintSpec& spec,
+                                                   uint32_t global_rp, uint32_t ctx,
+                                                   PersistentAndStagingSizes& out) noexcept {
+    // Match PplxDecider4bWeights persistent scratch (FP8 device scales for quantized .warp
+    // only + GDN FP32 params + partial RoPE lo/hi tables) and PplxDecider4bRunner::create's
+    // 4 KiB graph_io_pinned_ buffer when GDN layers are present.
+    uint64_t fp8_scales_bytes = 0ULL;
+    if (spec.uses_quantized_scales && (spec.gdn.layers > 0U || spec.kv.global_layers > 0U)) {
+        const uint64_t fp8_scale_slots = (static_cast<uint64_t>(spec.gdn.layers) * 3ULL) +
+                                         (static_cast<uint64_t>(spec.kv.global_layers) * 4ULL) +
+                                         1ULL;
+        fp8_scales_bytes = fp8_scale_slots * kStageFieldAlign;
+    }
+    const uint64_t gdn_vec_stride =
+        align_up_u64(static_cast<uint64_t>(spec.gdn.v_heads) * sizeof(float), kStageFieldAlign);
+    const uint64_t gdn_params_bytes =
+        static_cast<uint64_t>(spec.gdn.layers) * 2ULL * gdn_vec_stride;
+    const uint64_t rope_lo = rope_lo_aligned_bytes(global_rp);
+    const uint64_t rope_hi = rope_hi_aligned_bytes(global_rp, ctx);
+
+    out.persistent_fixed_bytes = fp8_scales_bytes + gdn_params_bytes + rope_lo;
+    out.persistent_scratch_bytes = out.persistent_fixed_bytes + rope_hi;
+    out.pinned_fixed_bytes = (spec.gdn.layers > 0U) ? kPageAlign4K : 0ULL;
+    out.pinned_staging_bytes = out.pinned_fixed_bytes;
+}
+
+[[nodiscard]] uint64_t compute_moe_persistent_bytes(const ModelFootprintSpec& spec,
+                                                    bool is_qwen4) noexcept {
+    if (!spec.is_moe() || spec.moe.layers == 0U || spec.moe.num_experts == 0U) {
+        return 0ULL;
+    }
+    // Match persistent MoE metadata in ScopedPersistentScratch:
+    // d_expert_slot + d_online_counts + d_stream_ptrs[2]; INT4_SYM_G32 MoE (non-QWEN4EXP)
+    // additionally allocates d_tma_bank[2] + d_tma_slots.
+    constexpr uint64_t kMoeSlotTmaDescBytes = 512ULL;
+    const auto num_experts = static_cast<uint64_t>(spec.moe.num_experts);
+    const uint64_t total_experts = static_cast<uint64_t>(spec.moe.layers) * num_experts;
+    uint64_t bytes = align_up_u64(total_experts * sizeof(int32_t), kStageFieldAlign) +
+                     align_up_u64(total_experts * sizeof(uint32_t), kStageFieldAlign) +
+                     align_up_u64(2ULL * num_experts * sizeof(uint64_t), kStageFieldAlign);
+    if (!is_qwen4) {
+        bytes += align_up_u64(2ULL * num_experts * kMoeSlotTmaDescBytes, kStageFieldAlign) +
+                 align_up_u64(total_experts * kMoeSlotTmaDescBytes, kStageFieldAlign);
+    }
+    return bytes;
+}
+
 [[nodiscard]] PersistentAndStagingSizes
 compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeometry& kv_geom,
                                uint32_t max_batch, uint32_t max_context_tokens,
@@ -1203,27 +1254,7 @@ compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeom
     }
 
     if (spec.stateless_readout) {
-        // Match PplxDecider4bWeights persistent scratch (FP8 device scales for quantized .warp
-        // only + GDN FP32 params + partial RoPE lo/hi tables) and PplxDecider4bRunner::create's
-        // 4 KiB graph_io_pinned_ buffer when GDN layers are present.
-        uint64_t fp8_scales_bytes = 0ULL;
-        if (spec.uses_quantized_scales && (spec.gdn.layers > 0U || spec.kv.global_layers > 0U)) {
-            const uint64_t fp8_scale_slots = (static_cast<uint64_t>(spec.gdn.layers) * 3ULL) +
-                                             (static_cast<uint64_t>(spec.kv.global_layers) * 4ULL) +
-                                             1ULL;
-            fp8_scales_bytes = fp8_scale_slots * kStageFieldAlign;
-        }
-        const uint64_t gdn_vec_stride =
-            align_up_u64(static_cast<uint64_t>(spec.gdn.v_heads) * sizeof(float), kStageFieldAlign);
-        const uint64_t gdn_params_bytes =
-            static_cast<uint64_t>(spec.gdn.layers) * 2ULL * gdn_vec_stride;
-        const uint64_t rope_lo = rope_lo_aligned_bytes(global_rp);
-        const uint64_t rope_hi = rope_hi_aligned_bytes(global_rp, ctx);
-
-        out.persistent_fixed_bytes = fp8_scales_bytes + gdn_params_bytes + rope_lo;
-        out.persistent_scratch_bytes = out.persistent_fixed_bytes + rope_hi;
-        out.pinned_fixed_bytes = (spec.gdn.layers > 0U) ? kPageAlign4K : 0ULL;
-        out.pinned_staging_bytes = out.pinned_fixed_bytes;
+        fill_stateless_readout_persistent_and_staging(spec, global_rp, ctx, out);
         return out;
     }
 
@@ -1289,24 +1320,7 @@ compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeom
                                                            sizeof(sampling::ForcedScoreRowOutput),
                                                        kStageFieldAlign);
 
-    uint64_t moe_persistent_bytes = 0ULL;
-    if (spec.is_moe() && spec.moe.layers > 0U && spec.moe.num_experts > 0U) {
-        // Match persistent MoE metadata in ScopedPersistentScratch:
-        // d_expert_slot + d_online_counts + d_stream_ptrs[2]; INT4_SYM_G32 MoE (non-QWEN4EXP)
-        // additionally allocates d_tma_bank[2] + d_tma_slots.
-        constexpr uint64_t kMoeSlotTmaDescBytes = 512ULL;
-        const auto num_experts = static_cast<uint64_t>(spec.moe.num_experts);
-        const uint64_t total_experts = static_cast<uint64_t>(spec.moe.layers) * num_experts;
-        moe_persistent_bytes =
-            align_up_u64(total_experts * sizeof(int32_t), kStageFieldAlign) +
-            align_up_u64(total_experts * sizeof(uint32_t), kStageFieldAlign) +
-            align_up_u64(2ULL * num_experts * sizeof(uint64_t), kStageFieldAlign);
-        if (!is_qwen4) {
-            moe_persistent_bytes +=
-                align_up_u64(2ULL * num_experts * kMoeSlotTmaDescBytes, kStageFieldAlign) +
-                align_up_u64(total_experts * kMoeSlotTmaDescBytes, kStageFieldAlign);
-        }
-    }
+    const uint64_t moe_persistent_bytes = compute_moe_persistent_bytes(spec, is_qwen4);
 
     uint64_t qsa_ple_persistent_bytes = 0ULL;
     if (is_qwen4) {
@@ -2690,6 +2704,29 @@ struct SafetensorsSum {
     uint64_t audio_bytes = 0ULL;
 };
 
+[[nodiscard]] bool add_aligned_plane_bytes(uint64_t& total, uint64_t nbytes) noexcept {
+    total = round_up_u64(total, kWarpPlaneAlign);
+    return checked_add_u64(total, nbytes, total);
+}
+
+[[nodiscard]] bool accumulate_safetensors_tensor(std::string_view name, uint64_t nbytes,
+                                                 bool is_qwen4, SafetensorsSum& out) noexcept {
+    if (is_qwen_visual_tensor(name)) {
+        return !is_qwen4 || add_aligned_plane_bytes(out.vision_bytes, nbytes);
+    }
+    if (is_embed_tokens_tensor(name)) {
+        out.embed_bytes += nbytes;
+        return true;
+    }
+    if (is_vision_tower_tensor(name)) {
+        return add_aligned_plane_bytes(out.vision_bytes, nbytes);
+    }
+    if (is_audio_tower_tensor(name)) {
+        return add_aligned_plane_bytes(out.audio_bytes, nbytes);
+    }
+    return add_aligned_plane_bytes(out.vram_running, nbytes);
+}
+
 [[nodiscard]] bool sum_safetensors_weights(const SafetensorsCheckpoint& ckpt, uint32_t arch_id,
                                            bool stateless_readout, SafetensorsSum& out) noexcept {
     out = {};
@@ -2702,36 +2739,7 @@ struct SafetensorsSum {
         if (info == nullptr) {
             continue;
         }
-        if (is_qwen_visual_tensor(name)) {
-            if (!is_qwen4) {
-                continue;
-            }
-            out.vision_bytes = round_up_u64(out.vision_bytes, kWarpPlaneAlign);
-            if (!checked_add_u64(out.vision_bytes, info->nbytes, out.vision_bytes)) {
-                return false;
-            }
-            continue;
-        }
-        if (is_embed_tokens_tensor(name)) {
-            out.embed_bytes += info->nbytes;
-            continue;
-        }
-        if (is_vision_tower_tensor(name)) {
-            out.vision_bytes = round_up_u64(out.vision_bytes, kWarpPlaneAlign);
-            if (!checked_add_u64(out.vision_bytes, info->nbytes, out.vision_bytes)) {
-                return false;
-            }
-            continue;
-        }
-        if (is_audio_tower_tensor(name)) {
-            out.audio_bytes = round_up_u64(out.audio_bytes, kWarpPlaneAlign);
-            if (!checked_add_u64(out.audio_bytes, info->nbytes, out.audio_bytes)) {
-                return false;
-            }
-            continue;
-        }
-        out.vram_running = round_up_u64(out.vram_running, kWarpPlaneAlign);
-        if (!checked_add_u64(out.vram_running, info->nbytes, out.vram_running)) {
+        if (!accumulate_safetensors_tensor(name, info->nbytes, is_qwen4, out)) {
             return false;
         }
     }

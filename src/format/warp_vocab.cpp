@@ -292,6 +292,35 @@ Result<bool> collect_added_tokens(const nlohmann::json& doc, std::vector<ParsedV
     return -1;
 }
 
+Result<bool> decode_base64_padded_tail(std::string_view quartet, size_t pad, std::string& out) {
+    const int8_t v0 = base64_sextet(quartet[0]);
+    const int8_t v1 = base64_sextet(quartet[1]);
+    if (v0 < 0 || v1 < 0) {
+        return Result<bool>::failure("invalid base64 character in tiktoken vocabulary");
+    }
+    if (pad == 2U) {
+        if (quartet[2] != '=' || quartet[3] != '=' ||
+            (static_cast<unsigned int>(v1) & 0x0FU) != 0U) {
+            return Result<bool>::failure("invalid base64 padding in tiktoken vocabulary");
+        }
+        out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
+                                        (static_cast<unsigned int>(v1) >> 4U)));
+        return Result<bool>::success(true);
+    }
+    const int8_t v2 = base64_sextet(quartet[2]);
+    if (v2 < 0) {
+        return Result<bool>::failure("invalid base64 character in tiktoken vocabulary");
+    }
+    if (quartet[3] != '=' || (static_cast<unsigned int>(v2) & 0x03U) != 0U) {
+        return Result<bool>::failure("invalid base64 padding in tiktoken vocabulary");
+    }
+    out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
+                                    (static_cast<unsigned int>(v1) >> 4U)));
+    out.push_back(static_cast<char>(((static_cast<unsigned int>(v1) & 0x0FU) << 4U) |
+                                    (static_cast<unsigned int>(v2) >> 2U)));
+    return Result<bool>::success(true);
+}
+
 Result<std::string> decode_base64_strict(std::string_view input) {
     if (input.empty() || (input.size() % 4U) != 0U) {
         return Result<std::string>::failure("malformed base64 token in tiktoken vocabulary");
@@ -308,44 +337,13 @@ Result<std::string> decode_base64_strict(std::string_view input) {
     std::string out;
     out.reserve(((input.size() / 4U) * 3U) - pad);
 
-    for (size_t i = 0U; i < input.size(); i += 4U) {
-        const bool is_last = (i + 4U == input.size());
+    const size_t full_end = (pad == 0U) ? input.size() : (input.size() - 4U);
+    for (size_t i = 0U; i < full_end; i += 4U) {
         const int8_t v0 = base64_sextet(input[i]);
         const int8_t v1 = base64_sextet(input[i + 1U]);
-        if (v0 < 0 || v1 < 0) {
-            return Result<std::string>::failure("invalid base64 character in tiktoken vocabulary");
-        }
-
-        const char c2 = input[i + 2U];
-        const char c3 = input[i + 3U];
-        if (is_last && pad == 2U) {
-            if (c2 != '=' || c3 != '=' || (static_cast<unsigned int>(v1) & 0x0FU) != 0U) {
-                return Result<std::string>::failure(
-                    "invalid base64 padding in tiktoken vocabulary");
-            }
-            out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
-                                            (static_cast<unsigned int>(v1) >> 4U)));
-            break;
-        }
-
-        const int8_t v2 = base64_sextet(c2);
-        if (v2 < 0) {
-            return Result<std::string>::failure("invalid base64 character in tiktoken vocabulary");
-        }
-        if (is_last && pad == 1U) {
-            if (c3 != '=' || (static_cast<unsigned int>(v2) & 0x03U) != 0U) {
-                return Result<std::string>::failure(
-                    "invalid base64 padding in tiktoken vocabulary");
-            }
-            out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
-                                            (static_cast<unsigned int>(v1) >> 4U)));
-            out.push_back(static_cast<char>(((static_cast<unsigned int>(v1) & 0x0FU) << 4U) |
-                                            (static_cast<unsigned int>(v2) >> 2U)));
-            break;
-        }
-
-        const int8_t v3 = base64_sextet(c3);
-        if (v3 < 0) {
+        const int8_t v2 = base64_sextet(input[i + 2U]);
+        const int8_t v3 = base64_sextet(input[i + 3U]);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
             return Result<std::string>::failure("invalid base64 character in tiktoken vocabulary");
         }
         out.push_back(static_cast<char>((static_cast<unsigned int>(v0) << 2U) |
@@ -354,6 +352,12 @@ Result<std::string> decode_base64_strict(std::string_view input) {
                                         (static_cast<unsigned int>(v2) >> 2U)));
         out.push_back(static_cast<char>(((static_cast<unsigned int>(v2) & 0x03U) << 6U) |
                                         static_cast<unsigned int>(v3)));
+    }
+    if (pad > 0U) {
+        if (auto tail = decode_base64_padded_tail(input.substr(full_end, 4U), pad, out);
+            !tail.ok()) {
+            return Result<std::string>::failure(std::move(tail.error));
+        }
     }
     return Result<std::string>::success(std::move(out));
 }
@@ -413,8 +417,7 @@ Result<bool> collect_tiktoken_base_entries(std::string_view tiktoken_text,
 [[nodiscard]] std::optional<uint64_t> extract_meta_vocab_size(const nlohmann::json& meta) {
     auto read_vs = [](const nlohmann::json& obj) -> std::optional<uint64_t> {
         const auto it = obj.find("vocab_size");
-        uint64_t v = 0ULL;
-        if (it != obj.end() && parse_u64(*it, v) && v > 0ULL) {
+        if (uint64_t v = 0ULL; it != obj.end() && parse_u64(*it, v) && v > 0ULL) {
             return v;
         }
         return std::nullopt;
@@ -494,6 +497,58 @@ Result<bool> collect_tiktoken_meta_entries(std::string_view meta_json_text,
     return Result<bool>::success(true);
 }
 
+struct VocabBuildSpec {
+    size_t count = 0U;
+    bool raw_byte_pieces = false;
+    std::string_view dup_base_err;
+    std::string_view conflict_added_err;
+};
+
+struct VocabStorageRefs {
+    std::vector<std::string>& pieces;
+    std::vector<warp::sampling::VocabTokenFlags>& flags;
+    StringMap<int32_t>& piece_to_id;
+};
+
+Result<bool> populate_vocab_storage(std::span<ParsedVocabEntry> base_entries,
+                                    std::span<ParsedVocabEntry> added_entries,
+                                    const VocabBuildSpec& spec, VocabStorageRefs dst) {
+    dst.pieces.resize(spec.count);
+    dst.flags.resize(spec.count);
+    std::vector<uint8_t> seen(spec.count, 0U);
+
+    for (ParsedVocabEntry& entry : base_entries) {
+        const auto idx = static_cast<size_t>(entry.id);
+        if (seen[idx] != 0U) {
+            return Result<bool>::failure(std::string(spec.dup_base_err));
+        }
+        seen[idx] = 1U;
+        dst.pieces[idx] = std::move(entry.piece);
+    }
+    for (ParsedVocabEntry& entry : added_entries) {
+        const auto idx = static_cast<size_t>(entry.id);
+        if (seen[idx] != 0U) {
+            if (dst.pieces[idx] != entry.piece) {
+                return Result<bool>::failure(std::string(spec.conflict_added_err));
+            }
+            continue;
+        }
+        seen[idx] = 1U;
+        dst.pieces[idx] = std::move(entry.piece);
+    }
+
+    dst.piece_to_id.reserve(spec.count);
+    for (size_t i = 0U; i < spec.count; ++i) {
+        const std::string& piece = dst.pieces[i];
+        if (!piece.empty()) {
+            dst.piece_to_id.try_emplace(piece, static_cast<int32_t>(i));
+            dst.flags[i] = spec.raw_byte_pieces ? compute_token_flags(piece)
+                                                : compute_token_flags(decode_raw_piece(piece));
+        }
+    }
+    return Result<bool>::success(true);
+}
+
 } // namespace
 
 Result<WarpVocabTable> WarpVocabTable::load_from_warp(const WarpFile& file) {
@@ -537,39 +592,22 @@ Result<WarpVocabTable> WarpVocabTable::parse_tiktoken(std::string_view tiktoken_
     const auto count =
         static_cast<size_t>(std::max<uint64_t>(max_id + uint64_t{1}, meta_vocab_size));
     WarpVocabTable table;
-    table.pieces_.resize(count);
-    table.flags_.resize(count);
     table.raw_byte_pieces_ = true;
-    std::vector<uint8_t> seen(count, 0U);
-
-    for (ParsedVocabEntry& entry : base_entries) {
-        const auto idx = static_cast<size_t>(entry.id);
-        if (seen[idx] != 0U) {
-            return Result<WarpVocabTable>::failure("duplicate rank in tiktoken vocabulary");
-        }
-        seen[idx] = 1U;
-        table.pieces_[idx] = std::move(entry.piece);
-    }
-    for (ParsedVocabEntry& entry : added_entries) {
-        const auto idx = static_cast<size_t>(entry.id);
-        if (seen[idx] != 0U) {
-            if (table.pieces_[idx] != entry.piece) {
-                return Result<WarpVocabTable>::failure(
-                    "conflicting token piece for id in 'added_tokens_decoder'");
-            }
-            continue;
-        }
-        seen[idx] = 1U;
-        table.pieces_[idx] = std::move(entry.piece);
-    }
-
-    table.piece_to_id_.reserve(count);
-    for (size_t i = 0U; i < count; ++i) {
-        const std::string& piece = table.pieces_[i];
-        if (!piece.empty()) {
-            table.piece_to_id_.try_emplace(piece, static_cast<int32_t>(i));
-            table.flags_[i] = compute_token_flags(piece);
-        }
+    if (auto res = populate_vocab_storage(
+            base_entries, added_entries,
+            VocabBuildSpec{
+                .count = count,
+                .raw_byte_pieces = true,
+                .dup_base_err = "duplicate rank in tiktoken vocabulary",
+                .conflict_added_err = "conflicting token piece for id in 'added_tokens_decoder'",
+            },
+            VocabStorageRefs{
+                .pieces = table.pieces_,
+                .flags = table.flags_,
+                .piece_to_id = table.piece_to_id_,
+            });
+        !res.ok()) {
+        return Result<WarpVocabTable>::failure(std::move(res.error));
     }
     return Result<WarpVocabTable>::success(std::move(table));
 }
@@ -595,43 +633,23 @@ Result<WarpVocabTable> WarpVocabTable::parse_tokenizer_json(std::string_view jso
         return Result<WarpVocabTable>::failure("tokenizer JSON contains no vocabulary entries");
     }
 
-    const auto count = static_cast<size_t>(max_id + 1ULL);
     WarpVocabTable table;
-    table.pieces_.resize(count);
-    table.flags_.resize(count);
-    std::vector<uint8_t> seen(count, 0U);
-
-    for (ParsedVocabEntry& entry : vocab_entries) {
-        const auto idx = static_cast<size_t>(entry.id);
-        if (seen[idx] != 0U) {
-            return Result<WarpVocabTable>::failure("duplicate token id in tokenizer 'model.vocab'");
-        }
-        seen[idx] = 1U;
-        table.pieces_[idx] = std::move(entry.piece);
+    if (auto res = populate_vocab_storage(
+            vocab_entries, added_entries,
+            VocabBuildSpec{
+                .count = static_cast<size_t>(max_id + 1ULL),
+                .raw_byte_pieces = false,
+                .dup_base_err = "duplicate token id in tokenizer 'model.vocab'",
+                .conflict_added_err = "conflicting token piece for id in tokenizer 'added_tokens'",
+            },
+            VocabStorageRefs{
+                .pieces = table.pieces_,
+                .flags = table.flags_,
+                .piece_to_id = table.piece_to_id_,
+            });
+        !res.ok()) {
+        return Result<WarpVocabTable>::failure(std::move(res.error));
     }
-    for (ParsedVocabEntry& entry : added_entries) {
-        const auto idx = static_cast<size_t>(entry.id);
-        if (seen[idx] != 0U) {
-            if (table.pieces_[idx] != entry.piece) {
-                return Result<WarpVocabTable>::failure(
-                    "conflicting token piece for id in tokenizer 'added_tokens'");
-            }
-            continue;
-        }
-        seen[idx] = 1U;
-        table.pieces_[idx] = std::move(entry.piece);
-    }
-
-    table.piece_to_id_.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        const std::string& piece = table.pieces_[i];
-        if (!piece.empty()) {
-            table.piece_to_id_.try_emplace(piece, static_cast<int32_t>(i));
-            const std::string decoded = decode_raw_piece(piece);
-            table.flags_[i] = compute_token_flags(decoded);
-        }
-    }
-
     return Result<WarpVocabTable>::success(std::move(table));
 }
 

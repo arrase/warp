@@ -55,6 +55,7 @@ QWEN4_THINK_OPEN_ID = 248068
 QWEN4_THINK_CLOSE_ID = 248069
 
 _DYNAMIC_PKG_NAME = "_warp_qwen4_ckpt_tokenizer"
+_CONFLICT_THINKING_ERR = "conflict thinking settings"
 
 _EXPECTED_SPECIAL_TOKENS: tuple[tuple[str, int], ...] = (
     ("<|endoftext|>", QWEN4_ENDOFTEXT_TOKEN_ID),
@@ -576,28 +577,28 @@ def build_invalid_chat_cases() -> list[InvalidChatCase]:
             messages=user_msg,
             enable_thinking=True,
             reasoning_effort="off",
-            error_contains="conflict thinking settings",
+            error_contains=_CONFLICT_THINKING_ERR,
         ),
         InvalidChatCase(
             name="conflict_enable_thinking_false_effort_low",
             messages=user_msg,
             enable_thinking=False,
             reasoning_effort="low",
-            error_contains="conflict thinking settings",
+            error_contains=_CONFLICT_THINKING_ERR,
         ),
         InvalidChatCase(
             name="conflict_enable_thinking_false_effort_high",
             messages=user_msg,
             enable_thinking=False,
             reasoning_effort="high",
-            error_contains="conflict thinking settings",
+            error_contains=_CONFLICT_THINKING_ERR,
         ),
         InvalidChatCase(
             name="conflict_enable_thinking_false_effort_xhigh",
             messages=user_msg,
             enable_thinking=False,
             reasoning_effort="xhigh",
-            error_contains="conflict thinking settings",
+            error_contains=_CONFLICT_THINKING_ERR,
         ),
         InvalidChatCase(
             name="unsupported_reasoning_effort_medium",

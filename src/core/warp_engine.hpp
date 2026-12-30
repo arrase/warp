@@ -158,6 +158,15 @@ struct ModelAdmissionRecord {
         std::atomic<uint32_t> global_ids_per_logical{1U};
     };
 
+    struct MediaAtomics {
+        std::atomic<bool> supports_vision{false};
+        std::atomic<bool> supports_audio{false};
+        std::atomic<uint32_t> vision_side_multiple{0U};
+        std::atomic<uint32_t> vision_max_tokens_per_image{0U};
+        std::atomic<uint64_t> vision_media_embed_va_bytes{0ULL};
+        std::atomic<bool> vision_is_causal{false};
+    };
+
     std::string model_id;
     ModelKind kind = ModelKind::Generate;
     ModelAdmissionSlot slot;
@@ -170,13 +179,8 @@ struct ModelAdmissionRecord {
     std::atomic<int32_t> vocab_size{0};
     std::atomic<uint32_t> hidden_size{0U};
     std::atomic<uint32_t> embedding_dim{0U};
-    std::atomic<bool> supports_vision{false};
-    std::atomic<bool> supports_audio{false};
-    std::atomic<uint32_t> vision_side_multiple{0U};
-    std::atomic<uint32_t> vision_max_tokens_per_image{0U};
-    std::atomic<uint64_t> vision_media_embed_va_bytes{0ULL};
-    std::atomic<bool> vision_is_causal{false};
 
+    MediaAtomics media;
     KvAtomics kv;
     std::atomic<uint64_t> last_active_ns{0ULL};
 

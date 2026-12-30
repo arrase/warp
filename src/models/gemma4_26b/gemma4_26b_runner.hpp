@@ -77,8 +77,11 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
                                                     cudaStream_t stream) override;
 
     // Memory, MoE arenas, and residency lifecycle.
-    [[nodiscard]] MoeArena* moe_arena() noexcept override {
-        return weights_->moe().moe_arena.get();
+    [[nodiscard]] scheduler::EngineArenaHandles arena_handles() noexcept override {
+        return scheduler::EngineArenaHandles{
+            .moe_arena = weights_->moe().moe_arena.get(),
+            .gdn_state_pool = nullptr,
+        };
     }
     [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override {
         return weights_->restore_borrowed_moe_pages(max_pages);
@@ -89,7 +92,7 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
                          scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;
     void release_request_media(uint64_t request_id) noexcept override;
     [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
-    void fill_moe_metrics(scheduler::EngineMetrics& out) const noexcept override;
+    void fill_backend_metrics(scheduler::EngineMetrics& out) const noexcept override;
     [[nodiscard]] warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg,
                                             size_t new_swa_max_pages,
                                             size_t new_global_max_pages) override;

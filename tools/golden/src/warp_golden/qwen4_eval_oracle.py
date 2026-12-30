@@ -738,7 +738,7 @@ def _run_moe_sublayer_cpu(
         gu_slice = gu_reader.get_slice(gu_name)
         dn_slice = dn_reader.get_slice(dn_name)
         for expert_id in np.unique(topk_idx).tolist():
-            tok_i, slot_i = np.where(topk_idx == expert_id)
+            tok_i, slot_i = np.nonzero(topk_idx == expert_id)
             gu_w = gu_slice[expert_id, :, :].astype(np.float64)
             dn_w = dn_slice[expert_id, :, :].astype(np.float64)
             gu_out = mlp_in[tok_i] @ gu_w.T
