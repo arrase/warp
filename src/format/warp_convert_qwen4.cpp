@@ -838,7 +838,8 @@ Result<bool> plan_qwen4_tail(const SafetensorsCheckpoint& ckpt, const Qwen4Confi
     return append_dense_fp8(ckpt, "model.language_model.lm_head.weight", {lm_slice}, plan, -1);
 }
 
-void populate_qwen4_meta_inputs(const Qwen4Config& cfg, CommonMetaInputs& meta_inputs) {
+void populate_qwen4_meta_inputs(const ConvertOptions& options, const Qwen4Config& cfg,
+                                CommonMetaInputs& meta_inputs) {
     meta_inputs.default_model_id = std::string(kDefaultQwen4ModelId);
     meta_inputs.default_upstream_repo = std::string(kDefaultQwen4Repo);
     meta_inputs.pipeline = "A";
@@ -854,7 +855,7 @@ void populate_qwen4_meta_inputs(const Qwen4Config& cfg, CommonMetaInputs& meta_i
         {"moe", true},
         {"ple", true},
         {"mtp", false},
-        {"dflash", false},
+        {"dflash", !options.drafter_dir.empty()},
         {"suffix_drafter", true},
         {"tie_word_embeddings", cfg.tie_word_embeddings},
         {"kv_codecs", nlohmann::json::array({"int8", "nvfp4_fwht256"})},
@@ -1413,7 +1414,7 @@ Result<LayoutPlan> plan_qwen4(const ConvertOptions& options, const SafetensorsCh
     }
     MoePlan& moe_plan = *moe_plan_res.value;
 
-    populate_qwen4_meta_inputs(cfg, meta_inputs);
+    populate_qwen4_meta_inputs(options, cfg, meta_inputs);
 
     LayoutPlan plan;
     auto embed_res = plan_qwen4_embeddings(ckpt, options, cfg, src_root, plan);

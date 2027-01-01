@@ -11,10 +11,52 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace warp {
 
 inline constexpr std::string_view kSectionDrafterMtp = "drafter/mtp";
+inline constexpr std::string_view kSectionDrafterDflash2 = "drafter/dflash2";
+inline constexpr std::string_view kSectionDrafterVocab = "drafter/vocab";
+inline constexpr std::array<char, 8> kDflash2VocabMagic = {'W', 'R', 'P', 'D', 'V', '0', '0', '1'};
+inline constexpr uint32_t kDflash2VocabVersion = 1U;
+inline constexpr uint32_t kDflash2DefaultShortlistCount = 24000U;
+inline constexpr uint32_t kDflash2CtxRingRows = 1024U;
+inline constexpr uint32_t kDflash2HeadRowAlign = 128U;
+inline constexpr uint64_t kDflash2RingSlack = 64ULL;
+
+struct Dflash2VocabHeader {
+    std::array<char, 8> magic;
+    uint32_t version;
+    uint32_t vocab_size;
+    uint32_t shortlist_count;
+    uint32_t ctx_ring_rows;
+    uint32_t padded_rows;
+    uint32_t reserved;
+};
+
+static_assert(std::is_trivially_copyable_v<Dflash2VocabHeader>);
+static_assert(sizeof(Dflash2VocabHeader) == 32U);
+
+enum class Dflash2BodyCodec : uint8_t {
+    Nvfp4Planes = 0U,
+    Fp8 = 1U,
+};
+
+[[nodiscard]] constexpr std::string_view
+dflash2_body_codec_name(Dflash2BodyCodec codec) noexcept {
+    using enum Dflash2BodyCodec;
+    switch (codec) {
+    case Nvfp4Planes:
+        return "nvfp4";
+    case Fp8:
+        return "fp8";
+    }
+    return "";
+}
+
+[[nodiscard]] std::optional<Dflash2BodyCodec>
+parse_dflash2_body_codec(std::string_view name) noexcept;
 
 enum class Nvfp4QuantMethod : uint8_t {
     Auto = 0U,
@@ -141,6 +183,9 @@ struct ConvertOptions {
     std::filesystem::path drafter_dir;
     std::string drafter_repo;
     std::string drafter_revision;
+    std::string drafter_vocab_path;
+    Dflash2BodyCodec dflash2_body_codec = Dflash2BodyCodec::Nvfp4Planes;
+    bool dflash2_fuse_qkv = false;
 };
 
 struct ConvertSummary {

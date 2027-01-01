@@ -92,8 +92,12 @@ struct MoePlan {
 };
 
 struct DrafterPlan {
+    std::string section_name{kSectionDrafterMtp};
     std::vector<PlannedTensor> tensors;
-    uint64_t section_size = 0;
+    uint64_t section_size = 0ULL;
+    std::vector<uint8_t> vocab_section_bytes;
+    bool use_quant_backend = false;
+    bool validate_finite_bf16 = false;
     nlohmann::json meta_json;
 };
 
@@ -139,11 +143,13 @@ struct CommonMetaInputs {
         uint64_t experts_layout = 0;
         uint64_t experts_scales = 0;
         uint64_t experts_prof = 0;
+        uint64_t drafter_vocab = 0;
         uint64_t embeddings = 0;
         uint64_t dense = 0;
         uint64_t experts = 0;
         uint64_t ple = 0;
         uint64_t drafter_mtp = 0;
+        uint64_t drafter_dflash2 = 0;
         uint64_t vision = 0;
         uint64_t audio = 0;
         uint64_t gemma4_unified = 0;
@@ -332,11 +338,34 @@ struct Moe3DLayerSpec {
                                                        const SafetensorsCheckpoint& ckpt,
                                                        CommonMetaInputs& meta_inputs);
 
+[[nodiscard]] inline Nvfp4QuantMethod
+resolve_tensor_nvfp4_method(const ConvertOptions& options, std::string_view section) noexcept {
+    if (section == kSectionDrafterDflash2) {
+        return (options.nvfp4_method == Nvfp4QuantMethod::Rtn) ? Nvfp4QuantMethod::Rtn
+                                                               : Nvfp4QuantMethod::FourOverSix;
+    }
+    return options.nvfp4_method;
+}
+
+[[nodiscard]] inline Fp8QuantMethod resolve_tensor_fp8_method(const ConvertOptions& options,
+                                                              std::string_view section) noexcept {
+    if (section == kSectionDrafterDflash2) {
+        return (options.fp8_method == Fp8QuantMethod::Mse) ? Fp8QuantMethod::Mse
+                                                           : Fp8QuantMethod::Absmax;
+    }
+    return options.fp8_method;
+}
+
 [[nodiscard]] Result<DrafterPlan> plan_drafter_mtp(const ConvertOptions& options,
                                                    WarpArchId arch_id,
                                                    const SafetensorsCheckpoint& drafter_ckpt,
                                                    const CommonMetaInputs& meta_inputs,
                                                    size_t& out_quantized_tensors);
+
+[[nodiscard]] Result<DrafterPlan> plan_drafter_dflash2(const ConvertOptions& options,
+                                                       const SafetensorsCheckpoint& drafter_ckpt,
+                                                       const CommonMetaInputs& meta_inputs,
+                                                       size_t& out_quantized_tensors);
 
 struct StreamMetaSections {
     std::string_view meta_text;

@@ -421,8 +421,8 @@ Result<bool> calibrate_single_planned_tensor(const ConvertOptions& options,
         .cols = pt.desc.shape[1],
         .layer_index = pt.layer_index,
         .global_scale = 0.0F,
-        .nvfp4_method = options.nvfp4_method,
-        .fp8_method = options.fp8_method,
+        .nvfp4_method = resolve_tensor_nvfp4_method(options, pt.desc.section),
+        .fp8_method = resolve_tensor_fp8_method(options, pt.desc.section),
     };
     auto gs_res = quant_backend.calibrate_global_scale(quant_backend.ctx, req);
     advise_dontneed_planned_sources(ckpt, pt);
@@ -440,7 +440,9 @@ Result<bool> calibrate_single_planned_tensor(const ConvertOptions& options,
 }
 
 Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
-                                             const SafetensorsCheckpoint& ckpt, LayoutPlan& layout,
+                                             const SafetensorsCheckpoint& ckpt,
+                                             const SafetensorsCheckpoint* drafter_ckpt,
+                                             LayoutPlan& layout,
                                              const ConvertQuantBackend* quant_backend) {
     auto is_backend_codec = [](WarpCodec codec) noexcept {
         return codec == WarpCodec::FP8 || codec == WarpCodec::NVFP4_PLANES;
@@ -452,6 +454,15 @@ Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
         if (is_backend_codec(pt.desc.codec)) {
             needs_backend = true;
             break;
+        }
+    }
+    if (!needs_backend && layout.drafter_plan.has_value() &&
+        layout.drafter_plan->use_quant_backend) {
+        for (const PlannedTensor& pt : layout.drafter_plan->tensors) {
+            if (is_backend_codec(pt.desc.codec)) {
+                needs_backend = true;
+                break;
+            }
         }
     }
     if (!needs_backend) {
@@ -483,6 +494,22 @@ Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
             return r;
         }
     }
+    if (layout.drafter_plan.has_value() && layout.drafter_plan->use_quant_backend) {
+        if (drafter_ckpt == nullptr) {
+            return Result<bool>::failure(
+                "internal error: missing drafter checkpoint during global_scale calibration");
+        }
+        for (PlannedTensor& pt : layout.drafter_plan->tensors) {
+            if (!is_backend_codec(pt.desc.codec)) {
+                continue;
+            }
+            if (auto r = calibrate_single_planned_tensor(options, *drafter_ckpt, pt, *quant_backend,
+                                                         src_scratch);
+                !r.ok()) {
+                return r;
+            }
+        }
+    }
 
     if (layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES) {
         return calibrate_moe_nvfp4_global_scales(options, ckpt, *layout.moe_plan, *quant_backend);
@@ -505,9 +532,11 @@ nlohmann::json build_meta_footprint(const CommonMetaInputs& inputs, bool has_rea
         {kSectionExpertsLayout, inputs.sizes.experts_layout},
         {kSectionExpertsScales, inputs.sizes.experts_scales},
         {kSectionExpertsProf, inputs.sizes.experts_prof},
+        {kSectionDrafterVocab, inputs.sizes.drafter_vocab},
         {kSectionExperts, inputs.sizes.experts},
         {kSectionPle, inputs.sizes.ple},
         {kSectionDrafterMtp, inputs.sizes.drafter_mtp},
+        {kSectionDrafterDflash2, inputs.sizes.drafter_dflash2},
         {kSectionVision, inputs.sizes.vision},
         {kSectionAudio, inputs.sizes.audio},
         {kSectionGemma4Unified, inputs.sizes.gemma4_unified},
@@ -534,7 +563,7 @@ void populate_optional_meta_fields(nlohmann::json& meta_json, CommonMetaInputs& 
     if (inputs.sizes.ple > 0ULL) {
         meta_json["ple"] = std::move(inputs.section_meta.ple);
     }
-    if (inputs.sizes.drafter_mtp > 0ULL) {
+    if (inputs.sizes.drafter_mtp > 0ULL || inputs.sizes.drafter_dflash2 > 0ULL) {
         meta_json["drafter"] = std::move(inputs.section_meta.drafter);
     }
     if (inputs.sizes.vision > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
@@ -1979,6 +2008,9 @@ std::optional<bool> parse_string_option_flag(std::string_view arg,
     if (arg == "--drafter-revision") {
         return require_non_empty_arg(arg, args, index, result, cfg.drafter_revision);
     }
+    if (arg == "--drafter-vocab") {
+        return require_non_empty_arg(arg, args, index, result, cfg.drafter_vocab_path);
+    }
     return std::nullopt;
 }
 
@@ -1997,6 +2029,10 @@ std::optional<bool> parse_quant_option_flag(std::string_view arg,
     if (arg == "--embedding-precision") {
         return parse_quant_method_flag(arg, args, index, result, parse_embedding_precision,
                                        cfg.embedding_precision);
+    }
+    if (arg == "--dflash2-codec") {
+        return parse_quant_method_flag(arg, args, index, result, parse_dflash2_body_codec,
+                                       cfg.dflash2_body_codec);
     }
     if (arg == "--device") {
         size_t dev = 0;
@@ -2048,6 +2084,14 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
         result.options.convert.fuse_gate_up = false;
         return true;
     }
+    if (arg == "--dflash2-fuse-qkv") {
+        result.options.convert.dflash2_fuse_qkv = true;
+        return true;
+    }
+    if (arg == "--no-dflash2-fuse-qkv") {
+        result.options.convert.dflash2_fuse_qkv = false;
+        return true;
+    }
 
     result.error = std::format("unknown argument '{}'", arg);
     result.show_usage = true;
@@ -2078,8 +2122,28 @@ Result<bool> plan_optional_drafter(const ConvertOptions& options, WarpArchId arc
                                    const detail::CommonMetaInputs& meta_inputs,
                                    detail::LayoutPlan& layout,
                                    std::optional<SafetensorsCheckpoint>& out_drafter_ckpt) {
+    const bool has_dflash2_flags =
+        options.dflash2_body_codec != Dflash2BodyCodec::Nvfp4Planes || options.dflash2_fuse_qkv;
     if (options.drafter_dir.empty()) {
+        if (!options.drafter_vocab_path.empty()) {
+            return Result<bool>::failure("--drafter-vocab requires --drafter-dir");
+        }
+        if (has_dflash2_flags) {
+            return Result<bool>::failure(
+                "--dflash2-codec and --dflash2-fuse-qkv require --drafter-dir");
+        }
         return Result<bool>::success(true);
+    }
+    if (arch_id != WarpArchId::QWEN4EXP) {
+        if (!options.drafter_vocab_path.empty()) {
+            return Result<bool>::failure(
+                "--drafter-vocab is only supported for qwen4_moe (drafter/dflash2)");
+        }
+        if (has_dflash2_flags) {
+            return Result<bool>::failure(
+                "--dflash2-codec and --dflash2-fuse-qkv are only supported for qwen4_moe "
+                "(drafter/dflash2)");
+        }
     }
     if (std::error_code ec; !std::filesystem::is_directory(options.drafter_dir, ec)) {
         return Result<bool>::failure("drafter_dir does not exist or is not a directory: '" +
@@ -2093,8 +2157,16 @@ Result<bool> plan_optional_drafter(const ConvertOptions& options, WarpArchId arc
     out_drafter_ckpt->advise_sequential();
 
     size_t drafter_quantized = 0U;
-    auto drafter_res = detail::plan_drafter_mtp(options, arch_id, *out_drafter_ckpt, meta_inputs,
-                                                drafter_quantized);
+    Result<detail::DrafterPlan> drafter_res = Result<detail::DrafterPlan>::failure(
+        "drafter/mtp is only supported for gemma4_unified and gemma4; drafter/dflash2 is only "
+        "supported for qwen4_moe");
+    if (arch_id == WarpArchId::GEMMA4_UNIFIED || arch_id == WarpArchId::GEMMA4) {
+        drafter_res = detail::plan_drafter_mtp(options, arch_id, *out_drafter_ckpt, meta_inputs,
+                                               drafter_quantized);
+    } else if (arch_id == WarpArchId::QWEN4EXP) {
+        drafter_res = detail::plan_drafter_dflash2(options, *out_drafter_ckpt, meta_inputs,
+                                                   drafter_quantized);
+    }
     if (!drafter_res.ok()) {
         return Result<bool>::failure(std::move(drafter_res.error));
     }
@@ -2171,7 +2243,13 @@ void populate_meta_section_sizes(const detail::LayoutPlan& layout, uint64_t tens
         meta_inputs.section_meta.ple = layout.ple_plan->ple_meta;
     }
     if (layout.drafter_plan.has_value()) {
-        meta_inputs.sizes.drafter_mtp = layout.drafter_plan->section_size;
+        if (layout.drafter_plan->section_name == kSectionDrafterDflash2) {
+            meta_inputs.sizes.drafter_dflash2 = layout.drafter_plan->section_size;
+        } else {
+            meta_inputs.sizes.drafter_mtp = layout.drafter_plan->section_size;
+        }
+        meta_inputs.sizes.drafter_vocab =
+            static_cast<uint64_t>(layout.drafter_plan->vocab_section_bytes.size());
         meta_inputs.section_meta.drafter = layout.drafter_plan->meta_json;
     }
     if (layout.vision_plan.has_value()) {
@@ -2245,6 +2323,17 @@ std::optional<EmbeddingPrecision> parse_embedding_precision(std::string_view nam
     return std::nullopt;
 }
 
+std::optional<Dflash2BodyCodec> parse_dflash2_body_codec(std::string_view name) noexcept {
+    using enum Dflash2BodyCodec;
+    if (name == "nvfp4" || name == "nvfp4_planes") {
+        return Nvfp4Planes;
+    }
+    if (name == "fp8") {
+        return Fp8;
+    }
+    return std::nullopt;
+}
+
 std::string_view convert_cli_usage() noexcept {
     return "Usage: warp-convert --input <hf_dir> --output <path.warp> [options]\n"
            "\n"
@@ -2257,9 +2346,13 @@ std::string_view convert_cli_usage() noexcept {
            "  --upstream-revision <rev>  Upstream Hugging Face revision override\n"
            "  --mxfp8-lm-head            Emit untied MXFP8 (VEC32_UE8M0) lm_head in dense\n"
            "  --tied-bf16-lm-head        Keep tied BF16 lm_head (default)\n"
-           "  --drafter-dir <path>       Optional HF assistant directory for drafter/mtp section\n"
+           "  --drafter-dir <path>       Optional HF drafter dir (drafter/mtp or drafter/dflash2)\n"
            "  --drafter-repo <repo>      Upstream Hugging Face repo id override for drafter\n"
            "  --drafter-revision <rev>   Upstream Hugging Face revision override for drafter\n"
+           "  --drafter-vocab <path>     Optional token-ID shortlist file for drafter/vocab\n"
+           "  --dflash2-codec <codec>    DFlash 2 body codec: nvfp4|fp8 (default: nvfp4)\n"
+           "  --dflash2-fuse-qkv         Fuse DFlash 2 self_attn q/k/v into qkv_proj\n"
+           "  --no-dflash2-fuse-qkv      Keep DFlash 2 self_attn q/k/v separate (default)\n"
            "  --calibration-dir <dir>    Directory containing per-layer calibration Hessians\n"
            "  --expert-profile <path>    Optional MoE profile (.prof or .json) for experts.prof\n"
            "  --nvfp4-method <method>    NVFP4 method: "
@@ -2341,8 +2434,10 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
         return Result<ConvertSummary>::failure(std::move(dr_res.error));
     }
 
-    if (auto cal_res =
-            detail::calibrate_backend_global_scales(options, ckpt, layout, quant_backend);
+    const SafetensorsCheckpoint* drafter_ckpt_ptr =
+        drafter_ckpt.has_value() ? &(*drafter_ckpt) : nullptr;
+    if (auto cal_res = detail::calibrate_backend_global_scales(options, ckpt, drafter_ckpt_ptr,
+                                                               layout, quant_backend);
         !cal_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(cal_res.error));
     }
@@ -2365,8 +2460,6 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
         .tokenizer_bytes = meta_inputs.tokenizer.bytes,
         .tensor_index_text = tensor_index_text,
     };
-    const SafetensorsCheckpoint* drafter_ckpt_ptr =
-        drafter_ckpt.has_value() ? &(*drafter_ckpt) : nullptr;
     auto summary_res = detail::stream_warp_sections(options, arch_id, ckpt, meta_sections, layout,
                                                     quant_backend, drafter_ckpt_ptr);
     if (!summary_res.ok()) {

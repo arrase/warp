@@ -25,6 +25,14 @@ from warp_golden.audio_oracle import (
     DEFAULT_AUDIO_SEED,
     generate_audio_dsp_package,
 )
+from warp_golden.dflash2_oracle import (
+    DEFAULT_DFLASH2_SEED,
+    capture_dflash2_trace_package,
+)
+from warp_golden.dflash2_vocab_capture import (
+    add_dflash2_vocab_arguments,
+    capture_dflash2_vocab,
+)
 from warp_golden.embeddinggemma2_oracle import (
     DEFAULT_EMBEDDINGGEMMA2_REPO_ID,
     DEFAULT_EMBEDDINGGEMMA2_SEED,
@@ -522,6 +530,49 @@ def _add_qwen4_phase22_parsers(
     )
 
 
+def _add_dflash2_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    cap_df2 = subparsers.add_parser(
+        "capture-dflash2-trace",
+        help="Capture bisectable DFlash 2 commit + draft golden trace (synthetic fixture or real checkpoint).",
+    )
+    cap_df2.add_argument("--output", default="", help=_HELP_OUTPUT_DIR)
+    cap_df2.add_argument(
+        "--drafter",
+        type=Path,
+        default=None,
+        help="Optional local RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint directory.",
+    )
+    cap_df2.add_argument(
+        "--target",
+        type=Path,
+        default=None,
+        help="Optional local Qwen/Qwen4-35B-A3B target checkpoint directory (for embed_tokens & lm_head).",
+    )
+    cap_df2.add_argument(
+        "--synthetic-fixture",
+        action="store_true",
+        help="Generate a self-contained tiny synthetic DFlash 2 fixture without external checkpoints.",
+    )
+    cap_df2.add_argument(
+        "--vocab-shortlist",
+        type=Path,
+        default=None,
+        help="Optional '# n_vocab=248320' shortlist text file for real-checkpoint capture.",
+    )
+    cap_df2.add_argument("--temperature", type=float, default=0.0, help="Candidate selector temperature (0 = greedy).")
+    cap_df2.add_argument("--seed", type=int, default=DEFAULT_DFLASH2_SEED, help=_HELP_RNG_SEED)
+    cap_df2.add_argument("--repo-id", default="", help=_HELP_REPO_ID)
+    cap_df2.add_argument("--revision", default="", help=_HELP_REVISION_LOCAL)
+
+    cap_vocab = subparsers.add_parser(
+        "capture-dflash2-vocab",
+        help="Calibrate or validate/export a Qwen4 DFlash 2 draft vocabulary shortlist.",
+    )
+    add_dflash2_vocab_arguments(cap_vocab)
+
+
 def _add_multimodal_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
@@ -530,6 +581,7 @@ def _add_multimodal_parsers(
     _add_capture_embeddinggemma2_parser(subparsers)
     _add_qwen4_primitive_parsers(subparsers)
     _add_qwen4_phase22_parsers(subparsers)
+    _add_dflash2_parsers(subparsers)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -999,6 +1051,38 @@ def _run_capture_qwen4_eval(args: argparse.Namespace) -> None:
     print(f"captured Qwen4 eval golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_capture_dflash2_trace(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = capture_dflash2_trace_package(
+        output_dir=output_dir,
+        drafter_dir=args.drafter,
+        target_dir=args.target,
+        synthetic_fixture=bool(args.synthetic_fixture),
+        vocab_shortlist_path=args.vocab_shortlist,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        temperature=args.temperature,
+    )
+    print(f"captured DFlash 2 golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
+def _run_capture_dflash2_vocab(args: argparse.Namespace) -> None:
+    res = capture_dflash2_vocab(
+        args.output,
+        import_text_path=args.import_text,
+        tiktoken_path=args.tiktoken,
+        model_dir=args.model_dir,
+        corpus_paths=args.corpus,
+        include_default_corpus=not args.no_default_corpus,
+        binary_output_path=args.binary_output,
+        stats_json_path=args.stats_json,
+        shortlist_size=args.shortlist_size,
+        vocab_size=args.vocab_size,
+    )
+    print(f"wrote DFlash 2 shortlist ({len(res.ids)} ids, padded={res.stats['padded_rows']}) to {args.output}")
+
+
 def _run_generate_audio_dsp(args: argparse.Namespace) -> None:
     output_dir = _resolve_output_dir(args.output)
     manifest = generate_audio_dsp_package(
@@ -1081,6 +1165,8 @@ def run_cli(argv: list[str]) -> int:
         "generate-qwen4-vit-ref": _run_generate_qwen4_vit_ref,
         "generate-qwen4-tokenizer-ref": _run_generate_qwen4_tokenizer_ref,
         "capture-qwen4-eval": _run_capture_qwen4_eval,
+        "capture-dflash2-trace": _run_capture_dflash2_trace,
+        "capture-dflash2-vocab": _run_capture_dflash2_vocab,
         "generate-vision-dsp": _run_generate_vision_dsp,
         "generate-audio-dsp": _run_generate_audio_dsp,
         "capture-vision-vit": _run_capture_vision_vit,

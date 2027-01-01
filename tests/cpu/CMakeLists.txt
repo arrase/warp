@@ -76,6 +76,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_dflash2_format
+  SOURCES test_dflash2_format.cpp
+  LIBS warp_format nlohmann_json::nlohmann_json
+)
+
+warp_add_cpu_test(
   NAME test_golden
   SOURCES test_golden.cpp
   LIBS warp_golden nlohmann_json::nlohmann_json
@@ -383,6 +389,7 @@ add_custom_target(warp_tsan_tests
     test_warp_format
     test_warp_convert
     test_warp_verify
+    test_dflash2_format
     test_vmm_moe_arena
     test_vmm_scratch_arena
     test_green_ctx_host

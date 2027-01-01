@@ -320,8 +320,8 @@ Result<bool> quantize_planned_backend(const SafetensorsCheckpoint& ckpt,
         .cols = pt.desc.shape[1],
         .layer_index = pt.layer_index,
         .global_scale = pt.desc.global_scale,
-        .nvfp4_method = options.nvfp4_method,
-        .fp8_method = options.fp8_method,
+        .nvfp4_method = resolve_tensor_nvfp4_method(options, pt.desc.section),
+        .fp8_method = resolve_tensor_fp8_method(options, pt.desc.section),
     };
     ConvertQuantOutput out{
         .codes_out = codes_buf,
@@ -1421,12 +1421,14 @@ struct PlannedSectionSizes {
     uint64_t experts_layout = 0;
     uint64_t experts_scales = 0;
     uint64_t experts_prof = 0;
+    uint64_t drafter_vocab = 0;
     uint64_t gemma4_unified = 0;
     uint64_t embeddings = 0;
     uint64_t dense = 0;
     uint64_t experts = 0;
     uint64_t ple = 0;
     uint64_t drafter_mtp = 0;
+    uint64_t drafter_dflash2 = 0;
     uint64_t vision = 0;
     uint64_t audio = 0;
 };
@@ -1442,12 +1444,14 @@ uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexce
         {sizes.experts_layout, kWarpAlign4K},
         {sizes.experts_scales, kWarpAlign4K},
         {sizes.experts_prof, kWarpAlign4K},
+        {sizes.drafter_vocab, kWarpAlign4K},
         {sizes.gemma4_unified, kWarpAlign4K},
         {sizes.embeddings, kWarpAlign2M},
         {sizes.dense, kWarpAlign2M},
         {sizes.experts, kWarpAlign2M},
         {sizes.ple, kWarpAlign2M},
         {sizes.drafter_mtp, kWarpAlign2M},
+        {sizes.drafter_dflash2, kWarpAlign2M},
         {sizes.vision, kWarpAlign2M},
         {sizes.audio, kWarpAlign2M},
     });
@@ -1484,7 +1488,12 @@ PlannedSectionSizes build_planned_section_sizes(const StreamMetaSections& meta_s
         sizes.ple = layout.ple_plan->section_size;
     }
     if (layout.drafter_plan.has_value()) {
-        sizes.drafter_mtp = layout.drafter_plan->section_size;
+        sizes.drafter_vocab = layout.drafter_plan->vocab_section_bytes.size();
+        if (layout.drafter_plan->section_name == kSectionDrafterDflash2) {
+            sizes.drafter_dflash2 = layout.drafter_plan->section_size;
+        } else {
+            sizes.drafter_mtp = layout.drafter_plan->section_size;
+        }
     }
     if (layout.vision_plan.has_value()) {
         sizes.vision = layout.vision_plan->section_size;
@@ -1571,17 +1580,21 @@ Result<bool> stream_optional_trailing_sections(WarpWriter& writer,
         }
     }
     if (layout.drafter_plan.has_value()) {
+        const DrafterPlan& drafter = *layout.drafter_plan;
         if (drafter_ckpt == nullptr) {
-            return Result<bool>::failure(
-                "internal error: missing drafter checkpoint for drafter/mtp section");
+            return Result<bool>::failure(std::format(
+                "internal error: missing drafter checkpoint for {} section", drafter.section_name));
         }
+        const ConvertQuantBackend* dr_backend = drafter.use_quant_backend ? quant_backend : nullptr;
         if (auto dr = stream_tensor_section(writer, *drafter_ckpt,
                                             TensorSectionDesc{
-                                                .name = kSectionDrafterMtp,
-                                                .plan = layout.drafter_plan->tensors,
-                                                .expected_bytes = layout.drafter_plan->section_size,
+                                                .name = drafter.section_name,
+                                                .plan = drafter.tensors,
+                                                .expected_bytes = drafter.section_size,
+                                                .validate_finite_bf16 =
+                                                    drafter.validate_finite_bf16,
                                             },
-                                            options, nullptr);
+                                            options, dr_backend);
             !dr.ok()) {
             return Result<bool>::failure(std::move(dr.error));
         }
@@ -1658,6 +1671,14 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     if (layout.moe_plan.has_value()) {
         if (auto m = write_moe_metadata_sections(writer, *layout.moe_plan); !m.ok()) {
             return Result<WarpWriteSummary>::failure(std::move(m.error));
+        }
+    }
+    if (layout.drafter_plan.has_value() && !layout.drafter_plan->vocab_section_bytes.empty()) {
+        if (auto v = writer.write_section(
+                kSectionDrafterVocab, kWarpAlign4K,
+                std::as_bytes(std::span<const uint8_t>(layout.drafter_plan->vocab_section_bytes)));
+            !v.ok()) {
+            return Result<WarpWriteSummary>::failure(std::move(v.error));
         }
     }
     if (layout.unified_plan.has_value()) {

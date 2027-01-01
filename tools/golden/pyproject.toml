@@ -28,6 +28,7 @@ hf = [
 warp-golden = "warp_golden.cli:main"
 warp-golden-capture-pplx = "warp_golden.pplx_capture:main"
 warp-golden-capture-moe-prof = "warp_golden.moe_prof_capture:main"
+warp-golden-capture-dflash2-vocab = "warp_golden.dflash2_vocab_capture:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/warp_golden"]
