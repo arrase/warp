@@ -2264,8 +2264,10 @@ struct Qwen4_35bBackendOps {
             }
 
             // 5. MoE + Gated Shared Expert -> core.d_sublayer_out.
-            // Never record speculative/non-mutating tokens into MoE promotion counts.
-            const bool record_online_counts = mutate_state && !is_spec_verify;
+            // Record online counts on all mutating decode/speculative steps (matching
+            // Gemma4_26bBackend) so VA_MoE promotes hot experts during DFlash 2 sessions,
+            // while skipping non-mutating scoring passes (mutate_state == false).
+            const bool record_online_counts = mutate_state;
             if (const warp_status_t st =
                     run_mlp_sublayer(self, l, m, use_hybrid_ovl_e2, record_online_counts, stream);
                 st != WARP_OK) {

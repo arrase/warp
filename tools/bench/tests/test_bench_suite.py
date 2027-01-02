@@ -3001,9 +3001,10 @@ def test_qwen4_35b_a3b_l1_l2_l3_update_with_embed_file(
     assert len(serve_cmds) == 1
     assert serve_cmds[0][serve_cmds[0].index("--model") + 1] == "qwen4:35b-a3b"
     assert serve_cmds[0][serve_cmds[0].index("--extra-model-path") + 1] == str(embg2_warp)
-    assert "--server-arg=--speculative" in serve_cmds[0]
-    assert "--server-arg=disabled" in serve_cmds[0]
+    assert "--server-arg=--speculative" not in serve_cmds[0]
     assert "--server-arg=--disable-prefix-cache" not in serve_cmds[0]
+    assert "--server-arg=--max-batch" in serve_cmds[0]
+    assert "--server-arg=2" in serve_cmds[0]
 
 
 def test_qwen4_35b_a3b_check_auto_embed_and_zero_collision(
@@ -3090,3 +3091,122 @@ def test_qwen4_35b_a3b_check_auto_embed_and_zero_collision(
     )
     assert rc_bad == 1
     assert "matched no provided --warp-file with a 'vision' section" in capsys.readouterr().err
+
+
+def test_qwen4_dflash2_l1_suite_registration_update_check_and_zero_collision(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert "dflash2" in bench_suite.VALID_SUITES
+    assert parse_suites_filter("dflash2") == {"dflash2"}
+    assert parse_suites_filter("dflash2,qwen_vit") == {"dflash2", "qwen_vit"}
+
+    qwen4_dflash = write_fake_warp(
+        tmp_path / "qwen4_dflash.warp",
+        b'{"model_id":"qwen4:35b-a3b"}',
+        extra_sections=[("vision", b"qwenvit27"), ("drafter/dflash2", b"dflash2_weights")],
+    )
+    qwen4_no_drafter = write_fake_warp(
+        tmp_path / "qwen4_base.warp",
+        b'{"model_id":"qwen4:35b-a3b"}',
+        extra_sections=[("vision", b"qwenvit27")],
+    )
+    assert bench_suite.has_warp_section(qwen4_dflash, "drafter/dflash2") is True
+    assert bench_suite.has_warp_section(qwen4_no_drafter, "drafter/dflash2") is False
+    assert bench_suite.has_warp_section(qwen4_dflash, "vision") is True
+    gemma4_26b_warp = write_fake_warp(
+        tmp_path / "gemma4_26b.warp",
+        b'{"model_id":"gemma4:26b-a4b-it-qat"}',
+        extra_sections=[("drafter/dflash2", b"wrong_model")],
+    )
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(qwen4_dflash),
+            "--suites",
+            "dflash2",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    assert (baselines_dir / "l1_dflash2.json").is_file()
+    bench_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    assert len(bench_cmds) == 1
+    dflash_cmd = bench_cmds[0]
+    assert dflash_cmd[dflash_cmd.index("--level") + 1] == "l1"
+    assert dflash_cmd[dflash_cmd.index("--suite") + 1] == "dflash2"
+    assert dflash_cmd[dflash_cmd.index("--file") + 1] == str(qwen4_dflash)
+    assert "--reference" not in dflash_cmd
+    assert Path(dflash_cmd[dflash_cmd.index("--output") + 1]).name == "l1_dflash2.json"
+
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(qwen4_dflash),
+            "--suites",
+            "dflash2",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l1_dflash2" in capsys.readouterr().out
+    diff_cmds = [cmd for cmd in recorded_chk if len(cmd) >= 2 and Path(cmd[1]).name == "bench_diff.py"]
+    assert len(diff_cmds) == 1
+    assert Path(diff_cmds[0][-2]) == baselines_dir / "l1_dflash2.json"
+
+    # Negative: qwen4 without drafter/dflash2 and non-qwen4 models must not satisfy --suites dflash2.
+    for bad_warp in (qwen4_no_drafter, gemma4_26b_warp):
+        recorded_bad: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_bad))
+        rc_bad = main(
+            [
+                "check",
+                "--warp-file",
+                str(bad_warp),
+                "--suites",
+                "dflash2",
+                "--build",
+                str(tmp_path / "build"),
+                "--benchmarks-dir",
+                str(benchmarks_dir),
+            ]
+        )
+        assert rc_bad == 1
+        assert "matched no provided --warp-file with a 'drafter/dflash2' section" in capsys.readouterr().err
+        assert not [cmd for cmd in recorded_bad if Path(cmd[0]).name == "warp-bench"]
+
+    # Default update (no --suites) with qwen4 lacking drafter/dflash2 skips l1_dflash2 cleanly.
+    skip_dir = tmp_path / "benchmarks_skip_dflash2"
+    recorded_skip: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_skip))
+    rc_skip = main(
+        [
+            "update",
+            "--warp-file",
+            str(qwen4_no_drafter),
+            "--skip-l2",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(skip_dir),
+        ]
+    )
+    assert rc_skip == 0
+    assert "[bench_suite] SKIP l1_dflash2" in capsys.readouterr().out
+    assert not (skip_dir / "baselines" / "rtx5060ti_16g" / "l1_dflash2.json").exists()

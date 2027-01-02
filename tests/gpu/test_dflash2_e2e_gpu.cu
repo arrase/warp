@@ -1104,10 +1104,10 @@ TEST(DFlash2E2eGpuTest, GreedyTokenParityOnVsOff) {
     ASSERT_NE(bundle.drafter, nullptr);
     const size_t base_kv = bundle.backend->runtime_refs().global_kv_arena->live_blocks();
 
-    const std::vector<StepEvent> ev_prose_off =
-        run_single_req(*bundle.facade, make_greedy_req(1ULL, prose_prompt, 128));
     const std::vector<StepEvent> ev_code_off =
-        run_single_req(*bundle.facade, make_greedy_req(2ULL, code_prompt, 128));
+        run_single_req(*bundle.facade, make_greedy_req(1ULL, code_prompt, 128));
+    const std::vector<StepEvent> ev_prose_off =
+        run_single_req(*bundle.facade, make_greedy_req(2ULL, prose_prompt, 128));
     ASSERT_GT(extract_tokens(ev_prose_off).size(), 16U);
     ASSERT_GT(extract_tokens(ev_code_off).size(), 16U);
     assert_zero_global_kv_leaks(*bundle.backend, base_kv, "greedy-off");

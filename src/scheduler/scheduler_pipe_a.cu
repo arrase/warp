@@ -2724,6 +2724,15 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
             .is_speculative_verify = false,
         };
         if (drafter != nullptr && drafter->is_ready() && drafter->uses_layer_taps()) {
+            if (cooperative_preempt_enabled() &&
+                preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+                if (const warp_status_t y_st =
+                        maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                    y_st != WARP_OK) {
+                    return y_st;
+                }
+                sync_on_exit.arm();
+            }
             if (const warp_status_t fst = drafter->flush_pending_taps(stream_); fst != WARP_OK) {
                 return fst;
             }
@@ -3236,7 +3245,7 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             }
         }
 
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+        auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         std::byte* h_base = host_stage_ptr();
@@ -3330,6 +3339,15 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             });
         }
 
+        if (cooperative_preempt_enabled() &&
+            preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+            if (const warp_status_t y_st =
+                    maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                y_st != WARP_OK) {
+                return y_st;
+            }
+            sync_on_exit.arm();
+        }
         std::vector<speculative::NeuralDraftResult> neural_outs(neural_reqs.size());
         if (const warp_status_t st = drafter->draft_batch(neural_reqs, neural_outs, stream_);
             st != WARP_OK) {
@@ -3643,6 +3661,15 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             .is_speculative_verify = true,
         };
         if (drafter != nullptr && drafter->is_ready() && drafter->uses_layer_taps()) {
+            if (cooperative_preempt_enabled() &&
+                preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+                if (const warp_status_t y_st =
+                        maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                    y_st != WARP_OK) {
+                    return y_st;
+                }
+                sync_on_exit.arm();
+            }
             if (const warp_status_t fst = drafter->flush_pending_taps(stream_); fst != WARP_OK) {
                 return fst;
             }
@@ -3749,6 +3776,16 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
         }
 
         // ---- Stage 3b: GPU Lossless Speculative Verification & Residual Resampling ----
+        if (cooperative_preempt_enabled() &&
+            preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+            if (const warp_status_t y_st =
+                    maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                y_st != WARP_OK) {
+                rollback_spec_llg();
+                return y_st;
+            }
+            sync_on_exit.arm();
+        }
         {
             const PdlScope pdl_scope;
             const auto* d_bias_entries = reinterpret_cast<const sampling::LogitBiasEntry*>(

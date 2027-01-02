@@ -29,6 +29,7 @@ add_library(warp_bench STATIC
   bench_qwen_vit.cu
   bench_embgemma2.cu
   bench_qwen4_prims.cu
+  bench_dflash2.cu
   bench_l2.cu
   l2_flush.cu
 )
@@ -68,6 +69,7 @@ target_link_libraries(warp_bench
     warp_pipe_b_embgemma2
     warp_model_gemma4_26b
     warp_model_qwen4_35b
+    warp_speculative_dflash2
     warp_vmm
     CUDA::cudart_static
 )

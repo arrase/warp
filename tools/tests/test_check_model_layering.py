@@ -52,6 +52,21 @@ def test_shared_file_with_models_include_fails(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("rel_path", "include_line"),
+    [
+        ("src/speculative/draft_policy.cpp", '#include "speculative_dflash2/dflash2_drafter.hpp"\n'),
+        ("src/scheduler/scheduler_core.cpp", '#include "dflash2_kernels.cuh"\n'),
+        ("src/speculative/suffix_drafter.cpp", '#include "speculative_mtp/mtp_drafter.hpp"\n'),
+    ],
+)
+def test_shared_file_with_drafter_include_fails(tmp_path: Path, rel_path: str, include_line: str) -> None:
+    _write(tmp_path, rel_path, include_line)
+    res = _run_cli(tmp_path)
+    assert res.returncode == 1
+    assert f"{rel_path}:1: no-model-include:" in res.stderr
+
+
+@pytest.mark.parametrize(
     ("rel_path", "line", "expected_token"),
     [
         ("src/sampling/phase_sampler.cpp", "int gemma4_eos = 106;\n", "gemma4"),

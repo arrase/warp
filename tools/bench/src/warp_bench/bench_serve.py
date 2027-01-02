@@ -34,6 +34,7 @@ from warp_bench.bench_suite import (
     WARP_MAGIC,
     WARP_MAX_SECTIONS,
     WARP_VERSION,
+    has_warp_section,
     read_warp_model_id,
 )
 from warp_bench.nvml_helper import (
@@ -141,9 +142,20 @@ L3_QWEN4_TEXT_CASES = (
     "prefix_cached",
     "tools_xml_sse",
 )
+L3_QWEN4_DFLASH2_TEXT_CASES = (
+    "tg_b1_dflash2",
+    "tools_xml_sse_dflash2",
+)
 L3_QWEN4_VISION_CASES = ("vision_4096",)
 L3_QWEN4_COEXIST_65K_CASE = "coexist_qwen4_65k_vit_embgemma2"
-L3_QWEN4_ALL_CASES = (*L3_QWEN4_TEXT_CASES, *L3_QWEN4_VISION_CASES, L3_QWEN4_COEXIST_65K_CASE)
+L3_QWEN4_COEXIST_DFLASH2_CASE = "coexist_dflash2_embgemma2"
+L3_QWEN4_ALL_CASES = (
+    *L3_QWEN4_TEXT_CASES,
+    *L3_QWEN4_DFLASH2_TEXT_CASES,
+    *L3_QWEN4_VISION_CASES,
+    L3_QWEN4_COEXIST_65K_CASE,
+    L3_QWEN4_COEXIST_DFLASH2_CASE,
+)
 
 L3_DECODE_OVERHEAD_LIMIT_PCT = 2.0
 L3_TTFT_OVERHEAD_LIMIT_MS = 1.5
@@ -197,6 +209,11 @@ _WAV_PRIMARY_AMP = 0.35
 _WAV_HARMONIC_AMP = 0.15
 _WAV_SEED_SAMPLES = 4
 _COLD_PROMPT_OVERHEAD_RESERVE = 34
+_COLD_PROBE_MAX_WORDS = 1024
+_COLD_PROBE_MIN_WORDS = 64
+_COLD_PROBE_DIVISOR = 4
+_COLD_SLOPE_MIN_WORD_DELTA = 8
+_COLD_UNIT_RATE_TOLERANCE = 0.1
 _STDERR_TAIL_BYTES = 2048
 _BYTE_SIZE_RE = re.compile(r"^\d+(?:[kmg]ib)?$", re.IGNORECASE)
 _UNIT_TOK_S = "tok/s"
@@ -207,6 +224,24 @@ _EMBGEMMA2_P0_ULTRA_SLA_MS = 2.5
 # L3 Python HTTP /v1/embeddings envelope matches Phase 20 (2.0 ms C-ABI P0-Ultra SLA is enforced
 # directly by l1_qwen_vit.json; solo L3 Python HTTP itself runs ~1.81 ms p50 / ~2.13 ms p95).
 _QWEN4_COEXIST_P0_ULTRA_SLA_MS = _EMBGEMMA2_P0_ULTRA_SLA_MS
+_QWEN4_DFLASH2_COEXIST_P0_ULTRA_SLA_MS = _QWEN4_COEXIST_P0_ULTRA_SLA_MS
+_QWEN4_DFLASH2_COEXIST_MIN_PROBES = 30
+_QWEN4_DFLASH2_IDLE_MAX_PASSES = 2
+_HTTP_SERVICE_UNAVAILABLE = 503
+_QWEN4_RAW_XML_LEAK_MARKERS = (
+    "<tool_call",
+    "</tool_call>",
+    "<function=",
+    "</function>",
+    "<parameter=",
+    "</parameter>",
+)
+_QWEN4_L2_OFF_BASELINE_IDS: tuple[str, ...] = (
+    "l2_tg256_b1_code_tok_s",
+    "l2_tg256_b1_prose_tok_s",
+    "l2_tg512_b1_tok_s",
+    "l2_tg128_b1_prose_tok_s",
+)
 _QWEN4_4K_IMAGE_SIZE = 1024
 _QWEN4_65K_IMAGE_SIZE = 4096
 _QWEN4_4K_PATCHES = 4096
@@ -726,6 +761,7 @@ class ServeBenchConfig:
     model_id: str | None = None
     cases: tuple[str, ...] | None = None
     include_vision: bool | None = None
+    include_dflash2: bool | None = None
     warmup: int = 1
     passes: int = 5
     max_tokens: int = 128
@@ -763,6 +799,7 @@ class _RunContext:
     coexist_models: tuple[str, ...] = ()
     nonce_counter: int = 1
     extra_body: dict[str, Any] = field(default_factory=dict)
+    qwen4_tg_b1_dflash2_tok_s_p50: float | None = None
 
     def next_nonce(self) -> int:
         val = self.nonce_counter
@@ -829,12 +866,18 @@ def _default_qwen4_cases(
     has_extra_models: bool,
     coexist_models: tuple[str, ...],
     include_vision: bool,
+    include_dflash2: bool = False,
 ) -> tuple[str, ...]:
+    has_embed = has_extra_models or any(is_embedding_gemma2_model(mid) for mid in coexist_models)
     cases = list(L3_QWEN4_TEXT_CASES)
+    if include_dflash2:
+        cases.extend(L3_QWEN4_DFLASH2_TEXT_CASES)
     if include_vision:
         cases.extend(L3_QWEN4_VISION_CASES)
-    if has_extra_models or any(is_embedding_gemma2_model(mid) for mid in coexist_models):
+    if has_embed:
         cases.append(L3_QWEN4_COEXIST_65K_CASE)
+        if include_dflash2:
+            cases.append(L3_QWEN4_COEXIST_DFLASH2_CASE)
     return tuple(cases)
 
 
@@ -843,13 +886,14 @@ def _default_gemma4_26b_cases(*, speculative: str | None, include_vision: bool) 
     return (*text_cases, *L3_GEMMA4_26B_VISION_CASES) if include_vision else text_cases
 
 
-def default_l3_cases(
+def default_l3_cases(  # noqa: PLR0913
     model_id: str | None,
     *,
     has_extra_models: bool = False,
     coexist_models: tuple[str, ...] = (),
     speculative: str | None = None,
     include_vision: bool = True,
+    include_dflash2: bool = False,
 ) -> tuple[str, ...]:
     """Return the default L3 case list for a target model."""
     if is_embedding_gemma2_model(model_id):
@@ -861,6 +905,7 @@ def default_l3_cases(
             has_extra_models=has_extra_models,
             coexist_models=coexist_models,
             include_vision=include_vision,
+            include_dflash2=include_dflash2 or speculative == "enabled",
         )
     if model_id == GEMMA4_26B_MODEL_ID:
         return _default_gemma4_26b_cases(speculative=speculative, include_vision=include_vision)
@@ -891,13 +936,14 @@ def _split_raw_cases(csv: str) -> tuple[str, ...]:
     return tuple(tokens)
 
 
-def parse_l3_case_filter(
+def parse_l3_case_filter(  # noqa: PLR0913
     csv: str | None,
     *,
     model_id: str | None = None,
     has_extra_models: bool = False,
     speculative: str | None = None,
     include_vision: bool = True,
+    include_dflash2: bool = False,
 ) -> tuple[str, ...]:
     """Validate and normalize a comma-separated L3 case filter."""
     valid_cases = _valid_cases_for_model(model_id)
@@ -907,6 +953,7 @@ def parse_l3_case_filter(
             has_extra_models=has_extra_models,
             speculative=speculative,
             include_vision=include_vision,
+            include_dflash2=include_dflash2,
         )
     seen: set[str] = set()
     for token in _split_raw_cases(csv):
@@ -968,12 +1015,31 @@ def make_cold_prompt(
     header = f"Benchmark run {nonce:06d} input sequence:"
     budget = max(1, word_budget) if word_budget is not None else default_cold_word_budget(target_tokens)
     n_words = len(_PROMPT_WORDS)
-    stride = 7 + (nonce % 11)
+    stride = 7 + (nonce % 11) * 2
     offset = (nonce * 13) % n_words
     words = [_PROMPT_WORDS[(offset + i * stride) % n_words] for i in range(budget)]
     body = " ".join(words)
     tail = suffix or "Summarize the first three tokens."
     return f"{header} {body}. {tail}"
+
+
+def _adjust_cold_word_budget(
+    word_budget: int,
+    observed_tokens: int,
+    target_tokens: int,
+    prev_sample: tuple[int, int] | None,
+) -> int:
+    if prev_sample is not None:
+        prev_words, prev_tokens = prev_sample
+        dw = word_budget - prev_words
+        dt = observed_tokens - prev_tokens
+        if abs(dw) >= _COLD_SLOPE_MIN_WORD_DELTA and dt * dw > 0:
+            tok_per_word = dt / dw
+            return max(1, round(word_budget + (target_tokens - observed_tokens) / tok_per_word))
+    tok_per_word_est = observed_tokens / max(1, word_budget)
+    if abs(tok_per_word_est - 1.0) > _COLD_UNIT_RATE_TOLERANCE:
+        return max(1, (word_budget * target_tokens) // observed_tokens)
+    return max(1, word_budget + (target_tokens - observed_tokens))
 
 
 async def calibrate_cold_word_budget(
@@ -985,12 +1051,22 @@ async def calibrate_cold_word_budget(
 ) -> int:
     """Run prefill warmup requests and self-calibrate word_budget to hit exact target_tokens."""
     word_budget = default_cold_word_budget(target_tokens)
+    prev_sample: tuple[int, int] | None = None
+    if target_tokens > _COLD_PROBE_MAX_WORDS:
+        probe_words = min(_COLD_PROBE_MAX_WORDS, max(_COLD_PROBE_MIN_WORDS, target_tokens // _COLD_PROBE_DIVISOR))
+        probe_prompt = make_cold_prompt(target_tokens, nonce=next_nonce(), word_budget=probe_words)
+        probe_metrics = await send_prompt(probe_prompt)
+        if probe_metrics.prompt_tokens > 0:
+            word_budget = max(1, (probe_words * target_tokens) // probe_metrics.prompt_tokens)
+            prev_sample = (probe_words, probe_metrics.prompt_tokens)
     needs_recheck = False
     for _ in range(warmup):
         prompt = make_cold_prompt(target_tokens, nonce=next_nonce(), word_budget=word_budget)
         metrics = await send_prompt(prompt)
         if metrics.prompt_tokens > 0 and metrics.prompt_tokens != target_tokens:
-            word_budget = max(1, word_budget + (target_tokens - metrics.prompt_tokens))
+            next_budget = _adjust_cold_word_budget(word_budget, metrics.prompt_tokens, target_tokens, prev_sample)
+            prev_sample = (word_budget, metrics.prompt_tokens)
+            word_budget = next_budget
             needs_recheck = True
         else:
             needs_recheck = False
@@ -998,7 +1074,7 @@ async def calibrate_cold_word_budget(
         prompt = make_cold_prompt(target_tokens, nonce=next_nonce(), word_budget=word_budget)
         metrics = await send_prompt(prompt)
         if metrics.prompt_tokens > 0 and metrics.prompt_tokens != target_tokens:
-            word_budget = max(1, word_budget + (target_tokens - metrics.prompt_tokens))
+            word_budget = _adjust_cold_word_budget(word_budget, metrics.prompt_tokens, target_tokens, prev_sample)
     return word_budget
 
 
@@ -2819,18 +2895,40 @@ def _evaluate_overhead_row(
     status = "INFO"
     violation: str | None = None
 
-    if suffix in ("tg128_b1_tok_s", "tg128_b2_tok_s", "tg128_b4_tok_s", "qwen4_tg_b1_tok_s"):
+    if suffix in (
+        "tg128_b1_tok_s",
+        "tg128_b2_tok_s",
+        "tg128_b4_tok_s",
+        "qwen4_tg_b1_tok_s",
+        "qwen4_tg_b1_dflash2_tok_s",
+    ):
         pct_change = ((l3_p50 - l2_p50) / max(l2_p50, _MIN_OVERHEAD_BASE)) * 100.0
         delta_str = f"{pct_change:+.2f}%"
-        gate = f"> -{L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}%"
-        if -pct_change >= L3_DECODE_OVERHEAD_LIMIT_PCT:
-            status = "FAIL"
-            violation = (
-                f"{l3_id}: decode overhead {-pct_change:.2f}% >= {L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}% "
-                f"(L2={l2_p50:.2f}, L3={l3_p50:.2f} {unit})"
-            )
+        raw_l2_ex = l2_case.get("extras")
+        raw_l3_ex = l3_case.get("extras")
+        l2_ex: dict[str, Any] = raw_l2_ex if isinstance(raw_l2_ex, dict) else {}
+        l3_ex: dict[str, Any] = raw_l3_ex if isinstance(raw_l3_ex, dict) else {}
+        l2_hot = l2_ex.get("moe_hot_experts")
+        l3_hot = l3_ex.get("moe_hot_experts")
+        co_loaded_reduced_moe = (
+            suffix == "qwen4_tg_b1_dflash2_tok_s"
+            and isinstance(l2_hot, (int, float))
+            and isinstance(l3_hot, (int, float))
+            and l3_hot < l2_hot
+        )
+        if co_loaded_reduced_moe:
+            gate = "INFO (co-loaded VA_MoE)"
+            status = "INFO"
         else:
-            status = "PASS"
+            gate = f"> -{L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}%"
+            if -pct_change >= L3_DECODE_OVERHEAD_LIMIT_PCT:
+                status = "FAIL"
+                violation = (
+                    f"{l3_id}: decode overhead {-pct_change:.2f}% >= {L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}% "
+                    f"(L2={l2_p50:.2f}, L3={l3_p50:.2f} {unit})"
+                )
+            else:
+                status = "PASS"
     elif suffix == "pp512_ttft_ms":
         diff_ms = l3_p50 - l2_p50
         delta_str = f"{diff_ms:+.3f} ms"
@@ -2859,6 +2957,7 @@ _L3_TO_L2_OVERHEAD_ALIASES: dict[str, str] = {
     "l3_embed_image_single_ms": "l2_embed_image_1img_ms",
     "l3_embed_trimodal_ms": "l2_embed_trimodal_e2e_ms",
     "l3_qwen4_tg_b1_tok_s": "l2_tg128_b1_prose_tok_s",
+    "l3_qwen4_tg_b1_dflash2_tok_s": "l2_tg256_b1_code_dflash2_tok_s",
     "l3_qwen4_prefix_cached_ttft_ms": "l2_pp4096_cached_ttft_ms",
     "l3_qwen4_vision_4096_ttft_ms": "l2_vision_4096_ttft_ms",
 }
@@ -2905,7 +3004,12 @@ def _validate_serve_cases(config: ServeBenchConfig) -> None:
         raise ValueError("--cases must not contain empty entries")
     if config.warp_bin is None or config.extra_model_paths:
         return
-    coexist_requiring_extra = (L3_PPLX_COEXIST_CASE, *L3_EMBGEMMA2_EXTRA_CASES, L3_QWEN4_COEXIST_65K_CASE)
+    coexist_requiring_extra = (
+        L3_PPLX_COEXIST_CASE,
+        *L3_EMBGEMMA2_EXTRA_CASES,
+        L3_QWEN4_COEXIST_65K_CASE,
+        L3_QWEN4_COEXIST_DFLASH2_CASE,
+    )
     for case_name in config.cases:
         if case_name in coexist_requiring_extra:
             raise ValueError(f"--cases {case_name!r} with --warp-bin requires --extra-model-path")
@@ -3801,7 +3905,9 @@ async def _run_coexist_embgemma2_case(
 ) -> list[dict[str, Any]]:
     await ctx.client.prewarm(2)
     effective_passes = (
-        max(ctx.passes, _PPLX_MIN_SHORT_PASSES) if ctx.passes >= _PPLX_DEFAULT_PASSES_THRESHOLD else ctx.passes
+        max(ctx.passes, _QWEN4_DFLASH2_COEXIST_MIN_PROBES)
+        if ctx.passes >= _PPLX_DEFAULT_PASSES_THRESHOLD
+        else ctx.passes
     )
     for _ in range(ctx.warmup):
         warmup_payload = build_embed_short_text_payload(ctx.model_id, encoding_format="base64", nonce=ctx.next_nonce())
@@ -4056,7 +4162,7 @@ async def _collect_qwen4_case_extras(
     ram_poll: HostRamPollSummary,
     *,
     multimodal_passes: int | None = None,
-) -> tuple[str, float, dict[str, int | float]]:
+) -> tuple[str, float, dict[str, int | float], Phase16CaseMetrics]:
     prom_after_text = await scrape_prometheus_text(ctx.client)
     p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
     p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
@@ -4081,7 +4187,7 @@ async def _collect_qwen4_case_extras(
             passes=multimodal_passes,
         )
     extras = merge_gdn_cache_extras(base_extras, gdn_delta)
-    return prom_after_text, pinned_mib, extras
+    return prom_after_text, pinned_mib, extras, p16_delta
 
 
 async def _run_qwen4_ttft_case(ctx: _RunContext) -> list[dict[str, Any]]:
@@ -4112,7 +4218,7 @@ async def _run_qwen4_ttft_case(ctx: _RunContext) -> list[dict[str, Any]]:
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    _, pinned_mib, extras, _ = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
     return [
         _make_l3_case(
             case_id="l3_qwen4_ttft_p50_ms",
@@ -4162,13 +4268,22 @@ async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    prom_after_text, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    prom_after_text, pinned_mib, extras, p16_delta = await _collect_qwen4_case_extras(
+        ctx, prom_before_text, poll, ram_poll
+    )
     tok_s_stats = compute_stats(tok_s_samples)
+    mbu_tok_s = (
+        tok_s_stats.p50 / p16_delta.tokens_per_verify_step
+        if p16_delta.spec_verify_steps > 0
+        and p16_delta.tokens_per_verify_step is not None
+        and p16_delta.tokens_per_verify_step > 1.0
+        else tok_s_stats.p50
+    )
     mbu_pct = _resolve_case_mbu(
         ctx,
         _MbuQuery(
             l2_case_id="l2_tg512_b1_tok_s",
-            tok_s_p50=tok_s_stats.p50,
+            tok_s_p50=mbu_tok_s,
             batch_size=1,
             prompt_tokens=prompt_tokens_observed,
             gen_tokens=gen_tokens,
@@ -4222,7 +4337,7 @@ async def _run_qwen4_prefix_cached_case(ctx: _RunContext) -> list[dict[str, Any]
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    _, pinned_mib, extras, _ = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
     return [
         _make_l3_case(
             case_id="l3_qwen4_prefix_cached_ttft_ms",
@@ -4263,7 +4378,7 @@ async def _run_qwen4_tools_xml_sse_case(ctx: _RunContext) -> list[dict[str, Any]
         poll = poller.stop()
         ram_poll = ram_poller.stop()
 
-    _, pinned_mib, extras = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    _, pinned_mib, extras, _ = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
     extras["ttft_p50_ms"] = compute_stats(ttft_samples).p50
     extras["decode_tok_s_p50"] = compute_stats(tok_s_samples).p50
     return [
@@ -4305,7 +4420,7 @@ async def _run_qwen4_vision_4096_case(ctx: _RunContext) -> list[dict[str, Any]]:
     ]
     prom_before_text = await scrape_prometheus_text(ctx.client)
     ttft_samples, poll, ram_poll = await _measure_payload_ttfts(ctx, pass_payloads)
-    _, pinned_mib, merged = await _collect_qwen4_case_extras(
+    _, pinned_mib, merged, _ = await _collect_qwen4_case_extras(
         ctx,
         prom_before_text,
         poll,
@@ -4520,14 +4635,344 @@ async def _run_coexist_qwen4_65k_vit_embgemma2_case(ctx: _RunContext) -> list[di
     ]
 
 
+def _add_dflash2_spec_aliases(extras: dict[str, int | float]) -> None:
+    tau = extras.get("tokens_per_verify_step")
+    if tau is not None:
+        extras["spec_mean_accepted"] = tau
+    accept_rate = extras.get("spec_acceptance_rate")
+    if accept_rate is not None:
+        extras["spec_accept_rate"] = accept_rate
+
+
+def _require_dflash2_spec_activity(case_name: str, delta: Phase16CaseMetrics) -> None:
+    if delta.spec_verify_steps <= 0 or delta.spec_draft_tokens <= 0:
+        raise RuntimeError(
+            f"{case_name}: speculative decoding was inactive "
+            f"(spec_verify_steps={delta.spec_verify_steps}, spec_draft_tokens={delta.spec_draft_tokens})"
+        )
+
+
+def _lookup_l2_baseline_p50(l2_baseline: dict[str, Any] | None, case_ids: tuple[str, ...]) -> float | None:
+    if l2_baseline is None:
+        return None
+    cases = l2_baseline.get("cases")
+    if not isinstance(cases, list):
+        return None
+    by_id = {c["id"]: c for c in cases if isinstance(c, dict) and isinstance(c.get("id"), str)}
+    for case_id in case_ids:
+        entry = by_id.get(case_id)
+        if entry is None:
+            continue
+        p50 = entry.get("p50")
+        if isinstance(p50, (int, float)) and not isinstance(p50, bool) and math.isfinite(p50) and p50 > 0.0:
+            return float(p50)
+    return None
+
+
+def _validate_qwen4_dflash2_tool_stream(metrics: StreamMetrics) -> None:
+    if metrics.tool_calls_count < 1:
+        raise RuntimeError("tools_xml_sse_dflash2: response emitted zero OpenAI SSE tool_calls deltas")
+    if metrics.finish_reason != "tool_calls":
+        raise RuntimeError(f"tools_xml_sse_dflash2: expected finish_reason='tool_calls', got {metrics.finish_reason!r}")
+    for marker in _QWEN4_RAW_XML_LEAK_MARKERS:
+        if marker in metrics.content_text:
+            raise RuntimeError(f"tools_xml_sse_dflash2: raw XML marker {marker!r} leaked into SSE delta.content")
+
+
+def _build_qwen4_dflash2_code_payload(ctx: _RunContext, *, max_tokens: int) -> dict[str, Any]:
+    payload = _base_chat_payload(
+        ctx,
+        [{"role": "user", "content": make_code_corpus_prompt(nonce=ctx.next_nonce(), slot=0)}],
+        max_tokens=max_tokens,
+    )
+    payload["chat_template_kwargs"] = {"enable_thinking": False}
+    return payload
+
+
+async def _run_qwen4_tg_b1_dflash2_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    gen_tokens = _SPEC_GEN_TOKENS if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
+
+    async def run_once() -> StreamMetrics:
+        return await ctx.client.stream_chat_completion(_build_qwen4_dflash2_code_payload(ctx, max_tokens=gen_tokens))
+
+    for _ in range(ctx.warmup):
+        await run_once()
+
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    tok_s_samples: list[float] = []
+    itl_samples: list[float] = []
+    prompt_tokens_observed = 128
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for _ in range(ctx.passes):
+            metrics = await run_once()
+            tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
+            if metrics.prompt_tokens > 0:
+                prompt_tokens_observed = metrics.prompt_tokens
+            itl_samples.extend(metrics.itl_ms_list)
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    prom_after_text, pinned_mib, extras, p16_delta = await _collect_qwen4_case_extras(
+        ctx, prom_before_text, poll, ram_poll
+    )
+    _require_dflash2_spec_activity("tg_b1_dflash2", p16_delta)
+    _add_dflash2_spec_aliases(extras)
+    tok_s_stats = compute_stats(tok_s_samples)
+    ctx.qwen4_tg_b1_dflash2_tok_s_p50 = tok_s_stats.p50
+    mbu_tok_s = (
+        tok_s_stats.p50 / p16_delta.tokens_per_verify_step
+        if p16_delta.tokens_per_verify_step is not None and p16_delta.tokens_per_verify_step > 1.0
+        else tok_s_stats.p50
+    )
+    mbu_pct = _resolve_case_mbu(
+        ctx,
+        _MbuQuery(
+            l2_case_id="l2_tg256_b1_code_dflash2_tok_s",
+            tok_s_p50=mbu_tok_s,
+            batch_size=1,
+            prompt_tokens=prompt_tokens_observed,
+            gen_tokens=gen_tokens,
+        ),
+        prom_after_text,
+    )
+    if itl_samples:
+        itl_stats = compute_stats(itl_samples)
+        extras["itl_p50_ms"] = itl_stats.p50
+        extras["itl_p95_ms"] = itl_stats.p95
+    l2_off_p50 = _lookup_l2_baseline_p50(ctx.l2_baseline, _QWEN4_L2_OFF_BASELINE_IDS)
+    if l2_off_p50 is not None:
+        extras["speedup_vs_l2_off"] = tok_s_stats.p50 / l2_off_p50
+    return [
+        _make_l3_case(
+            case_id="l3_qwen4_tg_b1_dflash2_tok_s",
+            metric="decode_throughput",
+            unit=_UNIT_TOK_S,
+            direction="higher_is_better",
+            stats=tok_s_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            mbu_pct=mbu_pct,
+            extras=extras,
+        )
+    ]
+
+
+async def _run_qwen4_tools_xml_sse_dflash2_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+
+    def make_tool_payload() -> dict[str, Any]:
+        payload = _build_llg_payload(ctx, "tg128_b1_llg_tools", ctx.next_nonce())
+        payload["max_tokens"] = max(ctx.max_tokens, _SPEC_GEN_TOKENS)
+        payload["parallel_tool_calls"] = False
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return payload
+
+    for _ in range(ctx.warmup):
+        await ctx.client.stream_chat_completion(make_tool_payload())
+
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    e2e_samples: list[float] = []
+    ttft_samples: list[float] = []
+    tok_s_samples: list[float] = []
+    tool_calls_total = 0
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for _ in range(ctx.passes):
+            metrics = await ctx.client.stream_chat_completion(make_tool_payload())
+            _validate_qwen4_dflash2_tool_stream(metrics)
+            e2e_samples.append(metrics.e2e_ms)
+            ttft_samples.append(metrics.ttft_ms)
+            tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
+            tool_calls_total += metrics.tool_calls_count
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    _, pinned_mib, extras, p16_delta = await _collect_qwen4_case_extras(ctx, prom_before_text, poll, ram_poll)
+    _require_dflash2_spec_activity("tools_xml_sse_dflash2", p16_delta)
+    _add_dflash2_spec_aliases(extras)
+    extras["ttft_p50_ms"] = compute_stats(ttft_samples).p50
+    extras["decode_tok_s_p50"] = compute_stats(tok_s_samples).p50
+    extras["tool_calls_count"] = tool_calls_total
+    return [
+        _make_l3_case(
+            case_id="l3_qwen4_tools_xml_sse_dflash2_ms",
+            metric="tools_xml_sse_dflash2_latency",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(e2e_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
+        )
+    ]
+
+
+async def _measure_qwen4_dflash2_idle_tok_s(ctx: _RunContext, *, gen_tokens: int) -> float:
+    if ctx.qwen4_tg_b1_dflash2_tok_s_p50 is not None and ctx.qwen4_tg_b1_dflash2_tok_s_p50 > 0.0:
+        return ctx.qwen4_tg_b1_dflash2_tok_s_p50
+    idle_passes = max(1, min(ctx.passes, _QWEN4_DFLASH2_IDLE_MAX_PASSES))
+    rates: list[float] = []
+    for _ in range(idle_passes):
+        metrics = await ctx.client.stream_chat_completion(_build_qwen4_dflash2_code_payload(ctx, max_tokens=gen_tokens))
+        rates.append(compute_batch_decode_tok_s([metrics]))
+    return compute_stats(rates).p50
+
+
+async def _run_background_qwen4_dflash2_saturation(
+    ctx: _RunContext,
+    *,
+    gen_tokens: int,
+    first_token_event: asyncio.Event,
+    stop_event: asyncio.Event,
+) -> list[StreamMetrics]:
+    completed: list[StreamMetrics] = []
+    while not stop_event.is_set():
+        payload = _build_qwen4_dflash2_code_payload(ctx, max_tokens=gen_tokens)
+        metrics = await ctx.client.stream_chat_completion(
+            payload,
+            first_token_event=first_token_event if not first_token_event.is_set() else None,
+        )
+        completed.append(metrics)
+        if not first_token_event.is_set():
+            first_token_event.set()
+        await asyncio.sleep(0)
+    return completed
+
+
+async def _send_coexist_dflash2_probe(client: KeepAliveHttpClient, payload: dict[str, Any]) -> float:
+    elapsed_ms, status_code, body = await client.post_json("/v1/embeddings", payload)
+    if status_code == _HTTP_SERVICE_UNAVAILABLE:
+        raise RuntimeError("coexist_dflash2_embgemma2: received HTTP 503 on /v1/embeddings")
+    if status_code != _HTTP_OK:
+        detail = body if isinstance(body, str) else json.dumps(body)
+        raise HttpStatusError(status_code, detail)
+    if not isinstance(body, dict) or not isinstance(body.get("data"), list) or len(body["data"]) != 1:
+        raise ValueError("/v1/embeddings response must contain exactly 1 embedding item")
+    return elapsed_ms
+
+
+async def _run_coexist_dflash2_embgemma2_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(2)
+    embed_model_id = _resolve_qwen4_coexist_embed_id(ctx)
+    gen_tokens = _SPEC_GEN_TOKENS if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
+    effective_passes = (
+        max(ctx.passes, _QWEN4_DFLASH2_COEXIST_MIN_PROBES)
+        if ctx.passes >= _PPLX_DEFAULT_PASSES_THRESHOLD
+        else ctx.passes
+    )
+    for _ in range(ctx.warmup):
+        warmup_payload = build_embed_short_text_payload(
+            embed_model_id, encoding_format="base64", nonce=ctx.next_nonce()
+        )
+        await _send_embeddings(ctx.client, warmup_payload, expected_count=1)
+    if ctx.warmup > 0:
+        # Warm Pipeline A's VA_MoE hot-expert set after any preceding vision/65K case so
+        # decode retention isn't measured on cold post-vision experts against warmed tg_b1_dflash2.
+        await ctx.client.stream_chat_completion(_build_qwen4_dflash2_code_payload(ctx, max_tokens=gen_tokens))
+
+    idle_tok_s = await _measure_qwen4_dflash2_idle_tok_s(ctx, gen_tokens=gen_tokens)
+    pass_payloads = [
+        build_embed_short_text_payload(embed_model_id, encoding_format="base64", nonce=ctx.next_nonce())
+        for _ in range(effective_passes)
+    ]
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    pb_before = parse_pipe_b_metrics(prom_before_text)
+
+    first_token_event = asyncio.Event()
+    stop_event = asyncio.Event()
+    chat_task = asyncio.create_task(
+        _run_background_qwen4_dflash2_saturation(
+            ctx,
+            gen_tokens=gen_tokens,
+            first_token_event=first_token_event,
+            stop_event=stop_event,
+        )
+    )
+
+    lat_samples: list[float] = []
+    try:
+        await _await_first_token_or_worker_failure(chat_task, first_token_event)
+        with (
+            VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+            HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+        ):
+            for payload in pass_payloads:
+                if chat_task.done():
+                    await chat_task
+                lat_samples.append(await _send_coexist_dflash2_probe(ctx.client, payload))
+            poll = poller.stop()
+            ram_poll = ram_poller.stop()
+        stop_event.set()
+        chat_metrics = await chat_task
+    except BaseException:
+        stop_event.set()
+        chat_task.cancel()
+        with contextlib.suppress(BaseException):
+            await chat_task
+        raise
+
+    prom_after_text, pinned_mib, qwen_extras, p16_delta = await _collect_qwen4_case_extras(
+        ctx, prom_before_text, poll, ram_poll
+    )
+    _require_dflash2_spec_activity("coexist_dflash2_embgemma2", p16_delta)
+    _add_dflash2_spec_aliases(qwen_extras)
+    pb_after = parse_pipe_b_metrics(prom_after_text)
+    pb_delta = compute_pipe_b_metrics_delta(pb_before, pb_after)
+    if pb_after.green_ctx_active <= 0 and pb_delta.pipe_a_preempt_yields <= 0:
+        raise RuntimeError(
+            "coexist_dflash2_embgemma2: zero Pipeline A preemption yields observed during measured probes "
+            "(Pipeline A DFlash 2 did not overlap on GPU)"
+        )
+    pipe_a_decode_tok_s = compute_saturation_decode_tok_s([chat_metrics])
+    pipe_b_extras = build_pipe_b_case_extras(
+        pb_delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        pipe_a_decode_tok_s=pipe_a_decode_tok_s,
+    )
+    merged: dict[str, int | float] = {**qwen_extras, **pipe_b_extras, "http_503_count": 0}
+    if idle_tok_s > 0.0:
+        merged["pipe_a_idle_decode_tok_s"] = idle_tok_s
+        merged["decode_retention_pct"] = (pipe_a_decode_tok_s / idle_tok_s) * 100.0
+    return [
+        _make_l3_case(
+            case_id="l3_coexist_dflash2_embgemma2_ms",
+            metric="embed_coexist_dflash2_latency",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(lat_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            sla_limit=_QWEN4_DFLASH2_COEXIST_P0_ULTRA_SLA_MS,
+            extras=merged,
+        )
+    ]
+
+
 async def _execute_qwen4_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
     handlers: dict[str, Callable[[_RunContext], Awaitable[list[dict[str, Any]]]]] = {
         "ttft": _run_qwen4_ttft_case,
         "tg_b1": _run_qwen4_tg_b1_case,
+        "tg_b1_dflash2": _run_qwen4_tg_b1_dflash2_case,
         "prefix_cached": _run_qwen4_prefix_cached_case,
         "tools_xml_sse": _run_qwen4_tools_xml_sse_case,
+        "tools_xml_sse_dflash2": _run_qwen4_tools_xml_sse_dflash2_case,
         "vision_4096": _run_qwen4_vision_4096_case,
         L3_QWEN4_COEXIST_65K_CASE: _run_coexist_qwen4_65k_vit_embgemma2_case,
+        L3_QWEN4_COEXIST_DFLASH2_CASE: _run_coexist_dflash2_embgemma2_case,
     }
     cases_out: list[dict[str, Any]] = []
     for case_key in case_keys:
@@ -4580,6 +5025,33 @@ async def _server_supports_multimodal(client: KeepAliveHttpClient, model_id: str
         return False
     vis_mode = parse_prometheus_model_metric(prom_text, "warp_model_vision_mode", model_id)
     return vis_mode is None or round(vis_mode) != _WARP_VISION_MODE_DISABLED
+
+
+def _server_args_disable_dflash2(server_args: tuple[str, ...]) -> bool:
+    for idx, arg in enumerate(server_args):
+        if arg in ("--speculative=disabled", "--speculative=suffix_only"):
+            return True
+        if (
+            arg == "--speculative"
+            and idx + 1 < len(server_args)
+            and server_args[idx + 1] in ("disabled", "suffix_only")
+        ):
+            return True
+    return False
+
+
+def _resolve_include_dflash2(config: ServeBenchConfig, resolved_model: str) -> bool:
+    if resolved_model != QWEN4_35B_MODEL_ID:
+        return False
+    if config.speculative in ("disabled", "suffix_only") or _server_args_disable_dflash2(config.server_args):
+        return False
+    if config.include_dflash2 is not None:
+        return config.include_dflash2
+    if config.speculative == "enabled":
+        return True
+    if config.model_path is not None and config.model_path.is_file():
+        return has_warp_section(config.model_path, "drafter/dflash2")
+    return False
 
 
 def _assemble_l3_document(meta: dict[str, Any], cases_out: list[dict[str, Any]]) -> dict[str, Any]:
@@ -4693,12 +5165,14 @@ async def _resolve_effective_l3_cases(
     else:
         include_vision = False
 
+    include_dflash2 = _resolve_include_dflash2(config, resolved_model)
     return default_l3_cases(
         resolved_model,
         has_extra_models=has_extra,
         coexist_models=coexist_models,
         speculative=config.speculative,
         include_vision=include_vision,
+        include_dflash2=include_dflash2,
     )
 
 
@@ -4872,6 +5346,15 @@ def build_parser() -> argparse.ArgumentParser:
             "gemma4:26b-a4b-it-qat and gemma4:12b-it-qat)."
         ),
     )
+    parser.add_argument(
+        "--include-dflash2",
+        action="store_true",
+        default=None,
+        help=(
+            "Explicitly include Qwen4 DFlash 2 speculative cases "
+            "(tg_b1_dflash2, tools_xml_sse_dflash2, and coexist_dflash2_embgemma2 when co-loaded)."
+        ),
+    )
     parser.add_argument("--warmup", type=int, default=1, help="Warmup passes per case (default: 1).")
     parser.add_argument("--passes", type=int, default=5, help="Measured passes per case (default: 5).")
     parser.add_argument("--max-tokens", type=int, default=128, help="Decode max_tokens override (default: 128).")
@@ -4926,6 +5409,7 @@ def main(argv: list[str] | None = None) -> int:
             model_id=args.model,
             cases=selected_cases,
             include_vision=args.include_vision,
+            include_dflash2=args.include_dflash2,
             warmup=args.warmup,
             passes=args.passes,
             max_tokens=args.max_tokens,

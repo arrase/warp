@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace warp::speculative_dflash2 {
@@ -18,7 +19,65 @@ inline constexpr int kSelectorThreads = 256;
 inline constexpr int kSelectorWarps = kSelectorThreads / 32;
 inline constexpr int kWalkThreads = 32;
 inline constexpr uint32_t kMaxTopK = 32U;
+inline constexpr uint32_t kFastMaxTopK = 16U;
+inline constexpr uint32_t kFastMaxRank = 256U;
 inline constexpr uint32_t kMaxGridY = 65535U;
+
+__device__ __forceinline__ bool is_aligned_16_dev(const void* ptr) noexcept {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15U) == 0U;
+}
+
+__device__ __forceinline__ void load_bf16_row_to_smem_warp(const __nv_bfloat16* src,
+                                                           __nv_bfloat16* dst, uint32_t rank,
+                                                           int lane) noexcept {
+    if (((rank & 7U) == 0U) && is_aligned_16_dev(src) && is_aligned_16_dev(dst)) {
+        const uint32_t vec_n = rank >> 3U;
+        const auto* const src_v = reinterpret_cast<const uint4*>(src);
+        auto* const dst_v = reinterpret_cast<uint4*>(dst);
+        for (uint32_t i = static_cast<uint32_t>(lane); i < vec_n; i += 32U) {
+            dst_v[i] = src_v[i];
+        }
+        return;
+    }
+    for (uint32_t i = static_cast<uint32_t>(lane); i < rank; i += 32U) {
+        dst[i] = src[i];
+    }
+}
+
+__device__ __forceinline__ float2 bf16x2_bits_to_f32x2(uint32_t bits) noexcept {
+    __nv_bfloat162 pair;
+    memcpy(&pair, &bits, sizeof(pair));
+    return __bfloat1622float2(pair);
+}
+
+__device__ __forceinline__ void load_pred_mul_h_to_smem_warp(const __nv_bfloat16* src,
+                                                             const float* s_h, float* dst,
+                                                             uint32_t rank, int lane) noexcept {
+    if (((rank & 7U) == 0U) && is_aligned_16_dev(src)) {
+        const uint32_t vec_n = rank >> 3U;
+        const auto* const src_v = reinterpret_cast<const uint4*>(src);
+        for (uint32_t v = static_cast<uint32_t>(lane); v < vec_n; v += 32U) {
+            const uint4 raw = src_v[v];
+            const float2 p0 = bf16x2_bits_to_f32x2(raw.x);
+            const float2 p1 = bf16x2_bits_to_f32x2(raw.y);
+            const float2 p2 = bf16x2_bits_to_f32x2(raw.z);
+            const float2 p3 = bf16x2_bits_to_f32x2(raw.w);
+            const uint32_t base = v << 3U;
+            dst[base + 0U] = __fmul_rn(p0.x, s_h[base + 0U]);
+            dst[base + 1U] = __fmul_rn(p0.y, s_h[base + 1U]);
+            dst[base + 2U] = __fmul_rn(p1.x, s_h[base + 2U]);
+            dst[base + 3U] = __fmul_rn(p1.y, s_h[base + 3U]);
+            dst[base + 4U] = __fmul_rn(p2.x, s_h[base + 4U]);
+            dst[base + 5U] = __fmul_rn(p2.y, s_h[base + 5U]);
+            dst[base + 6U] = __fmul_rn(p3.x, s_h[base + 6U]);
+            dst[base + 7U] = __fmul_rn(p3.y, s_h[base + 7U]);
+        }
+        return;
+    }
+    for (uint32_t i = static_cast<uint32_t>(lane); i < rank; i += 32U) {
+        dst[i] = __fmul_rn(__bfloat162float(src[i]), s_h[i]);
+    }
+}
 
 __device__ __forceinline__ float warp_sum(float v) noexcept {
 #pragma unroll
@@ -202,6 +261,105 @@ __device__ __forceinline__ int dflash2_step_pick_warp(const int32_t* s_id, const
 
 // ---- Gate C1 Candidate 1: 2-stage parallel pairs + warp walk ------------------------------------
 
+// Fast SMEM-staged pairs kernel (top_k <= 16, rank <= 256): fetches each pred and succ codebook
+// row at most ONCE per (p, slot) via coalesced 128-bit uint4 loads (eliminating 16x repeated
+// PortableMapped PCIe reads on unlisted tokens) while preserving bit-exact lane reduction order.
+__global__ void __launch_bounds__(kSelectorThreads)
+    dflash2_candidate_pairs_smem_kernel(const int32_t* topk_ids, const float* h_proj,
+                                        const __nv_bfloat16* pred_base_cb,
+                                        const __nv_bfloat16* pred_full_cb,
+                                        const __nv_bfloat16* succ_base_cb,
+                                        const __nv_bfloat16* succ_full_cb, const int32_t* col_of,
+                                        const Dflash2GpuSlotMeta* d_meta, float* pairs_scratch,
+                                        uint32_t num_drafts, uint32_t top_k, uint32_t selector_rank,
+                                        uint32_t vocab_size) {
+    warp::kernels::pdl_wait();
+    warp::kernels::pdl_launch_dependents();
+
+    __shared__ alignas(16) float s_h[kFastMaxRank];
+    __shared__ alignas(16) float s_ph[kFastMaxTopK][kFastMaxRank];
+    __shared__ alignas(16) __nv_bfloat16 s_succ[kFastMaxTopK][kFastMaxRank];
+    __shared__ uint8_t s_pred_valid[kFastMaxTopK];
+    __shared__ uint8_t s_succ_valid[kFastMaxTopK];
+
+    const uint32_t p = blockIdx.x;
+    const uint32_t slot = blockIdx.y;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t step_flat =
+        (static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) + static_cast<size_t>(p);
+    const int32_t* const row_ids = topk_ids + (step_flat * static_cast<size_t>(top_k));
+    const float* const h_row = h_proj + (step_flat * static_cast<size_t>(selector_rank));
+
+    for (uint32_t i = static_cast<uint32_t>(tid); i < selector_rank;
+         i += static_cast<uint32_t>(kSelectorThreads)) {
+        s_h[i] = h_row[i];
+    }
+    __syncthreads();
+
+    const uint32_t num_prev = (p == 0U) ? 1U : top_k;
+    const int32_t* const prev_ids =
+        (p == 0U) ? nullptr
+                  : (topk_ids + (((static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) +
+                                  (p - 1U)) *
+                                 static_cast<size_t>(top_k)));
+
+    // Stage each pred_row * h_row ONCE across the entire (p, slot) block.
+    for (uint32_t kp = static_cast<uint32_t>(warp); kp < num_prev;
+         kp += static_cast<uint32_t>(kSelectorWarps)) {
+        const int32_t prev_id = (p == 0U) ? d_meta[slot].anchor_token_id : prev_ids[kp];
+        const bool valid = (prev_id >= 0) && (static_cast<uint32_t>(prev_id) < vocab_size);
+        if (lane == 0) {
+            s_pred_valid[kp] = valid ? 1U : 0U;
+        }
+        if (valid) {
+            const __nv_bfloat16* const pred_row =
+                dflash2_codebook_row(pred_base_cb, pred_full_cb, col_of, prev_id, selector_rank);
+            load_pred_mul_h_to_smem_warp(pred_row, s_h, s_ph[kp], selector_rank, lane);
+        }
+    }
+
+    // Stage each succ_row ONCE across the entire (p, slot) block.
+    for (uint32_t k = static_cast<uint32_t>(warp); k < top_k;
+         k += static_cast<uint32_t>(kSelectorWarps)) {
+        const int32_t cand_id = row_ids[k];
+        const bool valid = (cand_id >= 0) && (static_cast<uint32_t>(cand_id) < vocab_size);
+        if (lane == 0) {
+            s_succ_valid[k] = valid ? 1U : 0U;
+        }
+        if (valid) {
+            const __nv_bfloat16* const succ_row =
+                dflash2_codebook_row(succ_base_cb, succ_full_cb, col_of, cand_id, selector_rank);
+            load_bf16_row_to_smem_warp(succ_row, s_succ[k], selector_rank, lane);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t total_pairs = num_prev * top_k;
+    float* const dst_base =
+        pairs_scratch + (step_flat * static_cast<size_t>(top_k) * static_cast<size_t>(top_k));
+    for (uint32_t pair = static_cast<uint32_t>(warp); pair < total_pairs;
+         pair += static_cast<uint32_t>(kSelectorWarps)) {
+        const uint32_t kp = pair / top_k;
+        const uint32_t k = pair % top_k;
+        if (s_pred_valid[kp] == 0U || s_succ_valid[k] == 0U) {
+            continue;
+        }
+        const float* const ph_row = s_ph[kp];
+        const __nv_bfloat16* const succ_row = s_succ[k];
+        float acc = 0.0F;
+        for (uint32_t i = static_cast<uint32_t>(lane); i < selector_rank; i += 32U) {
+            acc = fmaf(ph_row[i], __bfloat162float(succ_row[i]), acc);
+        }
+        const float dot = warp_sum(acc);
+        if (lane == 0) {
+            dst_base[(static_cast<size_t>(kp) * static_cast<size_t>(top_k)) + k] = dot;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(kSelectorThreads)
     dflash2_candidate_pairs_kernel(const int32_t* topk_ids, const float* h_proj,
                                    const __nv_bfloat16* pred_base_cb,
@@ -353,6 +511,7 @@ __global__ void __launch_bounds__(kSelectorThreads)
     __shared__ int32_t s_id[kMaxTopK];
     __shared__ float s_score[kMaxTopK];
     __shared__ float s_prob[kMaxTopK];
+    __shared__ alignas(16) float s_ph[kFastMaxRank];
     __shared__ int32_t s_prev_tok;
 
     const uint32_t slot = blockIdx.x;
@@ -370,6 +529,7 @@ __global__ void __launch_bounds__(kSelectorThreads)
     }
     __syncthreads();
 
+    const bool stage_ph = (selector_rank <= kFastMaxRank);
     for (uint32_t p = 0U; p < num_drafts; ++p) {
         const size_t step_flat =
             (static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) + static_cast<size_t>(p);
@@ -378,17 +538,37 @@ __global__ void __launch_bounds__(kSelectorThreads)
         const int32_t prev_id = s_prev_tok;
         const bool prev_valid = (prev_id >= 0) && (static_cast<uint32_t>(prev_id) < vocab_size);
 
+        if (stage_ph && prev_valid) {
+            const __nv_bfloat16* const pred_row =
+                dflash2_codebook_row(pred_base_cb, pred_full_cb, col_of, prev_id, selector_rank);
+            for (uint32_t i = static_cast<uint32_t>(tid); i < selector_rank;
+                 i += static_cast<uint32_t>(kSelectorThreads)) {
+                s_ph[i] = __fmul_rn(__bfloat162float(pred_row[i]), h_row[i]);
+            }
+        }
+        __syncthreads();
+
         for (uint32_t k = static_cast<uint32_t>(warp); k < top_k;
              k += static_cast<uint32_t>(kSelectorWarps)) {
             const int32_t cand_id = topk_ids[row_off + k];
             const bool cand_valid =
                 (cand_id >= 0) && (static_cast<uint32_t>(cand_id) < vocab_size);
-            const float dot =
-                (cand_valid && prev_valid)
-                    ? dflash2_selector_dot_warp(pred_base_cb, pred_full_cb, succ_base_cb,
-                                                succ_full_cb, col_of, h_row, prev_id, cand_id,
-                                                selector_rank, lane)
-                    : 0.0F;
+            float dot = 0.0F;
+            if (cand_valid && prev_valid) {
+                if (stage_ph) {
+                    const __nv_bfloat16* const succ_row = dflash2_codebook_row(
+                        succ_base_cb, succ_full_cb, col_of, cand_id, selector_rank);
+                    float acc = 0.0F;
+                    for (uint32_t i = static_cast<uint32_t>(lane); i < selector_rank; i += 32U) {
+                        acc = fmaf(s_ph[i], __bfloat162float(succ_row[i]), acc);
+                    }
+                    dot = warp_sum(acc);
+                } else {
+                    dot = dflash2_selector_dot_warp(pred_base_cb, pred_full_cb, succ_base_cb,
+                                                    succ_full_cb, col_of, h_row, prev_id, cand_id,
+                                                    selector_rank, lane);
+                }
+            }
             if (lane == 0) {
                 s_id[k] = cand_id;
                 s_score[k] = cand_valid ? (topk_logits[row_off + k] + dot) : -INFINITY;
@@ -466,13 +646,24 @@ warp_status_t dflash2_candidate_path_parallel(const Dflash2SelectorParams& param
         return WARP_ERR_INVALID_ARG;
     }
 
-    const dim3 pairs_grid(params.top_k, params.num_drafts, params.num_slots);
     const dim3 pairs_block(static_cast<uint32_t>(kSelectorThreads));
-    const warp_status_t pairs_st = warp::kernels::launch_pdl(
-        dflash2_candidate_pairs_kernel, pairs_grid, pairs_block, 0U, stream, params.topk_ids,
-        params.h_proj, params.pred_base_cb, params.pred_full_cb, params.succ_base_cb,
-        params.succ_full_cb, params.col_of, params.d_meta, params.pairs_scratch, params.num_drafts,
-        params.top_k, params.selector_rank, params.vocab_size);
+    warp_status_t pairs_st = WARP_OK;
+    if (params.top_k <= kFastMaxTopK && params.selector_rank <= kFastMaxRank) {
+        const dim3 pairs_grid(params.num_drafts, params.num_slots);
+        pairs_st = warp::kernels::launch_pdl(
+            dflash2_candidate_pairs_smem_kernel, pairs_grid, pairs_block, 0U, stream,
+            params.topk_ids, params.h_proj, params.pred_base_cb, params.pred_full_cb,
+            params.succ_base_cb, params.succ_full_cb, params.col_of, params.d_meta,
+            params.pairs_scratch, params.num_drafts, params.top_k, params.selector_rank,
+            params.vocab_size);
+    } else {
+        const dim3 pairs_grid(params.top_k, params.num_drafts, params.num_slots);
+        pairs_st = warp::kernels::launch_pdl(
+            dflash2_candidate_pairs_kernel, pairs_grid, pairs_block, 0U, stream, params.topk_ids,
+            params.h_proj, params.pred_base_cb, params.pred_full_cb, params.succ_base_cb,
+            params.succ_full_cb, params.col_of, params.d_meta, params.pairs_scratch,
+            params.num_drafts, params.top_k, params.selector_rank, params.vocab_size);
+    }
     if (pairs_st != WARP_OK) {
         return pairs_st;
     }

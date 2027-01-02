@@ -69,12 +69,14 @@ TSAN_TARGETS=(
   test_warp_format
   test_warp_convert
   test_warp_verify
+  test_dflash2_format
   test_vmm_moe_arena
   test_vmm_scratch_arena
   test_green_ctx_host
   test_moe_planner
   test_expert_pool
   test_speculative_core
+  test_dflash2_host
   test_prefix_cache
   test_scheduler_core
   test_qwen4_35b_host

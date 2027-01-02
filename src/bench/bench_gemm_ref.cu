@@ -496,7 +496,7 @@ BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options) {
     const std::vector<GemmShape> shapes = extract_gemm_ref_shapes(*index_res.value);
     if (shapes.empty()) {
         throw std::runtime_error(
-            "no 2D dense, embeddings, or readout tensors found in .warp index");
+            "no 2D dense, embeddings, readout, or drafter/dflash2 tensors found in .warp index");
     }
 
     const CublasLtSession& lt = CublasLtSession::shared();

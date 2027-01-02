@@ -3,7 +3,8 @@
 
 Enforces three isolation layers across the repository:
   1. Shared C++/CUDA runtime (`include/` and shared libraries under `src/`):
-     - `no-model-include`: zero `#include` directives referencing `models/` or `src/models/`.
+     - `no-model-include`: zero `#include` directives referencing `models/`, `speculative_dflash2/`,
+       `speculative_mtp/`, or `dflash2_` headers.
      - `no-cmake-model-dep`: zero CMake references to `warp_model_*`, `warp_pipe_b_*`,
        `warp_speculative_mtp*`, or `warp_speculative_dflash2*` targets.
      - `no-model-token`: zero model-specific names, identifiers, or reasoning dialect tags
@@ -156,7 +157,9 @@ RUST_FORBIDDEN_DEPS: dict[str, frozenset[str]] = {
     "warp-parsers": frozenset({"warp-server", "warp-tokenizer", "warp"}),
 }
 
-MODEL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"](?:[^>"]*/)?models/[^>"]*[>"]')
+MODEL_INCLUDE_RE = re.compile(
+    r'^\s*#\s*include\s*[<"](?:(?:[^>"]*/)?(?:models|speculative_dflash2|speculative_mtp)/[^>"]*|(?:[^>"]*/)?dflash2_[^>"]*)[>"]'
+)
 CMAKE_MODEL_DEP_RE = re.compile(
     r"\bwarp_model_[A-Za-z0-9_-]*"
     r"|\bwarp_pipe_b_[A-Za-z0-9_-]*"
@@ -185,7 +188,8 @@ PIPE_B_FORBIDDEN_INCLUDE_RE = re.compile(
     r"|warp/attn/attn\.hpp"
     r"|warp/(?:scheduler|sampling|speculative|gdn|qsa|hc|ple)/[^>\"]+"
     r"|warp/kernels/(?!pdl\.cuh[>\"])[^>\"]+"
-    r"|(?:[^>\"]*/)?(?:(?:models|encoders)/)?(?:gemma4_12b|gemma4_26b|pplx_decider|qwen4_35b|qwen_vit)/[^>\"]+"
+    r"|(?:[^>\"]*/)?(?:(?:models|encoders)/)?(?:gemma4_12b|gemma4_26b|pplx_decider|qwen4_35b|qwen_vit|speculative_dflash2)/[^>\"]+"
+    r"|(?:[^>\"]*/)?dflash2_[^>\"]+"
     r')[>"]'
 )
 PIPE_A_FORBIDDEN_CMAKE_DEP_RE = re.compile(

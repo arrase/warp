@@ -350,6 +350,18 @@ constexpr auto kL1QwenViTValidCases = std::to_array<std::string_view>({
     "qwen_vit_coexist_65536",
 });
 
+constexpr auto kL1Dflash2ValidCases = std::to_array<std::string_view>({
+    "dflash2_pack_tap_b1",
+    "dflash2_dyn_conv2_b1",
+    "dflash2_ring_attn_b1_ctx256",
+    "dflash2_ring_attn_b1_ctx2048",
+    "dflash2_head_topk_b1",
+    "dflash2_candidate_path_b1",
+    "dflash2_commit_draft_graph_b1_ctx256",
+    "dflash2_commit_draft_graph_b1_ctx2048",
+    "dflash2_commit_draft_graph_b2_ctx256",
+});
+
 constexpr auto kL2Embgemma2ValidCases = std::to_array<std::string_view>({
     "embed_text_b1_s32",
     "embed_text_b1_s128",
@@ -377,6 +389,10 @@ constexpr auto kL2Qwen4ValidCases = std::to_array<std::string_view>({
     "vision_4096_ttft",
     "vision_65536_ttft",
     "tg256_b1_code_suffix",
+    "tg256_b1_prose_dflash2",
+    "tg256_b1_code_dflash2",
+    "tg256_b2_code_dflash2",
+    "tg256_b1_llg_dflash2",
 });
 
 constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
@@ -419,6 +435,11 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .name = "--cases",
         .target = &BenchCliOptions::case_filter,
         .error_msg = "--cases requires a non-empty comma-separated list",
+    },
+    {
+        .name = "--case",
+        .target = &BenchCliOptions::case_filter,
+        .error_msg = "--case requires a non-empty comma-separated list",
     },
     {
         .name = "--case-filter",
@@ -481,7 +502,7 @@ bool consume_int_value(std::span<const std::string_view> args, size_t& index,
 }
 
 bool is_case_filter_flag(std::string_view arg) noexcept {
-    return arg == "--cases" || arg == "--case-filter";
+    return arg == "--cases" || arg == "--case" || arg == "--case-filter";
 }
 
 void normalize_level_value(std::string& level) {
@@ -629,7 +650,7 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
     if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4" ||
         options.suite == "gemm_sm120a" || options.suite == "vision" ||
         options.suite == "unified_embedder" || options.suite == "embgemma2_encoders" ||
-        options.suite == "qwen_vit") {
+        options.suite == "qwen_vit" || options.suite == "dflash2") {
         if (options.file_path.empty()) {
             return std::format("--file <path.warp> is required for --level l1 --suite {}",
                                options.suite);
@@ -649,7 +670,7 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
                        "'gemm_ref', 'gemm_int4', 'gemm_sm120a', 'vmm', 'attn', 'gdn', "
                        "'moe_gpu', 'moe_cpu', 'vision', 'unified_embedder', "
-                       "'embgemma2_encoders', 'qwen4_prims', or 'qwen_vit')",
+                       "'embgemma2_encoders', 'qwen4_prims', 'qwen_vit', or 'dflash2')",
                        options.suite);
 }
 
@@ -714,8 +735,12 @@ std::string validate_l1_case_filter(const BenchCliOptions& options, bool saw_cas
         const auto parsed = parse_l1_qwen_vit_case_filter(options.case_filter);
         return parsed.ok() ? std::string{} : parsed.error;
     }
-    return "--cases / --case-filter is only accepted for --level l2 or --level l1 "
-           "--suite embgemma2_encoders|qwen4_prims|qwen_vit";
+    if (options.suite == "dflash2") {
+        const auto parsed = parse_l1_dflash2_case_filter(options.case_filter);
+        return parsed.ok() ? std::string{} : parsed.error;
+    }
+    return "--cases / --case / --case-filter is only accepted for --level l2 or --level l1 "
+           "--suite embgemma2_encoders|qwen4_prims|qwen_vit|dflash2";
 }
 
 std::string validate_l1_options(const BenchCliOptions& options, const ParsedFlagUsage& usage,
@@ -772,8 +797,8 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test, --level l1 --suite "
                "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu|vision|"
-               "unified_embedder|embgemma2_encoders|qwen4_prims|qwen_vit>, or --level l2 --model "
-               "<id> --file <path.warp> (see --help)";
+               "unified_embedder|embgemma2_encoders|qwen4_prims|qwen_vit|dflash2>, or --level l2 "
+               "--model <id> --file <path.warp> (see --help)";
     }
     if (options.level.empty()) {
         return "--level must be specified";
@@ -869,8 +894,12 @@ std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept {
 
 std::vector<GemmShape> extract_gemm_ref_shapes(const WarpTensorIndex& index) {
     return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
-        return tensor.section == "dense" || tensor.section == "embeddings" ||
-               tensor.section == "readout";
+        if (tensor.section == "dense" || tensor.section == "embeddings" ||
+            tensor.section == "readout") {
+            return true;
+        }
+        return tensor.section == "drafter/dflash2" && tensor.name.starts_with("drafter.") &&
+               tensor.name.ends_with(".weight");
     });
 }
 
@@ -1167,6 +1196,15 @@ Result<std::vector<std::string>> parse_l1_qwen_vit_case_filter(std::string_view 
     return parse_csv_case_filter(csv, kL1QwenViTValidCases, kAllowed);
 }
 
+Result<std::vector<std::string>> parse_l1_dflash2_case_filter(std::string_view csv) {
+    constexpr std::string_view kAllowed =
+        "dflash2_pack_tap_b1, dflash2_dyn_conv2_b1, dflash2_ring_attn_b1_ctx256, "
+        "dflash2_ring_attn_b1_ctx2048, dflash2_head_topk_b1, dflash2_candidate_path_b1, "
+        "dflash2_commit_draft_graph_b1_ctx256, dflash2_commit_draft_graph_b1_ctx2048, "
+        "dflash2_commit_draft_graph_b2_ctx256";
+    return parse_csv_case_filter(csv, kL1Dflash2ValidCases, kAllowed);
+}
+
 Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
                                                       std::string_view model_id) {
     std::span<const std::string_view> valid_cases;
@@ -1199,7 +1237,8 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
         valid_cases = kL2Qwen4ValidCases;
         allowed_desc = "pp4096, pp4096_cached, tg128_b1_prose, tg512_b1, tg512_b2, tg512_b4, "
                        "tg512_b1_nvfp4, ctx_32k_tg128, vision_4096_ttft, vision_65536_ttft, "
-                       "tg256_b1_code_suffix";
+                       "tg256_b1_code_suffix, tg256_b1_prose_dflash2, tg256_b1_code_dflash2, "
+                       "tg256_b2_code_dflash2, tg256_b1_llg_dflash2";
     } else {
         return Result<std::vector<std::string>>::failure(
             std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat', "
@@ -1304,6 +1343,8 @@ std::string_view bench_cli_usage() noexcept {
            "<path.warp>]\n"
            "             [--cases <csv>] [--device <id>] [--output <path>] [--warmup <N>]\n"
            "             [--iters <N>]\n"
+           "  warp-bench --level l1 --suite dflash2 --file <path.warp> [--device <id>]\n"
+           "             [--case <csv>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
            "             [--device <id>] [--tied-bf16-lm-head] [--speculative <mode>]\n"
            "             [--kv-codec <mode>] [--ple-placement <mode>] [--moe-vram-budget <bytes>]\n"
@@ -1315,13 +1356,13 @@ std::string_view bench_cli_usage() noexcept {
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
            "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision, unified_embedder, "
-           "embgemma2_encoders, qwen4_prims, qwen_vit; l2: engine)\n"
+           "embgemma2_encoders, qwen4_prims, qwen_vit, dflash2; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
            "gemma4:26b-a4b-it-qat, pplx-decider:4b, qwen4:35b-a3b, embeddinggemma-2, "
            "embeddinggemma-2:latest)\n"
            "  --file <path>           Input .warp file path (required for l1 "
            "io/gemm_ref/gemm_int4/gemm_sm120a/vision/unified_embedder/embgemma2_encoders/"
-           "qwen_vit and l2)\n"
+           "qwen_vit/dflash2 and l2)\n"
            "  --embed-file <path>     Optional embeddinggemma-2 .warp file for L1 qwen_vit "
            "P0-Ultra "
            "coexistence\n"
@@ -1341,16 +1382,18 @@ std::string_view bench_cli_usage() noexcept {
            "host_ram)\n"
            "  --moe-vram-budget <B>   Elastic MoE VRAM cap for L2 in bytes or KiB/MiB/GiB (0 = "
            "auto)\n"
-           "  --cases <csv>           Optional workload filter (alias: --case-filter; "
+           "  --cases <csv>           Optional workload filter (aliases: --case, --case-filter; "
            "l1 embgemma2_encoders: vit_embed2_vram_1img..attn_nonpaged_splitd_hd512_b1_s512; "
            "l1 qwen4_prims: qsa_nvfp4_4k..ple_overlap_nt8; "
            "l1 qwen_vit: baseline|coexist|qwen_patch_rows_65536|"
            "qwen_vit_{vram,enc_region,coexist}_{256,4096,16384,65536}; "
+           "l1 dflash2: dflash2_pack_tap_b1..dflash2_commit_draft_graph_b2_ctx256; "
            "gemma4:12b: pp512..hot_reconfig,pp_image..pp_trimodal,"
            "tg256_b1_prose_off..tg128_b1_llg_json_mtp; "
            "gemma4:26b: pp512..tg128_b1_llg_json_mtp; "
            "pplx-decider:4b: classify_short_m32..coexist_12b_pplx; "
-           "qwen4:35b-a3b: pp4096..vision_65536_ttft,tg256_b1_code_suffix; "
+           "qwen4:35b-a3b: pp4096..vision_65536_ttft,tg256_b1_code_suffix,"
+           "tg256_b1_prose_dflash2..tg256_b1_llg_dflash2; "
            "embeddinggemma-2: embed_text_b1_s32..coexist_p0_ultra_b1_s32)\n"
            "  --output <path>         Write JSON output to file instead of stdout\n"
            "  --warmup <N>            Warmup iterations (default: 10 for l1, 2 for l2; minimum: "
