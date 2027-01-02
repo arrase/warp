@@ -29,6 +29,39 @@ inline constexpr uint64_t kDflash2WorkingScratchBytes = 4ULL * 1024ULL * 1024ULL
 inline constexpr uint64_t kDflash2MaxRows = uint64_t{1} << 20U;
 inline constexpr uint64_t kDflash2MaxK = uint64_t{1} << 24U;
 
+struct Dflash2NormRopeConfig {
+    bool use_gemma_norm = false;
+    float rms_norm_eps = 1.0e-6F;
+    float rope_theta = 1.0e7F;
+    float partial_rotary_factor = 1.0F;
+};
+
+struct Dflash2ConvSelectorConfig {
+    uint32_t conv_kernel_size = kDflash2ConvKernelSize;
+    uint32_t conv_group_size = kDflash2ConvGroupSize;
+    uint32_t selector_rank = 256U;
+    uint32_t selector_top_k = kDflash2SelectorTopK;
+};
+
+struct Dflash2ShortlistConfig {
+    uint32_t vocab_shortlist_size = kDflash2DefaultShortlistCount;
+    uint32_t ctx_ring_rows = kDflash2CtxRingRows;
+    uint32_t padded_head_rows = 25088U;
+    uint32_t mask_token_id = 248077U;
+};
+
+struct Dflash2TargetTaps {
+    std::array<uint32_t, kDflash2MaxTargetLayers> target_layer_ids = {
+        19U, 23U, 27U, 31U, 35U, 0U, 0U, 0U,
+    };
+    uint32_t num_target_layers = 5U;
+};
+
+struct Dflash2ArtifactBytes {
+    uint64_t vram_body_bytes = 0ULL;
+    uint64_t pinned_codebook_bytes = 0ULL;
+};
+
 struct Dflash2Config {
     uint32_t num_layers = 5U;
     uint32_t hidden_size = 2048U;
@@ -38,29 +71,16 @@ struct Dflash2Config {
     uint32_t head_dim = 128U;
     uint32_t sliding_window = 2048U;
     uint32_t block_size = kDflash2BlockSize;
-    uint32_t conv_kernel_size = kDflash2ConvKernelSize;
-    uint32_t conv_group_size = kDflash2ConvGroupSize;
-    uint32_t selector_rank = 256U;
-    uint32_t selector_top_k = kDflash2SelectorTopK;
-    uint32_t mask_token_id = 248077U;
     uint32_t vocab_size = 248320U;
-    uint32_t vocab_shortlist_size = kDflash2DefaultShortlistCount;
-    uint32_t ctx_ring_rows = kDflash2CtxRingRows;
-    uint32_t padded_head_rows = 25088U;
     bool is_causal = true;
-    bool use_gemma_norm = false;
     bool fused_qkv = false;
     bool fused_gate_up = true;
-    float rms_norm_eps = 1.0e-6F;
-    float rope_theta = 1.0e7F;
-    float partial_rotary_factor = 1.0F;
     Dflash2BodyCodec body_codec = Dflash2BodyCodec::Nvfp4Planes;
-    std::array<uint32_t, kDflash2MaxTargetLayers> target_layer_ids = {
-        19U, 23U, 27U, 31U, 35U, 0U, 0U, 0U,
-    };
-    uint32_t num_target_layers = 5U;
-    uint64_t vram_body_bytes = 0ULL;
-    uint64_t pinned_codebook_bytes = 0ULL;
+    Dflash2NormRopeConfig norm_rope{};
+    Dflash2ConvSelectorConfig selector{};
+    Dflash2ShortlistConfig shortlist{};
+    Dflash2TargetTaps taps{};
+    Dflash2ArtifactBytes artifact{};
 };
 
 struct Dflash2Footprint {
@@ -94,7 +114,7 @@ struct alignas(16) Dflash2GpuSlotMeta {
     int32_t anchor_token_id = 0;
     int32_t commit_src_row = 0;
     int32_t commit_pos0 = 0;
-    int32_t reserved[2] = {0, 0};
+    std::array<int32_t, 2> reserved = {0, 0};
 };
 
 static_assert(std::is_trivially_copyable_v<Dflash2GpuSlotMeta>);

@@ -12,6 +12,13 @@
 
 namespace warp::speculative {
 
+struct NeuralDraftKvViews {
+    const uint32_t* d_swa_block_table = nullptr;
+    const uint32_t* d_global_block_table = nullptr;
+    int max_swa_blocks_per_seq = 0;
+    int max_global_blocks_per_seq = 0;
+};
+
 struct NeuralDraftRequest {
     int slot_idx = 0;
     int seq_id = 0;
@@ -23,10 +30,7 @@ struct NeuralDraftRequest {
     const int32_t* d_positions = nullptr;
     const int32_t* d_kv_lens = nullptr;
     const uint16_t* d_target_x_norm = nullptr;
-    const uint32_t* d_swa_block_table = nullptr;
-    const uint32_t* d_global_block_table = nullptr;
-    int max_swa_blocks_per_seq = 0;
-    int max_global_blocks_per_seq = 0;
+    NeuralDraftKvViews kv{};
     int32_t* d_draft_tokens_out = nullptr;
     bool output_draft_probs = false;
     bool output_sparse_topk = false;

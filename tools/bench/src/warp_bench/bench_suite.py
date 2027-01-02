@@ -30,6 +30,7 @@ MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu"
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 QWEN4_MODEL_ID = "qwen4:35b-a3b"
 EMBEDDING_GEMMA2_MODEL_ID = "embeddinggemma-2:latest"
+_SECTION_DRAFTER_DFLASH2 = "drafter/dflash2"
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,7 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         vision_suite="qwen_vit",
         vision_section="vision",
         drafter_suite="dflash2",
-        drafter_section="drafter/dflash2",
+        drafter_section=_SECTION_DRAFTER_DFLASH2,
         l2_baseline="l2_qwen4_35b_a3b.json",
         l3_baseline="l3_qwen4_35b_a3b.json",
         # Run with default --speculative auto (auto-enabling DFlash 2 when drafter/dflash2 is
@@ -466,6 +467,20 @@ def _require_model_spec(inp: _WarpModelInput) -> ModelBenchSpec:
     raise ValueError(f"{inp.warp_file}: unsupported model_id {inp.model_id!r} (expected one of: {supported})")
 
 
+def _validate_section_suites(
+    suites: set[str],
+    valid_suites: frozenset[str],
+    available_suites: set[str],
+    section_names: dict[str, str],
+    default_section: str,
+) -> None:
+    missing = sorted((suites & valid_suites) - available_suites)
+    if missing:
+        suite = missing[0]
+        section = section_names.get(suite, default_section)
+        raise ValueError(f"--suites {suite!r} matched no provided --warp-file with a {section!r} section")
+
+
 def _validate_selected_l1_suites(
     warp_inputs: Sequence[_WarpModelInput],
     suites: set[str] | None,
@@ -480,27 +495,23 @@ def _validate_selected_l1_suites(
     available_gemm = {
         inp.spec.gemm_suite for inp in warp_inputs if inp.spec is not None and inp.spec.gemm_suite is not None
     }
-    for gemm_suite in sorted(suites & MODEL_GEMM_SUITES):
-        if gemm_suite not in available_gemm:
-            raise ValueError(f"--suites {gemm_suite!r} matched no provided --warp-file")
+    missing_gemm = sorted((suites & MODEL_GEMM_SUITES) - available_gemm)
+    if missing_gemm:
+        raise ValueError(f"--suites {missing_gemm[0]!r} matched no provided --warp-file")
     available_vision = {
         inp.spec.vision_suite
         for inp in warp_inputs
         if inp.has_vision and inp.spec is not None and inp.spec.vision_suite is not None
     }
-    for vision_suite in sorted(suites & MODEL_VISION_SUITES):
-        if vision_suite not in available_vision:
-            section = VISION_SUITE_SECTIONS.get(vision_suite, "vision")
-            raise ValueError(f"--suites {vision_suite!r} matched no provided --warp-file with a {section!r} section")
+    _validate_section_suites(suites, MODEL_VISION_SUITES, available_vision, VISION_SUITE_SECTIONS, "vision")
     available_drafter = {
         inp.spec.drafter_suite
         for inp in warp_inputs
         if inp.has_drafter and inp.spec is not None and inp.spec.drafter_suite is not None
     }
-    for drafter_suite in sorted(suites & MODEL_DRAFTER_SUITES):
-        if drafter_suite not in available_drafter:
-            section = DRAFTER_SUITE_SECTIONS.get(drafter_suite, "drafter/dflash2")
-            raise ValueError(f"--suites {drafter_suite!r} matched no provided --warp-file with a {section!r} section")
+    _validate_section_suites(
+        suites, MODEL_DRAFTER_SUITES, available_drafter, DRAFTER_SUITE_SECTIONS, _SECTION_DRAFTER_DFLASH2
+    )
 
 
 def _match_explicit_model_warp(warp_inputs: Sequence[_WarpModelInput], model_id: str) -> Path | None:
@@ -849,34 +860,47 @@ def _wants_gemm_ref(suites: set[str] | None, spec: ModelBenchSpec | None, inp: _
     return spec.include_gemm_ref or spec.gemm_suite is not None or inp.reference_path.is_file()
 
 
+@dataclass(frozen=True)
+class _ModelL1Plan:
+    want_ref: bool
+    gemm_suite: str | None
+    optional_suites: tuple[tuple[str, bool, str], ...]
+
+
+def _resolve_model_l1_plan(inp: _WarpModelInput, suites: set[str] | None) -> _ModelL1Plan:
+    spec = _require_model_spec(inp) if suites is None else inp.spec
+    want_ref = _wants_gemm_ref(suites, spec, inp)
+    if spec is None:
+        return _ModelL1Plan(want_ref=want_ref, gemm_suite=None, optional_suites=())
+    gemm_suite = _select_model_suite(suites, spec.gemm_suite)
+    optional: list[tuple[str, bool, str]] = []
+    vision_suite = _select_model_suite(suites, spec.vision_suite)
+    if vision_suite is not None:
+        optional.append((vision_suite, inp.has_vision, VISION_SUITE_SECTIONS.get(vision_suite, "vision")))
+    drafter_suite = _select_model_suite(suites, spec.drafter_suite)
+    if drafter_suite is not None:
+        optional.append(
+            (drafter_suite, inp.has_drafter, DRAFTER_SUITE_SECTIONS.get(drafter_suite, _SECTION_DRAFTER_DFLASH2))
+        )
+    return _ModelL1Plan(want_ref=want_ref, gemm_suite=gemm_suite, optional_suites=tuple(optional))
+
+
 def _check_model_l1(
     run: _SuiteRunSetup,
     inp: _WarpModelInput,
     suites: set[str] | None,
 ) -> bool:
-    spec = _require_model_spec(inp) if suites is None else inp.spec
-    want_ref = _wants_gemm_ref(suites, spec, inp)
-    gemm_suite = _select_model_suite(suites, spec.gemm_suite if spec is not None else None)
-    vision_suite = _select_model_suite(suites, spec.vision_suite if spec is not None else None)
-    drafter_suite = _select_model_suite(suites, spec.drafter_suite if spec is not None else None)
-
+    plan = _resolve_model_l1_plan(inp, suites)
     ok = True
-    if want_ref or gemm_suite is not None:
+    if plan.want_ref or plan.gemm_suite is not None:
         active_ref = _check_reference_suite(run.ctx, run.env, inp)
-        if gemm_suite is not None:
-            ok = _check_baseline_suite(run.ctx, gemm_suite, inp.warp_file, active_ref) and ok
-    if vision_suite is not None:
-        if inp.has_vision:
-            ok = _check_baseline_suite(run.ctx, vision_suite, inp.warp_file) and ok
+        if plan.gemm_suite is not None:
+            ok = _check_baseline_suite(run.ctx, plan.gemm_suite, inp.warp_file, active_ref) and ok
+    for suite, has_section, section_name in plan.optional_suites:
+        if has_section:
+            ok = _check_baseline_suite(run.ctx, suite, inp.warp_file) and ok
         else:
-            section = VISION_SUITE_SECTIONS.get(vision_suite, "vision")
-            print(f"[bench_suite] SKIP l1_{vision_suite}: {inp.warp_file} has no {section!r} section")
-    if drafter_suite is not None:
-        if inp.has_drafter:
-            ok = _check_baseline_suite(run.ctx, drafter_suite, inp.warp_file) and ok
-        else:
-            section = DRAFTER_SUITE_SECTIONS.get(drafter_suite, "drafter/dflash2")
-            print(f"[bench_suite] SKIP l1_{drafter_suite}: {inp.warp_file} has no {section!r} section")
+            print(f"[bench_suite] SKIP l1_{suite}: {inp.warp_file} has no {section_name!r} section")
     return ok
 
 
@@ -1163,21 +1187,13 @@ def _stage_model_l1_update(
     inp: _WarpModelInput,
     suites: set[str] | None,
 ) -> list[tuple[Path, Path]] | None:
-    spec = _require_model_spec(inp) if suites is None else inp.spec
-    want_ref = _wants_gemm_ref(suites, spec, inp)
-    gemm_suite = _select_model_suite(suites, spec.gemm_suite if spec is not None else None)
-    vision_suite = _select_model_suite(suites, spec.vision_suite if spec is not None else None)
-    drafter_suite = _select_model_suite(suites, spec.drafter_suite if spec is not None else None)
-
+    plan = _resolve_model_l1_plan(inp, suites)
     staged: list[tuple[Path, Path]] = []
-    if (want_ref or gemm_suite is not None) and not _stage_model_gemm_update(run, inp, gemm_suite, staged):
-        return None
-    for suite, has_section, section_name in (
-        (vision_suite, inp.has_vision, VISION_SUITE_SECTIONS.get(vision_suite or "", "vision")),
-        (drafter_suite, inp.has_drafter, DRAFTER_SUITE_SECTIONS.get(drafter_suite or "", "drafter/dflash2")),
+    if (plan.want_ref or plan.gemm_suite is not None) and not _stage_model_gemm_update(
+        run, inp, plan.gemm_suite, staged
     ):
-        if suite is None:
-            continue
+        return None
+    for suite, has_section, section_name in plan.optional_suites:
         ok, entry = _stage_optional_model_suite(
             run.ctx,
             suite,

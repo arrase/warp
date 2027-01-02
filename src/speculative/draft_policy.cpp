@@ -183,16 +183,14 @@ DraftDecision DraftPolicy::select_suffix_decision_unlocked(SlotPolicyState& slot
     if (!suffix_tau_ok && !suffix_probe) {
         return {};
     }
-    const bool block_override_active = config_.neural_cost_model == DraftCostModel::FixedBlock &&
-                                       config_.suffix_override_min_len > 0 && neural_allowed &&
-                                       neural_k > 0;
-    const bool prefer_suffix =
-        block_override_active
-            ? (suffix_prop.draft_len >= std::min(config_.suffix_override_min_len, neural_k))
-            : (!neural_allowed || neural_k == 0 || suffix_prop.draft_len >= neural_k ||
-               suffix_prop.match_len >= kStrongSuffixMatchLen ||
-               (slot.tau_suffix_ewma >= slot.tau_neural_ewma && suffix_prop.draft_len >= 2));
-    if (!prefer_suffix) {
+    if (const bool block_override_active =
+            config_.neural_cost_model == DraftCostModel::FixedBlock &&
+            config_.suffix_override_min_len > 0 && neural_allowed && neural_k > 0;
+        !(block_override_active
+              ? (suffix_prop.draft_len >= std::min(config_.suffix_override_min_len, neural_k))
+              : (!neural_allowed || neural_k == 0 || suffix_prop.draft_len >= neural_k ||
+                 suffix_prop.match_len >= kStrongSuffixMatchLen ||
+                 (slot.tau_suffix_ewma >= slot.tau_neural_ewma && suffix_prop.draft_len >= 2)))) {
         return {};
     }
 

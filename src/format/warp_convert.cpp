@@ -73,10 +73,6 @@ template <typename Buffer> Result<Buffer> read_regular_file(const std::filesyste
     return Result<Buffer>::success(std::move(data));
 }
 
-Result<std::string> read_file_text(const std::filesystem::path& path) {
-    return read_regular_file<std::string>(path);
-}
-
 struct CollectedSlices {
     uint64_t total_n = 0;
     uint64_t shared_k = 0;
@@ -439,33 +435,51 @@ Result<bool> calibrate_single_planned_tensor(const ConvertOptions& options,
     return Result<bool>::success(true);
 }
 
+bool is_backend_quant_codec(WarpCodec codec) noexcept {
+    return codec == WarpCodec::FP8 || codec == WarpCodec::NVFP4_PLANES;
+}
+
+bool has_backend_tensor(std::span<const PlannedTensor> tensors) noexcept {
+    return std::ranges::any_of(tensors, [](const PlannedTensor& pt) noexcept {
+        return is_backend_quant_codec(pt.desc.codec);
+    });
+}
+
+bool layout_needs_quant_backend(const LayoutPlan& layout) noexcept {
+    if (is_backend_quant_codec(layout.embed_plan.desc.codec) ||
+        (layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES)) {
+        return true;
+    }
+    if (has_backend_tensor(layout.dense_plan)) {
+        return true;
+    }
+    return layout.drafter_plan.has_value() && layout.drafter_plan->use_quant_backend &&
+           has_backend_tensor(layout.drafter_plan->tensors);
+}
+
+Result<bool> calibrate_planned_tensor_list(const ConvertOptions& options,
+                                           const SafetensorsCheckpoint& ckpt,
+                                           std::span<PlannedTensor> tensors,
+                                           const ConvertQuantBackend& quant_backend,
+                                           std::vector<std::byte>& src_scratch) {
+    for (PlannedTensor& pt : tensors) {
+        if (!is_backend_quant_codec(pt.desc.codec)) {
+            continue;
+        }
+        if (auto r = calibrate_single_planned_tensor(options, ckpt, pt, quant_backend, src_scratch);
+            !r.ok()) {
+            return r;
+        }
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
                                              const SafetensorsCheckpoint& ckpt,
                                              const SafetensorsCheckpoint* drafter_ckpt,
                                              LayoutPlan& layout,
                                              const ConvertQuantBackend* quant_backend) {
-    auto is_backend_codec = [](WarpCodec codec) noexcept {
-        return codec == WarpCodec::FP8 || codec == WarpCodec::NVFP4_PLANES;
-    };
-    bool needs_backend =
-        (layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES) ||
-        is_backend_codec(layout.embed_plan.desc.codec);
-    for (const PlannedTensor& pt : layout.dense_plan) {
-        if (is_backend_codec(pt.desc.codec)) {
-            needs_backend = true;
-            break;
-        }
-    }
-    if (!needs_backend && layout.drafter_plan.has_value() &&
-        layout.drafter_plan->use_quant_backend) {
-        for (const PlannedTensor& pt : layout.drafter_plan->tensors) {
-            if (is_backend_codec(pt.desc.codec)) {
-                needs_backend = true;
-                break;
-            }
-        }
-    }
-    if (!needs_backend) {
+    if (!layout_needs_quant_backend(layout)) {
         return Result<bool>::success(true);
     }
 
@@ -477,37 +491,27 @@ Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
     }
 
     std::vector<std::byte> src_scratch;
-    if (is_backend_codec(layout.embed_plan.desc.codec)) {
+    if (is_backend_quant_codec(layout.embed_plan.desc.codec)) {
         if (auto r = calibrate_single_planned_tensor(options, ckpt, layout.embed_plan,
                                                      *quant_backend, src_scratch);
             !r.ok()) {
             return r;
         }
     }
-    for (PlannedTensor& pt : layout.dense_plan) {
-        if (!is_backend_codec(pt.desc.codec)) {
-            continue;
-        }
-        if (auto r =
-                calibrate_single_planned_tensor(options, ckpt, pt, *quant_backend, src_scratch);
-            !r.ok()) {
-            return r;
-        }
+    if (auto r = calibrate_planned_tensor_list(options, ckpt, layout.dense_plan, *quant_backend,
+                                               src_scratch);
+        !r.ok()) {
+        return r;
     }
     if (layout.drafter_plan.has_value() && layout.drafter_plan->use_quant_backend) {
         if (drafter_ckpt == nullptr) {
             return Result<bool>::failure(
                 "internal error: missing drafter checkpoint during global_scale calibration");
         }
-        for (PlannedTensor& pt : layout.drafter_plan->tensors) {
-            if (!is_backend_codec(pt.desc.codec)) {
-                continue;
-            }
-            if (auto r = calibrate_single_planned_tensor(options, *drafter_ckpt, pt, *quant_backend,
-                                                         src_scratch);
-                !r.ok()) {
-                return r;
-            }
+        if (auto r = calibrate_planned_tensor_list(
+                options, *drafter_ckpt, layout.drafter_plan->tensors, *quant_backend, src_scratch);
+            !r.ok()) {
+            return r;
         }
     }
 
@@ -704,6 +708,10 @@ Result<bool> append_quantized_dense_plan(Result<PlannedTensor> pt, LayoutPlan& p
 
 Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path) {
     return read_regular_file<std::vector<std::byte>>(path);
+}
+
+Result<std::string> read_file_text(const std::filesystem::path& path) {
+    return read_regular_file<std::string>(path);
 }
 
 Result<nlohmann::json> read_json_file(const std::filesystem::path& path) {

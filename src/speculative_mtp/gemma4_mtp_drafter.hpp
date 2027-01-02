@@ -50,11 +50,13 @@ struct MtpTraceHooks {
 
 // Official Gemma 4 FROZEN_KV_MTP QAT drafter (0 B extra KV, dedicated VirtualArena).
 //
-// NeuralDraftRequest block table convention (matching AttnKvTableDeviceView):
-//   - d_swa_block_table points to the target's last SWA layer table (seq_id * max_swa_blocks + b),
-//     or a single-sequence table when request.seq_id == 0.
-//   - d_global_block_table points to the target's last Global layer table
-//     (seq_id * max_global_blocks + b), or a single-sequence table when request.seq_id == 0.
+// NeuralDraftRequest::kv block table convention (matching AttnKvTableDeviceView):
+//   - kv.d_swa_block_table points to the target's last SWA layer table
+//     (seq_id * kv.max_swa_blocks_per_seq + b), or a single-sequence table when request.seq_id ==
+//     0.
+//   - kv.d_global_block_table points to the target's last Global layer table
+//     (seq_id * kv.max_global_blocks_per_seq + b), or a single-sequence table when request.seq_id
+//     == 0.
 class Gemma4MtpDrafter final : public NeuralDrafter {
   public:
     [[nodiscard]] static Result<std::unique_ptr<Gemma4MtpDrafter>>

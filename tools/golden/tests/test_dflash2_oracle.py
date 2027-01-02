@@ -22,6 +22,7 @@ from warp_golden.dflash2_oracle import (
     DFLASH2_RING_SLACK,
     QWEN4_DFLASH2_MASK_TOKEN_ID,
     QWEN4_DFLASH2_TARGET_LAYER_IDS,
+    DFlash2ForwardOptions,
     _load_padded_shortlist_rows,
     _resolve_target_embed_and_lm_head,
     build_synthetic_dflash2_weights,
@@ -739,8 +740,7 @@ def test_real_mode_capture_records_masked_seed_and_temperature_meta(
             embed_bf16,
             ref_dequant,
             reader.get_tensor("inputs.row_ids_padded_i32"),
-            temperature=0.6,
-            seed=high_seed & 0x7FFFFFFF,
+            options=DFlash2ForwardOptions(temperature=0.6, seed=high_seed & 0x7FFFFFFF),
         )
         assert np.array_equal(ref_block.selected_tokens, reader.get_tensor("trace.selected_tokens_i32"))
         assert np.allclose(ref_block.head_topk_logits, reader.get_tensor("trace.head_topk_logits_f32"), atol=1e-5)

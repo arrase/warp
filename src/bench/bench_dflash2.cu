@@ -221,16 +221,17 @@ struct Dflash2TargetFixture {
     const Dflash2Config& cfg = weights.config();
     const auto& col_of = weights.vocab_table().col_of;
     std::vector<int32_t> unlisted;
-    unlisted.reserve(cfg.ctx_ring_rows);
-    for (uint32_t id = 0U; id < cfg.vocab_size && unlisted.size() < cfg.ctx_ring_rows; ++id) {
+    unlisted.reserve(cfg.shortlist.ctx_ring_rows);
+    for (uint32_t id = 0U; id < cfg.vocab_size && unlisted.size() < cfg.shortlist.ctx_ring_rows;
+         ++id) {
         if (col_of[id] < 0) {
             unlisted.push_back(static_cast<int32_t>(id));
         }
     }
-    if (unlisted.size() < cfg.ctx_ring_rows) {
+    if (unlisted.size() < cfg.shortlist.ctx_ring_rows) {
         throw BenchError(
             std::format("dflash2 vocab has only {} unlisted tokens (expected at least {})",
-                        unlisted.size(), cfg.ctx_ring_rows));
+                        unlisted.size(), cfg.shortlist.ctx_ring_rows));
     }
     return unlisted;
 }
@@ -260,11 +261,13 @@ void seed_drafter_state(DFlash2Drafter& drafter, std::span<const int32_t> unlist
 
     // Populate all 1,024 dynamic context rows so head_topk loads all 25,024 active rows
     // (24,000 base + 1,024 dynamic ctx + 64 tail sentinels, zero skipped CTAs).
-    const uint32_t inserted = weights->ctx_rows().note_prompt(unlisted_tokens, cfg.ctx_ring_rows);
-    if (inserted != cfg.ctx_ring_rows ||
-        weights->ctx_rows().active_ctx_count() != cfg.ctx_ring_rows) {
+    const uint32_t inserted =
+        weights->ctx_rows().note_prompt(unlisted_tokens, cfg.shortlist.ctx_ring_rows);
+    if (inserted != cfg.shortlist.ctx_ring_rows ||
+        weights->ctx_rows().active_ctx_count() != cfg.shortlist.ctx_ring_rows) {
         throw BenchError(std::format("expected {} active dflash2 ctx_rows, got {}",
-                                     cfg.ctx_ring_rows, weights->ctx_rows().active_ctx_count()));
+                                     cfg.shortlist.ctx_ring_rows,
+                                     weights->ctx_rows().active_ctx_count()));
     }
     warp_check(weights->sync_ctx_rows_async(stream), "DFlash2Weights::sync_ctx_rows_async");
     cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize(seed_drafter_state)");
@@ -281,7 +284,7 @@ void benchmark_pack_tap_case(const L1TimingEnv& timing, const DFlash2Weights& we
     const Dflash2Config& cfg = weights.config();
     const hc::LayerTapConfig& tap_cfg = weights.layer_tap_config();
     const size_t packed_elems = static_cast<size_t>(cfg.block_size) *
-                                static_cast<size_t>(cfg.num_target_layers) *
+                                static_cast<size_t>(cfg.taps.num_target_layers) *
                                 static_cast<size_t>(cfg.hidden_size);
     const ScopedDeviceMem d_packed(packed_elems * sizeof(__nv_bfloat16));
     const ScopedDeviceMem d_meta(sizeof(Dflash2GpuSlotMeta));
@@ -308,7 +311,7 @@ void benchmark_pack_tap_case(const L1TimingEnv& timing, const DFlash2Weights& we
             warp_check(speculative_dflash2::dflash2_pack_tap_slots_bf16(
                            weights.d_decode_tap_lane(),
                            static_cast<const Dflash2GpuSlotMeta*>(d_meta.ptr),
-                           static_cast<__nv_bfloat16*>(d_packed.ptr), cfg.num_target_layers,
+                           static_cast<__nv_bfloat16*>(d_packed.ptr), cfg.taps.num_target_layers,
                            tap_cfg.decode_lane_capacity, cfg.hidden_size, 1U, cfg.block_size,
                            timing.stream),
                        "dflash2_pack_tap_slots_bf16");
@@ -333,7 +336,7 @@ void benchmark_dyn_conv2_case(const L1TimingEnv& timing, const DFlash2Weights& w
     const auto& layers = weights.layers();
     const auto m = static_cast<size_t>(cfg.block_size);
     const auto h = static_cast<size_t>(cfg.hidden_size);
-    const auto dyn_n = 4U * static_cast<size_t>(cfg.hidden_size / cfg.conv_group_size);
+    const auto dyn_n = 4U * static_cast<size_t>(cfg.hidden_size / cfg.selector.conv_group_size);
 
     const ScopedDeviceMem d_xn(m * h * sizeof(__nv_bfloat16));
     const ScopedDeviceMem d_xn_next(m * h * sizeof(__nv_bfloat16));
@@ -379,15 +382,16 @@ void benchmark_dyn_conv2_case(const L1TimingEnv& timing, const DFlash2Weights& w
                        static_cast<const __nv_bfloat16*>(d_xn.ptr), base_w,
                        static_cast<const float*>(d_dyn.ptr),
                        static_cast<__nv_bfloat16*>(d_conv_in.ptr), 1U, cfg.block_size,
-                       cfg.hidden_size, cfg.conv_group_size, timing.stream),
+                       cfg.hidden_size, cfg.selector.conv_group_size, timing.stream),
                    "dflash2_dyn_conv2_pre_bf16");
-        warp_check(
-            speculative_dflash2::dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16(
-                static_cast<float*>(d_x_res.ptr), static_cast<const __nv_bfloat16*>(d_sub_out.ptr),
-                base_w, static_cast<const float*>(d_dyn.ptr), next_norm_w,
-                static_cast<__nv_bfloat16*>(d_xn_next.ptr), 1U, cfg.block_size, cfg.hidden_size,
-                cfg.conv_group_size, cfg.rms_norm_eps, skip_anchor, timing.stream),
-            "dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16");
+        warp_check(speculative_dflash2::dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16(
+                       static_cast<float*>(d_x_res.ptr),
+                       static_cast<const __nv_bfloat16*>(d_sub_out.ptr), base_w,
+                       static_cast<const float*>(d_dyn.ptr), next_norm_w,
+                       static_cast<__nv_bfloat16*>(d_xn_next.ptr), 1U, cfg.block_size,
+                       cfg.hidden_size, cfg.selector.conv_group_size, cfg.norm_rope.rms_norm_eps,
+                       skip_anchor, timing.stream),
+                   "dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16");
     };
 
     CaseTelemetry tel;
@@ -504,10 +508,11 @@ void benchmark_head_and_candidate_cases(const L1TimingEnv& timing, const DFlash2
     const Dflash2Config& cfg = weights.config();
     constexpr int32_t kCols = static_cast<int32_t>(kDflash2DraftTokens);
     const size_t x_elems = static_cast<size_t>(kCols) * static_cast<size_t>(cfg.hidden_size);
-    const size_t topk_elems = static_cast<size_t>(kCols) * static_cast<size_t>(cfg.selector_top_k);
+    const size_t topk_elems =
+        static_cast<size_t>(kCols) * static_cast<size_t>(cfg.selector.selector_top_k);
     const size_t head_scratch_bytes = speculative_dflash2::dflash2_head_topk_scratch_bytes(
-        static_cast<int32_t>(cfg.padded_head_rows), kCols,
-        static_cast<int32_t>(cfg.selector_top_k));
+        static_cast<int32_t>(cfg.shortlist.padded_head_rows), kCols,
+        static_cast<int32_t>(cfg.selector.selector_top_k));
 
     const ScopedDeviceMem d_x(x_elems * sizeof(__nv_bfloat16));
     const ScopedDeviceMem d_topk_ids(topk_elems * sizeof(int32_t));
@@ -521,11 +526,11 @@ void benchmark_head_and_candidate_cases(const L1TimingEnv& timing, const DFlash2
         .d_lm_head_fp8 = target_views.d_lm_head_fp8,
         .d_lm_head_scale_inv = target_views.d_lm_head_scale_inv,
         .d_row_ids = weights.d_row_ids(),
-        .padded_rows = static_cast<int32_t>(cfg.padded_head_rows),
+        .padded_rows = static_cast<int32_t>(cfg.shortlist.padded_head_rows),
         .cols = kCols,
         .hidden_size = static_cast<int32_t>(cfg.hidden_size),
         .vocab_size = static_cast<int32_t>(cfg.vocab_size),
-        .top_k = static_cast<int32_t>(cfg.selector_top_k),
+        .top_k = static_cast<int32_t>(cfg.selector.selector_top_k),
         .d_topk_ids_out = static_cast<int32_t*>(d_topk_ids.ptr),
         .d_topk_logits_out = static_cast<float*>(d_topk_logits.ptr),
         .d_scratch = d_head_scratch.ptr,
@@ -550,10 +555,11 @@ void benchmark_head_and_candidate_cases(const L1TimingEnv& timing, const DFlash2
                                           "lower_is_better", compute_stats(samples), tel);
         bc.pinned_ram_peak_mib = current_pinned_peak_mib();
         bc.extras.emplace("cols", static_cast<uint64_t>(kCols));
-        bc.extras.emplace("padded_head_rows", static_cast<uint64_t>(cfg.padded_head_rows));
+        bc.extras.emplace("padded_head_rows",
+                          static_cast<uint64_t>(cfg.shortlist.padded_head_rows));
         bc.extras.emplace("active_ctx_rows",
                           static_cast<uint64_t>(weights.ctx_rows().active_ctx_count()));
-        bc.extras.emplace("top_k", static_cast<uint64_t>(cfg.selector_top_k));
+        bc.extras.emplace("top_k", static_cast<uint64_t>(cfg.selector.selector_top_k));
         bc.extras.emplace("batch_size", uint64_t{1ULL});
         cases_out.push_back(std::move(bc));
     } else {
@@ -568,9 +574,10 @@ void benchmark_head_and_candidate_cases(const L1TimingEnv& timing, const DFlash2
         return;
     }
 
-    const size_t h_proj_elems = static_cast<size_t>(kCols) * static_cast<size_t>(cfg.selector_rank);
+    const size_t h_proj_elems =
+        static_cast<size_t>(kCols) * static_cast<size_t>(cfg.selector.selector_rank);
     const size_t pairs_bytes = speculative_dflash2::dflash2_selector_pairs_scratch_bytes(
-        1U, kDflash2DraftTokens, cfg.selector_top_k);
+        1U, kDflash2DraftTokens, cfg.selector.selector_top_k);
     const ScopedDeviceMem d_h_proj(h_proj_elems * sizeof(float));
     const ScopedDeviceMem d_pairs(pairs_bytes);
     const ScopedDeviceMem d_meta(sizeof(Dflash2GpuSlotMeta));
@@ -594,7 +601,7 @@ void benchmark_head_and_candidate_cases(const L1TimingEnv& timing, const DFlash2
                "cudaMemcpyAsync(candidate topk_ids D2H)");
     cuda_check(cudaStreamSynchronize(timing.stream), "cudaStreamSynchronize(candidate topk D2H)");
     size_t next_unlisted = 1U;
-    const auto top_k = static_cast<size_t>(cfg.selector_top_k);
+    const auto top_k = static_cast<size_t>(cfg.selector.selector_top_k);
     for (size_t p = 0U; p < static_cast<size_t>(kCols); ++p) {
         const size_t row_base = p * top_k;
         const auto row_begin = h_topk_ids.begin() + static_cast<std::ptrdiff_t>(row_base);
@@ -655,8 +662,8 @@ void benchmark_head_and_candidate_cases(const L1TimingEnv& timing, const DFlash2
         .temperature = 0.0F,
         .num_slots = 1U,
         .num_drafts = kDflash2DraftTokens,
-        .top_k = cfg.selector_top_k,
-        .selector_rank = cfg.selector_rank,
+        .top_k = cfg.selector.selector_top_k,
+        .selector_rank = cfg.selector.selector_rank,
         .vocab_size = cfg.vocab_size,
     };
 
@@ -676,8 +683,8 @@ void benchmark_head_and_candidate_cases(const L1TimingEnv& timing, const DFlash2
                                       "lower_is_better", compute_stats(samples), tel);
     bc.pinned_ram_peak_mib = current_pinned_peak_mib();
     bc.extras.emplace("batch_size", uint64_t{1ULL});
-    bc.extras.emplace("top_k", static_cast<uint64_t>(cfg.selector_top_k));
-    bc.extras.emplace("selector_rank", static_cast<uint64_t>(cfg.selector_rank));
+    bc.extras.emplace("top_k", static_cast<uint64_t>(cfg.selector.selector_top_k));
+    bc.extras.emplace("selector_rank", static_cast<uint64_t>(cfg.selector.selector_rank));
     cases_out.push_back(std::move(bc));
 }
 

@@ -2344,6 +2344,24 @@ def _collect_scenario_3_lengths(reports: list[dict[str, Any]]) -> list[int]:
     return lengths
 
 
+def _format_scenario_3_warm_cols(
+    cold: dict[str, Any],
+    warm: dict[str, Any] | None,
+) -> tuple[str, str, dict[str, Any]]:
+    if warm is None:
+        return "-", "-", cold
+    if warm.get("status") != "ok":
+        return _format_case_status(warm), "-", cold
+    warm_ttft = _fmt_num(warm.get("ttft_p50_ms"))
+    speedup = warm.get("warm_ttft_speedup")
+    speedup_col = (
+        f"{float(speedup):.2f}\u00d7"
+        if isinstance(speedup, (int, float))
+        else _fmt_ratio(cold.get("ttft_p50_ms"), warm.get("ttft_p50_ms"))
+    )
+    return warm_ttft, speedup_col, warm
+
+
 def _format_scenario_3_row(
     engine_name: str,
     prompt_len: int,
@@ -2356,26 +2374,14 @@ def _format_scenario_3_row(
         return "| " + " | ".join([engine_name, ctx_label, status_cell, "-", "-", "-", "-", "-", "-"]) + " |"
 
     cold_ttft = _fmt_num(cold.get("ttft_p50_ms"))
-    warm_ok = warm is not None and warm.get("status") == "ok"
-    if warm_ok and warm is not None:
-        warm_ttft = _fmt_num(warm.get("ttft_p50_ms"))
-        speedup = warm.get("warm_ttft_speedup")
-        speedup_col = (
-            f"{float(speedup):.2f}\u00d7"
-            if isinstance(speedup, (int, float))
-            else _fmt_ratio(cold.get("ttft_p50_ms"), warm.get("ttft_p50_ms"))
-        )
-    else:
-        warm_ttft = _format_case_status(warm) if warm is not None else "-"
-        speedup_col = "-"
-
-    active = warm if (warm_ok and warm is not None) else cold
+    warm_ttft, speedup_col, active = _format_scenario_3_warm_cols(cold, warm)
     itl50 = active.get("itl_p50_ms")
     itl95 = active.get("itl_p95_ms")
     itl_col = f"{float(itl50):.2f} / {float(itl95):.2f}" if itl50 is not None and itl95 is not None else "-"
     deep_tok_s = _fmt_num(active.get("tok_s_p50"))
-    vram_mib = max(float(cold.get("vram_peak_mib", 0.0)), float(warm.get("vram_peak_mib", 0.0)) if warm else 0.0)
-    ram_mib = max(float(cold.get("rss_peak_mib", 0.0)), float(warm.get("rss_peak_mib", 0.0)) if warm else 0.0)
+    warm_src = warm or {}
+    vram_mib = max(float(cold.get("vram_peak_mib", 0.0)), float(warm_src.get("vram_peak_mib", 0.0)))
+    ram_mib = max(float(cold.get("rss_peak_mib", 0.0)), float(warm_src.get("rss_peak_mib", 0.0)))
     cols = [
         engine_name,
         ctx_label,
@@ -2628,6 +2634,18 @@ def _render_scenario_sections(
     return lines
 
 
+def _format_engine_summary_row(report: dict[str, Any]) -> str:
+    sha_short = str(report.get("parity", {}).get("sha256", ""))[:12] or "-"
+    rss_val = report.get("rss_peak_mib")
+    rss_col = f"{float(rss_val):.1f}" if isinstance(rss_val, (int, float)) else "-"
+    return (
+        f"| {report['name']} | {report['model']} | {report['quant_label'] or '-'} | "
+        f"{report['version']} | {report['vram_peak_mib']:.1f} | {rss_col} | "
+        f"{_fmt_quality(report.get('quality'))} | "
+        f"{'YES' if report['throttled'] else 'no'} | `{sha_short}` |"
+    )
+
+
 def render_comparison_markdown(
     reports: list[dict[str, Any]],
     *,
@@ -2647,16 +2665,7 @@ def render_comparison_markdown(
         ),
         "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | :---: | :--- |",
     ]
-    for report in reports:
-        sha_short = str(report.get("parity", {}).get("sha256", ""))[:12] or "-"
-        rss_val = report.get("rss_peak_mib")
-        rss_col = f"{float(rss_val):.1f}" if isinstance(rss_val, (int, float)) else "-"
-        lines.append(
-            f"| {report['name']} | {report['model']} | {report['quant_label'] or '-'} | "
-            f"{report['version']} | {report['vram_peak_mib']:.1f} | {rss_col} | "
-            f"{_fmt_quality(report.get('quality'))} | "
-            f"{'YES' if report['throttled'] else 'no'} | `{sha_short}` |"
-        )
+    lines.extend(_format_engine_summary_row(report) for report in reports)
     lines.append("")
 
     case_ids = _collect_case_ids(reports)

@@ -235,11 +235,10 @@ validate_sparse_topk_verify_inputs(const SparseTopKVerifyParams& params) noexcep
         }
     }
 
-    const size_t expected_sparse = draft_len * max_k_u;
-    const bool sparse_sizes_match = params.draft_topk_ids.size() == expected_sparse &&
-                                    params.draft_topk_probs.size() == expected_sparse;
-    const bool sparse_both_empty = params.draft_topk_ids.empty() && params.draft_topk_probs.empty();
-    if (any_sparse_row ? !sparse_sizes_match : !(sparse_sizes_match || sparse_both_empty)) {
+    if (const size_t expected_sparse = draft_len * max_k_u;
+        (params.draft_topk_ids.size() != expected_sparse ||
+         params.draft_topk_probs.size() != expected_sparse) &&
+        (any_sparse_row || !params.draft_topk_ids.empty() || !params.draft_topk_probs.empty())) {
         return false;
     }
 
@@ -682,13 +681,14 @@ VerifyDecision verify_stochastic_sparse_topk_prefix(const SparseTopKVerifyParams
         philox_uniform_pair_f32(params.seed, params.step_idx + static_cast<uint64_t>(j),
                                 kSpecVerifyPhiloxSalt, u_acc, u_res);
         if (static_cast<double>(u_acc) >= accept_prob) {
-            const int32_t recovery =
-                use_point_mass
-                    ? sample_residual_point_mass(p_row, draft_id, u_res)
-                    : sample_residual_sparse_topk(
-                          p_row, std::span<const SparseProbEntry>(sparse_buf.data(), entry_count),
-                          u_res);
-            if (recovery >= 0) {
+            if (const int32_t recovery =
+                    use_point_mass
+                        ? sample_residual_point_mass(p_row, draft_id, u_res)
+                        : sample_residual_sparse_topk(
+                              p_row,
+                              std::span<const SparseProbEntry>(sparse_buf.data(), entry_count),
+                              u_res);
+                recovery >= 0) {
                 finalize_decision(params.draft_tokens, static_cast<int>(j), recovery, out);
             }
             return out;

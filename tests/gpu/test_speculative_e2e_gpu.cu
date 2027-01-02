@@ -436,8 +436,8 @@ class SyntheticGpuNeuralDrafter final : public speculative::NeuralDrafter {
         if (request.draft_len <= 0 || request.draft_len > speculative::kMaxSpecDraftTokens ||
             request.d_target_x_norm == nullptr || request.kv_len_before <= 0 ||
             request.anchor_position != request.kv_len_before || request.anchor_token_id < 0 ||
-            request.anchor_token_id >= vocab_size_ || request.d_swa_block_table == nullptr ||
-            request.d_global_block_table == nullptr) {
+            request.anchor_token_id >= vocab_size_ || request.kv.d_swa_block_table == nullptr ||
+            request.kv.d_global_block_table == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
 

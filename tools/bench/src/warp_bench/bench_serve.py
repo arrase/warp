@@ -2881,6 +2881,50 @@ def format_bench_result_json(doc: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_DECODE_OVERHEAD_SUFFIXES: tuple[str, ...] = (
+    "tg128_b1_tok_s",
+    "tg128_b2_tok_s",
+    "tg128_b4_tok_s",
+    "qwen4_tg_b1_tok_s",
+    "qwen4_tg_b1_dflash2_tok_s",
+)
+
+
+def _is_co_loaded_reduced_moe(suffix: str, l2_case: dict[str, Any], l3_case: dict[str, Any]) -> bool:
+    if suffix != "qwen4_tg_b1_dflash2_tok_s":
+        return False
+    l2_ex = l2_case.get("extras")
+    l3_ex = l3_case.get("extras")
+    if not isinstance(l2_ex, dict) or not isinstance(l3_ex, dict):
+        return False
+    l2_hot = l2_ex.get("moe_hot_experts")
+    l3_hot = l3_ex.get("moe_hot_experts")
+    return isinstance(l2_hot, (int, float)) and isinstance(l3_hot, (int, float)) and l3_hot < l2_hot
+
+
+def _evaluate_decode_overhead(
+    l3_id: str,
+    suffix: str,
+    l2_case: dict[str, Any],
+    l3_case: dict[str, Any],
+) -> tuple[str, str, str, str | None]:
+    l2_p50 = float(l2_case["p50"])
+    l3_p50 = float(l3_case["p50"])
+    unit = str(l3_case["unit"])
+    pct_change = ((l3_p50 - l2_p50) / max(l2_p50, _MIN_OVERHEAD_BASE)) * 100.0
+    delta_str = f"{pct_change:+.2f}%"
+    if _is_co_loaded_reduced_moe(suffix, l2_case, l3_case):
+        return delta_str, "INFO (co-loaded VA_MoE)", "INFO", None
+    gate = f"> -{L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}%"
+    if -pct_change >= L3_DECODE_OVERHEAD_LIMIT_PCT:
+        violation = (
+            f"{l3_id}: decode overhead {-pct_change:.2f}% >= {L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}% "
+            f"(L2={l2_p50:.2f}, L3={l3_p50:.2f} {unit})"
+        )
+        return delta_str, gate, "FAIL", violation
+    return delta_str, gate, "PASS", None
+
+
 def _evaluate_overhead_row(
     l3_id: str,
     suffix: str,
@@ -2895,40 +2939,8 @@ def _evaluate_overhead_row(
     status = "INFO"
     violation: str | None = None
 
-    if suffix in (
-        "tg128_b1_tok_s",
-        "tg128_b2_tok_s",
-        "tg128_b4_tok_s",
-        "qwen4_tg_b1_tok_s",
-        "qwen4_tg_b1_dflash2_tok_s",
-    ):
-        pct_change = ((l3_p50 - l2_p50) / max(l2_p50, _MIN_OVERHEAD_BASE)) * 100.0
-        delta_str = f"{pct_change:+.2f}%"
-        raw_l2_ex = l2_case.get("extras")
-        raw_l3_ex = l3_case.get("extras")
-        l2_ex: dict[str, Any] = raw_l2_ex if isinstance(raw_l2_ex, dict) else {}
-        l3_ex: dict[str, Any] = raw_l3_ex if isinstance(raw_l3_ex, dict) else {}
-        l2_hot = l2_ex.get("moe_hot_experts")
-        l3_hot = l3_ex.get("moe_hot_experts")
-        co_loaded_reduced_moe = (
-            suffix == "qwen4_tg_b1_dflash2_tok_s"
-            and isinstance(l2_hot, (int, float))
-            and isinstance(l3_hot, (int, float))
-            and l3_hot < l2_hot
-        )
-        if co_loaded_reduced_moe:
-            gate = "INFO (co-loaded VA_MoE)"
-            status = "INFO"
-        else:
-            gate = f"> -{L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}%"
-            if -pct_change >= L3_DECODE_OVERHEAD_LIMIT_PCT:
-                status = "FAIL"
-                violation = (
-                    f"{l3_id}: decode overhead {-pct_change:.2f}% >= {L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}% "
-                    f"(L2={l2_p50:.2f}, L3={l3_p50:.2f} {unit})"
-                )
-            else:
-                status = "PASS"
+    if suffix in _DECODE_OVERHEAD_SUFFIXES:
+        delta_str, gate, status, violation = _evaluate_decode_overhead(l3_id, suffix, l2_case, l3_case)
     elif suffix == "pp512_ttft_ms":
         diff_ms = l3_p50 - l2_p50
         delta_str = f"{diff_ms:+.3f} ms"
@@ -4235,23 +4247,28 @@ async def _run_qwen4_ttft_case(ctx: _RunContext) -> list[dict[str, Any]]:
     ]
 
 
-async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
+@dataclass(frozen=True)
+class _Qwen4DecodePassResult:
+    tok_s_stats: BenchStats
+    itl_samples: list[float]
+    prompt_tokens_observed: int
+    poll: PollSummary
+    ram_poll: HostRamPollSummary
+    prom_after_text: str
+    pinned_mib: float
+    extras: dict[str, int | float]
+    p16_delta: Phase16CaseMetrics
+
+
+async def _run_qwen4_decode_passes(
+    ctx: _RunContext,
+    run_once: Callable[[], Awaitable[StreamMetrics]],
+) -> _Qwen4DecodePassResult:
     await ctx.client.prewarm(1)
-    gen_tokens = ctx.max_tokens
-
-    async def run_once() -> StreamMetrics:
-        payload = _base_chat_payload(
-            ctx,
-            [{"role": "user", "content": make_decode_prompt(nonce=ctx.next_nonce(), slot=0)}],
-            max_tokens=gen_tokens,
-        )
-        return await ctx.client.stream_chat_completion(payload)
-
     for _ in range(ctx.warmup):
         await run_once()
 
     prom_before_text = await scrape_prometheus_text(ctx.client)
-
     tok_s_samples: list[float] = []
     itl_samples: list[float] = []
     prompt_tokens_observed = 128
@@ -4271,42 +4288,73 @@ async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
     prom_after_text, pinned_mib, extras, p16_delta = await _collect_qwen4_case_extras(
         ctx, prom_before_text, poll, ram_poll
     )
-    tok_s_stats = compute_stats(tok_s_samples)
+    return _Qwen4DecodePassResult(
+        tok_s_stats=compute_stats(tok_s_samples),
+        itl_samples=itl_samples,
+        prompt_tokens_observed=prompt_tokens_observed,
+        poll=poll,
+        ram_poll=ram_poll,
+        prom_after_text=prom_after_text,
+        pinned_mib=pinned_mib,
+        extras=extras,
+        p16_delta=p16_delta,
+    )
+
+
+def _build_qwen4_decode_case(
+    ctx: _RunContext,
+    case_id: str,
+    l2_case_id: str,
+    gen_tokens: int,
+    res: _Qwen4DecodePassResult,
+) -> dict[str, Any]:
+    tau = res.p16_delta.tokens_per_verify_step
     mbu_tok_s = (
-        tok_s_stats.p50 / p16_delta.tokens_per_verify_step
-        if p16_delta.spec_verify_steps > 0
-        and p16_delta.tokens_per_verify_step is not None
-        and p16_delta.tokens_per_verify_step > 1.0
-        else tok_s_stats.p50
+        res.tok_s_stats.p50 / tau
+        if res.p16_delta.spec_verify_steps > 0 and tau is not None and tau > 1.0
+        else res.tok_s_stats.p50
     )
     mbu_pct = _resolve_case_mbu(
         ctx,
         _MbuQuery(
-            l2_case_id="l2_tg512_b1_tok_s",
+            l2_case_id=l2_case_id,
             tok_s_p50=mbu_tok_s,
             batch_size=1,
-            prompt_tokens=prompt_tokens_observed,
+            prompt_tokens=res.prompt_tokens_observed,
             gen_tokens=gen_tokens,
         ),
-        prom_after_text,
+        res.prom_after_text,
     )
-    if itl_samples:
-        extras["itl_p50_ms"] = compute_stats(itl_samples).p50
-    return [
-        _make_l3_case(
-            case_id="l3_qwen4_tg_b1_tok_s",
-            metric="decode_throughput",
-            unit=_UNIT_TOK_S,
-            direction="higher_is_better",
-            stats=tok_s_stats,
-            poll=poll,
-            nvml_available=ctx.monitor.available,
-            pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=ram_poll.rss_peak_mib,
-            mbu_pct=mbu_pct,
-            extras=extras,
+    return _make_l3_case(
+        case_id=case_id,
+        metric="decode_throughput",
+        unit=_UNIT_TOK_S,
+        direction="higher_is_better",
+        stats=res.tok_s_stats,
+        poll=res.poll,
+        nvml_available=ctx.monitor.available,
+        pinned_ram_peak_mib=res.pinned_mib,
+        rss_peak_mib=res.ram_poll.rss_peak_mib,
+        mbu_pct=mbu_pct,
+        extras=res.extras,
+    )
+
+
+async def _run_qwen4_tg_b1_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    gen_tokens = ctx.max_tokens
+
+    async def run_once() -> StreamMetrics:
+        payload = _base_chat_payload(
+            ctx,
+            [{"role": "user", "content": make_decode_prompt(nonce=ctx.next_nonce(), slot=0)}],
+            max_tokens=gen_tokens,
         )
-    ]
+        return await ctx.client.stream_chat_completion(payload)
+
+    res = await _run_qwen4_decode_passes(ctx, run_once)
+    if res.itl_samples:
+        res.extras["itl_p50_ms"] = compute_stats(res.itl_samples).p50
+    return [_build_qwen4_decode_case(ctx, "l3_qwen4_tg_b1_tok_s", "l2_tg512_b1_tok_s", gen_tokens, res)]
 
 
 async def _run_qwen4_prefix_cached_case(ctx: _RunContext) -> list[dict[str, Any]]:
@@ -4690,76 +4738,24 @@ def _build_qwen4_dflash2_code_payload(ctx: _RunContext, *, max_tokens: int) -> d
 
 
 async def _run_qwen4_tg_b1_dflash2_case(ctx: _RunContext) -> list[dict[str, Any]]:
-    await ctx.client.prewarm(1)
     gen_tokens = _SPEC_GEN_TOKENS if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
 
     async def run_once() -> StreamMetrics:
         return await ctx.client.stream_chat_completion(_build_qwen4_dflash2_code_payload(ctx, max_tokens=gen_tokens))
 
-    for _ in range(ctx.warmup):
-        await run_once()
-
-    prom_before_text = await scrape_prometheus_text(ctx.client)
-    tok_s_samples: list[float] = []
-    itl_samples: list[float] = []
-    prompt_tokens_observed = 128
-    with (
-        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
-        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
-    ):
-        for _ in range(ctx.passes):
-            metrics = await run_once()
-            tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
-            if metrics.prompt_tokens > 0:
-                prompt_tokens_observed = metrics.prompt_tokens
-            itl_samples.extend(metrics.itl_ms_list)
-        poll = poller.stop()
-        ram_poll = ram_poller.stop()
-
-    prom_after_text, pinned_mib, extras, p16_delta = await _collect_qwen4_case_extras(
-        ctx, prom_before_text, poll, ram_poll
-    )
-    _require_dflash2_spec_activity("tg_b1_dflash2", p16_delta)
-    _add_dflash2_spec_aliases(extras)
-    tok_s_stats = compute_stats(tok_s_samples)
-    ctx.qwen4_tg_b1_dflash2_tok_s_p50 = tok_s_stats.p50
-    mbu_tok_s = (
-        tok_s_stats.p50 / p16_delta.tokens_per_verify_step
-        if p16_delta.tokens_per_verify_step is not None and p16_delta.tokens_per_verify_step > 1.0
-        else tok_s_stats.p50
-    )
-    mbu_pct = _resolve_case_mbu(
-        ctx,
-        _MbuQuery(
-            l2_case_id="l2_tg256_b1_code_dflash2_tok_s",
-            tok_s_p50=mbu_tok_s,
-            batch_size=1,
-            prompt_tokens=prompt_tokens_observed,
-            gen_tokens=gen_tokens,
-        ),
-        prom_after_text,
-    )
-    if itl_samples:
-        itl_stats = compute_stats(itl_samples)
-        extras["itl_p50_ms"] = itl_stats.p50
-        extras["itl_p95_ms"] = itl_stats.p95
+    res = await _run_qwen4_decode_passes(ctx, run_once)
+    _require_dflash2_spec_activity("tg_b1_dflash2", res.p16_delta)
+    _add_dflash2_spec_aliases(res.extras)
+    ctx.qwen4_tg_b1_dflash2_tok_s_p50 = res.tok_s_stats.p50
+    if res.itl_samples:
+        itl_stats = compute_stats(res.itl_samples)
+        res.extras["itl_p50_ms"] = itl_stats.p50
+        res.extras["itl_p95_ms"] = itl_stats.p95
     l2_off_p50 = _lookup_l2_baseline_p50(ctx.l2_baseline, _QWEN4_L2_OFF_BASELINE_IDS)
     if l2_off_p50 is not None:
-        extras["speedup_vs_l2_off"] = tok_s_stats.p50 / l2_off_p50
+        res.extras["speedup_vs_l2_off"] = res.tok_s_stats.p50 / l2_off_p50
     return [
-        _make_l3_case(
-            case_id="l3_qwen4_tg_b1_dflash2_tok_s",
-            metric="decode_throughput",
-            unit=_UNIT_TOK_S,
-            direction="higher_is_better",
-            stats=tok_s_stats,
-            poll=poll,
-            nvml_available=ctx.monitor.available,
-            pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=ram_poll.rss_peak_mib,
-            mbu_pct=mbu_pct,
-            extras=extras,
-        )
+        _build_qwen4_decode_case(ctx, "l3_qwen4_tg_b1_dflash2_tok_s", "l2_tg256_b1_code_dflash2_tok_s", gen_tokens, res)
     ]
 
 

@@ -66,6 +66,7 @@ DFLASH2_CONV_DIRECTIONS = 4
 
 _QWEN4_LM_HEAD_TENSOR = "lm_head.weight"
 _ALT_EMBED_TENSOR = "model.embed_tokens.weight"
+_FC_WEIGHT_TENSOR = "fc.weight"
 _E4M3_LUT_F64 = e4m3_lut_f64()
 
 _NDIM_1 = 1
@@ -184,6 +185,19 @@ class CandidatePathResult:
 
 
 @dataclass(frozen=True, slots=True)
+class DFlash2ForwardOptions:
+    """Optional sampling and pre-populated KV ring state for dflash2_forward_block_ref."""
+
+    temperature: float = 0.0
+    seed: int = 0
+    k_ring: np.ndarray | None = None
+    v_ring: np.ndarray | None = None
+
+
+_DEFAULT_DFLASH2_FORWARD_OPTIONS = DFlash2ForwardOptions()
+
+
+@dataclass(frozen=True, slots=True)
 class DFlash2ForwardBlockResult:
     """Bisectable per-stage outputs of one full DFlash 2 commit + draft block."""
 
@@ -271,7 +285,11 @@ def _validate_dflash_subconfig_flags(raw: dict[str, Any], dc: dict[str, Any], nu
     if dc.get("attention_mode", "gqa") != "gqa":
         raise GoldenError(f"{CONFIG_FILENAME} dflash_config.attention_mode must be 'gqa'")
     out_mult = dc.get("output_multiplier", 1.0)
-    if isinstance(out_mult, bool) or not isinstance(out_mult, (int, float)) or float(out_mult) != 1.0:
+    if (
+        isinstance(out_mult, bool)
+        or not isinstance(out_mult, (int, float))
+        or not math.isclose(float(out_mult), 1.0, rel_tol=0.0, abs_tol=1e-9)
+    ):
         raise GoldenError(f"{CONFIG_FILENAME} dflash_config.output_multiplier must be 1.0, got {out_mult!r}")
     for opt_key in ("final_logit_softcapping", "projector_type", "attention_value_scale"):
         if dc.get(opt_key) is not None:
@@ -435,7 +453,7 @@ def expected_dflash2_tensor_shapes(cfg: DFlash2Config) -> dict[str, tuple[int, .
     vocab = cfg.vocab_size
 
     shapes: dict[str, tuple[int, ...]] = {
-        "fc.weight": (h, len(cfg.target_layer_ids) * h),
+        _FC_WEIGHT_TENSOR: (h, len(cfg.target_layer_ids) * h),
         "hidden_norm.weight": (h,),
         "norm.weight": (h,),
         "candidate_selector.hidden_projection.weight": (rank, h),
@@ -530,7 +548,7 @@ def load_dflash2_weights(model_dir: Path, cfg: DFlash2Config) -> DFlash2Weights:
             )
         )
     return DFlash2Weights(
-        fc_w=raw["fc.weight"],
+        fc_w=raw[_FC_WEIGHT_TENSOR],
         hidden_norm_w=raw["hidden_norm.weight"],
         norm_w=raw["norm.weight"],
         selector_hidden_proj_w=raw["candidate_selector.hidden_projection.weight"],
@@ -719,7 +737,7 @@ def pack_tap_commit_ref(  # noqa: PLR0913
         raise GoldenError(f"positions must be non-negative int array of shape [{seq_len}]")
 
     packed = np.ascontiguousarray(np.transpose(taps_f64, (1, 0, 2)).reshape(seq_len, num_taps * cfg.hidden_size))
-    fc_w = to_f64_finite(weights.fc_w, "fc.weight")
+    fc_w = to_f64_finite(weights.fc_w, _FC_WEIGHT_TENSOR)
     ctx_hidden = rmsnorm_ref(packed @ fc_w.T, weights.hidden_norm_w, cfg.rms_norm_eps)
 
     cap = cfg.kv_ring_capacity
@@ -808,6 +826,28 @@ def quantize_lm_head_fp8_dequant_ref(lm_head_bf16: np.ndarray) -> tuple[np.ndarr
     return codes_u8, float(scale_inv), dequant_f64
 
 
+def _resolve_valid_shortlist_ids(
+    row_ids_padded: np.ndarray | None,
+    vocab_size: int,
+    top_k: int,
+) -> np.ndarray:
+    if row_ids_padded is None:
+        if vocab_size < top_k:
+            raise GoldenError(f"shortlist has only {vocab_size} valid IDs, need at least top_k={top_k}")
+        return np.arange(vocab_size, dtype=np.int32)
+    raw_ids = np.asarray(row_ids_padded, dtype=np.int64)
+    if raw_ids.ndim != _NDIM_1 or raw_ids.size == 0:
+        raise GoldenError(f"row_ids_padded must be a non-empty 1D array, got {list(raw_ids.shape)}")
+    if bool((raw_ids < -1).any()) or bool((raw_ids >= vocab_size).any()):
+        raise GoldenError(f"row_ids_padded contains out-of-range ID outside {{-1}} U [0, {vocab_size})")
+    valid_ids = raw_ids[raw_ids >= 0].astype(np.int32)
+    if valid_ids.size != int(np.unique(valid_ids).size):
+        raise GoldenError("row_ids_padded contains duplicate valid token IDs")
+    if valid_ids.size < top_k:
+        raise GoldenError(f"shortlist has only {valid_ids.size} valid IDs, need at least top_k={top_k}")
+    return valid_ids
+
+
 def head_topk_shortlist_fp8_ref(
     norm_rows_1_to_7: np.ndarray,
     lm_head_fp8_dequant: np.ndarray,
@@ -824,22 +864,7 @@ def head_topk_shortlist_fp8_ref(
         raise GoldenError(
             f"lm_head_fp8_dequant shape {list(lm_head_fp8_dequant.shape)} incompatible with H={x_f64.shape[1]}"
         )
-    vocab_size = int(lm_head_fp8_dequant.shape[0])
-
-    if row_ids_padded is None:
-        valid_ids = np.arange(vocab_size, dtype=np.int32)
-    else:
-        raw_ids = np.asarray(row_ids_padded, dtype=np.int64)
-        if raw_ids.ndim != _NDIM_1 or raw_ids.size == 0:
-            raise GoldenError(f"row_ids_padded must be a non-empty 1D array, got {list(raw_ids.shape)}")
-        if bool((raw_ids < -1).any()) or bool((raw_ids >= vocab_size).any()):
-            raise GoldenError(f"row_ids_padded contains out-of-range ID outside {{-1}} U [0, {vocab_size})")
-        valid_ids = raw_ids[raw_ids >= 0].astype(np.int32)
-        if valid_ids.size != int(np.unique(valid_ids).size):
-            raise GoldenError("row_ids_padded contains duplicate valid token IDs")
-
-    if valid_ids.size < top_k:
-        raise GoldenError(f"shortlist has only {valid_ids.size} valid IDs, need at least top_k={top_k}")
+    valid_ids = _resolve_valid_shortlist_ids(row_ids_padded, int(lm_head_fp8_dequant.shape[0]), top_k)
 
     # Slice before FP64 conversion so full 248,320-vocab checkpoints only materialize shortlisted rows.
     w_sub = to_f64_finite(lm_head_fp8_dequant[valid_ids], "lm_head_fp8_dequant[valid_ids]")
@@ -906,7 +931,7 @@ def _select_candidate_from_scores(
     conf = 1.0 / z1 if z1 > 0.0 else 0.0
 
     q_probs = np.zeros(row_ids.shape[0], dtype=np.float64)
-    if temperature == 0.0:
+    if temperature <= 0.0:
         q_probs[best_k] = 1.0
         return best_k, q_probs, conf
 
@@ -927,6 +952,25 @@ def _select_candidate_from_scores(
             pick = k
             break
     return pick, q_probs, conf
+
+
+def _score_candidate_row(
+    row_ids: np.ndarray,
+    row_logits: np.ndarray,
+    ph: np.ndarray,
+    succ_cb: np.ndarray,
+    vocab_size: int,
+) -> np.ndarray:
+    scores = np.full((row_ids.shape[0],), -np.inf, dtype=np.float64)
+    for k in range(row_ids.shape[0]):
+        cand = int(row_ids[k])
+        if cand < 0:
+            continue
+        if cand >= vocab_size:
+            raise GoldenError(f"candidate token {cand} out of [0, {vocab_size})")
+        succ_row = to_f64_finite(succ_cb[cand], "succ_cb[cand]")
+        scores[k] = float(row_logits[k]) + float(np.dot(ph, succ_row))
+    return scores
 
 
 def candidate_path_ref(  # noqa: PLR0913, PLR0917
@@ -968,16 +1012,7 @@ def candidate_path_ref(  # noqa: PLR0913, PLR0917
     for p in range(num_drafts):
         pred_row = to_f64_finite(pred_cb[prev], "pred_cb[prev]")
         ph = pred_row * h_f64[p]
-        scores = np.full((top_k,), -np.inf, dtype=np.float64)
-        for k in range(top_k):
-            cand = int(ids_i32[p, k])
-            if cand < 0:
-                continue
-            if cand >= vocab_size:
-                raise GoldenError(f"candidate token {cand} out of [0, {vocab_size})")
-            succ_row = to_f64_finite(succ_cb[cand], "succ_cb[cand]")
-            scores[k] = float(logits_f64[p, k]) + float(np.dot(ph, succ_row))
-
+        scores = _score_candidate_row(ids_i32[p], logits_f64[p], ph, succ_cb, vocab_size)
         pick, q_probs, conf = _select_candidate_from_scores(ids_i32[p], scores, float(temperature), seed, pos0 + p)
         selected_scores[p] = scores
         selected_q_probs[p] = q_probs
@@ -1060,13 +1095,12 @@ def dflash2_forward_block_ref(  # noqa: PLR0913, PLR0917
     lm_head_fp8_dequant: np.ndarray,
     row_ids_padded: np.ndarray | None = None,
     *,
-    temperature: float = 0.0,
-    seed: int = 0,
-    k_ring: np.ndarray | None = None,
-    v_ring: np.ndarray | None = None,
+    options: DFlash2ForwardOptions = _DEFAULT_DFLASH2_FORWARD_OPTIONS,
 ) -> DFlash2ForwardBlockResult:
     """Run full DFlash 2 commit + draft block [anchor, mask x (B-1)] returning bisectable stage tensors."""
-    commit_res = pack_tap_commit_ref(commit_taps, weights, commit_positions, cfg, k_ring=k_ring, v_ring=v_ring)
+    commit_res = pack_tap_commit_ref(
+        commit_taps, weights, commit_positions, cfg, k_ring=options.k_ring, v_ring=options.v_ring
+    )
     k_ring_cur = commit_res.k_ring.copy()
     v_ring_cur = commit_res.v_ring.copy()
 
@@ -1119,8 +1153,8 @@ def dflash2_forward_block_ref(  # noqa: PLR0913, PLR0917
         weights.selector_pred_cb,
         weights.selector_succ_cb,
         anchor_id,
-        temperature=temperature,
-        seed=seed,
+        temperature=options.temperature,
+        seed=options.seed,
         pos0=pos0,
     )
 
@@ -1254,8 +1288,7 @@ def _capture_synthetic_dflash2_tensors(seed: int, temperature: float) -> dict[st
         embed_tokens,
         lm_head_dequant,
         row_ids_padded,
-        temperature=0.0,
-        seed=philox_seed,
+        options=DFlash2ForwardOptions(temperature=0.0, seed=philox_seed),
     )
     stoch_temp = float(temperature) if temperature > 0.0 else 0.8
     stoch_res = dflash2_forward_block_ref(
@@ -1269,8 +1302,7 @@ def _capture_synthetic_dflash2_tensors(seed: int, temperature: float) -> dict[st
         embed_tokens,
         lm_head_dequant,
         row_ids_padded,
-        temperature=stoch_temp,
-        seed=philox_seed,
+        options=DFlash2ForwardOptions(temperature=stoch_temp, seed=philox_seed),
     )
 
     tensors: dict[str, np.ndarray] = {

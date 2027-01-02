@@ -90,6 +90,85 @@ nlohmann::json make_valid_qwen4_dflash2_meta_json() {
     };
 }
 
+struct CtxRowsStressState {
+    Dflash2CtxRows* ctx = nullptr;
+    uint32_t vocab_size = 0U;
+    uint32_t shortlist = 0U;
+    uint32_t padded = 0U;
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> stages_completed{0ULL};
+    std::atomic<uint64_t> mutation_violations{0ULL};
+};
+
+// Writer thread loop exercising prompt scans, token appends, row builds, and resets under load.
+void run_ctx_rows_writer_loop(CtxRowsStressState& state, int tid, int iters) {
+    std::vector<int32_t> prompt(96U);
+    std::vector row_buf(state.padded, int32_t{0});
+    uint64_t prev_gen = 0ULL;
+    for (int iter = 0; iter < iters; ++iter) {
+        for (size_t k = 0U; k < prompt.size(); ++k) {
+            const uint32_t mixed = (static_cast<uint32_t>(tid) * 997U) +
+                                   (static_cast<uint32_t>(iter) * 131U) +
+                                   (static_cast<uint32_t>(k) * 17U);
+            const uint32_t raw = state.shortlist + (mixed % (state.vocab_size - state.shortlist));
+            prompt[k] = static_cast<int32_t>(raw);
+        }
+        state.ctx->note_prompt(prompt, 64U);
+        state.ctx->note_token(static_cast<int32_t>(state.shortlist + ((iter * 31 + tid) % 4096)));
+
+        const uint64_t cur_gen = state.ctx->generation();
+        if (cur_gen < prev_gen) {
+            state.mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        prev_gen = cur_gen;
+
+        if ((iter % 25) == 0 && state.ctx->build_padded_row_ids(row_buf) != WARP_OK) {
+            state.mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        if (tid == 0 && (iter % 50) == 49) {
+            state.ctx->reset();
+        }
+    }
+}
+
+// Stager thread loop asserting lock-free staging snapshots stay immutable while in flight.
+void run_ctx_rows_stager_loop(CtxRowsStressState& state) {
+    uint64_t last_committed = 0ULL;
+    uint64_t iter = 0ULL;
+    while (!state.stop.load(std::memory_order_acquire) ||
+           state.ctx->generation() != state.ctx->committed_generation()) {
+        const std::optional<uint64_t> gen = state.ctx->try_begin_stage();
+        if (!gen.has_value()) {
+            std::this_thread::yield();
+            continue;
+        }
+        const std::span<const int32_t> view = state.ctx->staged_ctx_rows();
+        const std::vector<int32_t> first_copy(view.begin(), view.end());
+        for (const int32_t id : first_copy) {
+            if (id != -1 && (id < static_cast<int32_t>(state.shortlist) ||
+                             static_cast<uint32_t>(id) >= state.vocab_size)) {
+                state.mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }
+        std::this_thread::yield();
+        if (!std::ranges::equal(first_copy, view)) {
+            state.mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+
+        const bool abort_turn = (iter % 7ULL) == 0ULL;
+        if (const warp_status_t st =
+                abort_turn ? state.ctx->abort_stage(*gen) : state.ctx->complete_stage(*gen);
+            st != WARP_OK || (!abort_turn && *gen < last_committed)) {
+            state.mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        if (!abort_turn) {
+            last_committed = *gen;
+            state.stages_completed.fetch_add(1ULL, std::memory_order_relaxed);
+        }
+        ++iter;
+    }
+}
+
 TEST(Dflash2HostTest, GpuSlotMetaPodInvariants) {
     static_assert(std::is_trivially_copyable_v<Dflash2GpuSlotMeta>);
     static_assert(alignof(Dflash2GpuSlotMeta) == 16U);
@@ -107,6 +186,7 @@ TEST(Dflash2HostTest, GpuSlotMetaPodInvariants) {
 }
 
 TEST(Dflash2HostTest, ValidateConfigValidAndNegativeControls) {
+    // Baseline default config and alternative FP8/non-causal/fused-QKV config both validate.
     const Dflash2Config base{};
     EXPECT_EQ(validate_dflash2_config(base), WARP_OK);
 
@@ -116,126 +196,60 @@ TEST(Dflash2HostTest, ValidateConfigValidAndNegativeControls) {
         alt.body_codec = Dflash2BodyCodec::Fp8;
         alt.fused_qkv = true;
         alt.fused_gate_up = false;
-        alt.conv_group_size = 32U;
-        alt.vram_body_bytes = 166899712ULL;
-        alt.pinned_codebook_bytes = 254279680ULL;
+        alt.selector.conv_group_size = 32U;
+        alt.artifact.vram_body_bytes = 166899712ULL;
+        alt.artifact.pinned_codebook_bytes = 254279680ULL;
         EXPECT_EQ(validate_dflash2_config(alt), WARP_OK);
     }
 
-    auto expect_bad = [](const Dflash2Config& bad, const char* label) {
+    // Negative controls: each single-field invariant violation must return WARP_ERR_INVALID_ARG.
+    auto expect_bad = [&base](const char* label, const auto& mutate) {
+        Dflash2Config bad = base;
+        mutate(bad);
         EXPECT_EQ(validate_dflash2_config(bad), WARP_ERR_INVALID_ARG) << label;
     };
 
-    {
-        Dflash2Config bad = base;
-        bad.block_size = 4U;
-        expect_bad(bad, "block_size != 8");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.conv_kernel_size = 4U;
-        expect_bad(bad, "conv_kernel_size != 2");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.conv_group_size = 0U;
-        expect_bad(bad, "conv_group_size == 0");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.conv_group_size = 3U;
-        expect_bad(bad, "hidden_size % conv_group_size != 0");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.selector_rank = 0U;
-        expect_bad(bad, "selector_rank == 0");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.selector_top_k = 8U;
-        expect_bad(bad, "selector_top_k != 16");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.vocab_shortlist_size = 15U;
-        expect_bad(bad, "shortlist < 16");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.vocab_shortlist_size = base.vocab_size + 1U;
-        expect_bad(bad, "shortlist > vocab_size");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.padded_head_rows = 25024U; // 24000 + 1024, not a multiple of 128
-        expect_bad(bad, "padded_head_rows % 128 != 0");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.padded_head_rows = 24960U; // multiple of 128, but < 24000 + 1024
-        expect_bad(bad, "padded_head_rows < shortlist + ctx");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.use_gemma_norm = true;
-        expect_bad(bad, "use_gemma_norm == true");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.partial_rotary_factor = 0.25F;
-        expect_bad(bad, "partial_rotary_factor != 1.0f");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.target_layer_ids = {19U, 23U, 23U, 31U, 35U, 0U, 0U, 0U};
-        expect_bad(bad, "duplicate target_layer_ids");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.target_layer_ids = {19U, 27U, 23U, 31U, 35U, 0U, 0U, 0U};
-        expect_bad(bad, "descending target_layer_ids");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.num_target_layers = 0U;
-        expect_bad(bad, "num_target_layers == 0");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.num_target_layers = kDflash2MaxTargetLayers + 1U;
-        expect_bad(bad, "num_target_layers > 8");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.mask_token_id = bad.vocab_size;
-        expect_bad(bad, "mask_token_id >= vocab_size");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.sliding_window = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
-        expect_bad(bad, "sliding_window ring overflow");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.vram_body_bytes = std::numeric_limits<uint64_t>::max();
-        expect_bad(bad, "vram_body_bytes align overflow");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.pinned_codebook_bytes = 12345ULL;
-        expect_bad(bad, "mismatched pinned_codebook_bytes");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.rms_norm_eps = std::numeric_limits<float>::quiet_NaN();
-        expect_bad(bad, "NaN rms_norm_eps");
-    }
-    {
-        Dflash2Config bad = base;
-        bad.rope_theta = 0.0F;
-        expect_bad(bad, "zero rope_theta");
-    }
+    expect_bad("block_size != 8", [](Dflash2Config& c) { c.block_size = 4U; });
+    expect_bad("conv_kernel_size != 2", [](Dflash2Config& c) { c.selector.conv_kernel_size = 4U; });
+    expect_bad("conv_group_size == 0", [](Dflash2Config& c) { c.selector.conv_group_size = 0U; });
+    expect_bad("hidden_size % conv_group_size != 0",
+               [](Dflash2Config& c) { c.selector.conv_group_size = 3U; });
+    expect_bad("selector_rank == 0", [](Dflash2Config& c) { c.selector.selector_rank = 0U; });
+    expect_bad("selector_top_k != 16", [](Dflash2Config& c) { c.selector.selector_top_k = 8U; });
+    expect_bad("shortlist < 16", [](Dflash2Config& c) { c.shortlist.vocab_shortlist_size = 15U; });
+    expect_bad("shortlist > vocab_size",
+               [](Dflash2Config& c) { c.shortlist.vocab_shortlist_size = c.vocab_size + 1U; });
+    expect_bad("padded_head_rows % 128 != 0",
+               [](Dflash2Config& c) { c.shortlist.padded_head_rows = 25024U; });
+    expect_bad("padded_head_rows < shortlist + ctx",
+               [](Dflash2Config& c) { c.shortlist.padded_head_rows = 24960U; });
+    expect_bad("use_gemma_norm == true",
+               [](Dflash2Config& c) { c.norm_rope.use_gemma_norm = true; });
+    expect_bad("partial_rotary_factor != 1.0f",
+               [](Dflash2Config& c) { c.norm_rope.partial_rotary_factor = 0.25F; });
+    expect_bad("duplicate target_layer_ids", [](Dflash2Config& c) {
+        c.taps.target_layer_ids = {19U, 23U, 23U, 31U, 35U, 0U, 0U, 0U};
+    });
+    expect_bad("descending target_layer_ids", [](Dflash2Config& c) {
+        c.taps.target_layer_ids = {19U, 27U, 23U, 31U, 35U, 0U, 0U, 0U};
+    });
+    expect_bad("num_target_layers == 0", [](Dflash2Config& c) { c.taps.num_target_layers = 0U; });
+    expect_bad("num_target_layers > 8",
+               [](Dflash2Config& c) { c.taps.num_target_layers = kDflash2MaxTargetLayers + 1U; });
+    expect_bad("mask_token_id >= vocab_size",
+               [](Dflash2Config& c) { c.shortlist.mask_token_id = c.vocab_size; });
+    expect_bad("sliding_window ring overflow", [](Dflash2Config& c) {
+        c.sliding_window = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    });
+    expect_bad("vram_body_bytes align overflow", [](Dflash2Config& c) {
+        c.artifact.vram_body_bytes = std::numeric_limits<uint64_t>::max();
+    });
+    expect_bad("mismatched pinned_codebook_bytes",
+               [](Dflash2Config& c) { c.artifact.pinned_codebook_bytes = 12345ULL; });
+    expect_bad("NaN rms_norm_eps", [](Dflash2Config& c) {
+        c.norm_rope.rms_norm_eps = std::numeric_limits<float>::quiet_NaN();
+    });
+    expect_bad("zero rope_theta", [](Dflash2Config& c) { c.norm_rope.rope_theta = 0.0F; });
 }
 
 TEST(Dflash2HostTest, ParseConfigFromMetaJsonValidAndNegativeControls) {
@@ -251,28 +265,28 @@ TEST(Dflash2HostTest, ParseConfigFromMetaJsonValidAndNegativeControls) {
     EXPECT_EQ(parsed.head_dim, 128U);
     EXPECT_EQ(parsed.sliding_window, 2048U);
     EXPECT_EQ(parsed.block_size, 8U);
-    EXPECT_EQ(parsed.conv_kernel_size, 2U);
-    EXPECT_EQ(parsed.conv_group_size, 16U);
-    EXPECT_EQ(parsed.selector_rank, 256U);
-    EXPECT_EQ(parsed.selector_top_k, 16U);
-    EXPECT_EQ(parsed.mask_token_id, 248077U);
+    EXPECT_EQ(parsed.selector.conv_kernel_size, 2U);
+    EXPECT_EQ(parsed.selector.conv_group_size, 16U);
+    EXPECT_EQ(parsed.selector.selector_rank, 256U);
+    EXPECT_EQ(parsed.selector.selector_top_k, 16U);
+    EXPECT_EQ(parsed.shortlist.mask_token_id, 248077U);
     EXPECT_EQ(parsed.vocab_size, 248320U);
-    EXPECT_EQ(parsed.vocab_shortlist_size, 24000U);
-    EXPECT_EQ(parsed.ctx_ring_rows, 1024U);
-    EXPECT_EQ(parsed.padded_head_rows, 25088U);
+    EXPECT_EQ(parsed.shortlist.vocab_shortlist_size, 24000U);
+    EXPECT_EQ(parsed.shortlist.ctx_ring_rows, 1024U);
+    EXPECT_EQ(parsed.shortlist.padded_head_rows, 25088U);
     EXPECT_TRUE(parsed.is_causal);
-    EXPECT_FALSE(parsed.use_gemma_norm);
+    EXPECT_FALSE(parsed.norm_rope.use_gemma_norm);
     EXPECT_FALSE(parsed.fused_qkv);
     EXPECT_TRUE(parsed.fused_gate_up);
-    EXPECT_FLOAT_EQ(parsed.rms_norm_eps, 1.0e-6F);
-    EXPECT_FLOAT_EQ(parsed.rope_theta, 1.0e7F);
-    EXPECT_FLOAT_EQ(parsed.partial_rotary_factor, 1.0F);
+    EXPECT_FLOAT_EQ(parsed.norm_rope.rms_norm_eps, 1.0e-6F);
+    EXPECT_FLOAT_EQ(parsed.norm_rope.rope_theta, 1.0e7F);
+    EXPECT_FLOAT_EQ(parsed.norm_rope.partial_rotary_factor, 1.0F);
     EXPECT_EQ(parsed.body_codec, Dflash2BodyCodec::Nvfp4Planes);
-    EXPECT_EQ(parsed.num_target_layers, 5U);
-    EXPECT_EQ(parsed.target_layer_ids[0], 19U);
-    EXPECT_EQ(parsed.target_layer_ids[4], 35U);
-    EXPECT_EQ(parsed.vram_body_bytes, 166899712ULL);
-    EXPECT_EQ(parsed.pinned_codebook_bytes, 254279680ULL);
+    EXPECT_EQ(parsed.taps.num_target_layers, 5U);
+    EXPECT_EQ(parsed.taps.target_layer_ids[0], 19U);
+    EXPECT_EQ(parsed.taps.target_layer_ids[4], 35U);
+    EXPECT_EQ(parsed.artifact.vram_body_bytes, 166899712ULL);
+    EXPECT_EQ(parsed.artifact.pinned_codebook_bytes, 254279680ULL);
 
     // FP8 + non-causal + fused QKV variant.
     {
@@ -324,8 +338,9 @@ TEST(Dflash2HostTest, ParseConfigFromMetaJsonValidAndNegativeControls) {
 TEST(Dflash2HostTest, ComputeFootprintExactQwen4NumbersAndOverflow) {
     constexpr uint64_t kMiB = 1024ULL * 1024ULL;
     Dflash2Config cfg{};
-    cfg.vram_body_bytes = 166899713ULL; // deliberately unaligned by 1 B -> rounds up to +4095 B
-    cfg.pinned_codebook_bytes = 254279680ULL;
+    cfg.artifact.vram_body_bytes =
+        166899713ULL; // deliberately unaligned by 1 B -> rounds up to +4095 B
+    cfg.artifact.pinned_codebook_bytes = 254279680ULL;
 
     Dflash2Footprint fp1{};
     ASSERT_EQ(compute_dflash2_footprint(cfg, 1U, fp1), WARP_OK);
@@ -373,7 +388,7 @@ TEST(Dflash2HostTest, ComputeFootprintExactQwen4NumbersAndOverflow) {
     // 198 MiB (fixed) + 12 MiB (slots) = 210 MiB.
     {
         Dflash2Config two_arena_cfg = cfg;
-        two_arena_cfg.vram_body_bytes = 165675008ULL;
+        two_arena_cfg.artifact.vram_body_bytes = 165675008ULL;
         Dflash2Footprint fp_split{};
         ASSERT_EQ(compute_dflash2_footprint(two_arena_cfg, 1U, fp_split), WARP_OK);
         EXPECT_EQ(fp_split.vram_fixed_vmm_bytes, 198ULL * kMiB);
@@ -638,6 +653,9 @@ TEST(Dflash2HostTest, CtxRowsPromptScanFifoWrapDeduplicationAndPadding) {
 TEST(Dflash2HostTest, CtxRowsConcurrentMultiThreadedTsanStress) {
     constexpr uint32_t kVocab = 16384U;
     constexpr uint32_t kShortlist = 256U;
+    constexpr int kWriterThreads = 4;
+    constexpr int kItersPerWriter = 150;
+
     std::vector<uint32_t> shortlist(kShortlist);
     for (uint32_t i = 0U; i < kShortlist; ++i) {
         shortlist[i] = i;
@@ -648,98 +666,30 @@ TEST(Dflash2HostTest, CtxRowsConcurrentMultiThreadedTsanStress) {
 
     Dflash2CtxRows ctx(vocab);
     ASSERT_TRUE(ctx.is_initialized());
-    const uint32_t padded = ctx.padded_rows();
 
-    std::atomic<bool> stop{false};
-    std::atomic<uint64_t> stages_completed{0ULL};
-    std::atomic<uint64_t> mutation_violations{0ULL};
-
-    constexpr int kWriterThreads = 4;
-    constexpr int kItersPerWriter = 150;
+    // Run concurrent writers against a lock-free stager thread and assert zero snapshot races.
+    CtxRowsStressState state{
+        .ctx = &ctx,
+        .vocab_size = kVocab,
+        .shortlist = kShortlist,
+        .padded = ctx.padded_rows(),
+    };
     std::vector<std::thread> writers;
     writers.reserve(kWriterThreads);
     for (int tid = 0; tid < kWriterThreads; ++tid) {
-        writers.emplace_back([&, tid]() {
-            std::vector<int32_t> prompt(96U);
-            std::vector<int32_t> row_buf(padded, 0);
-            uint64_t prev_gen = 0ULL;
-            for (int iter = 0; iter < kItersPerWriter; ++iter) {
-                for (size_t k = 0U; k < prompt.size(); ++k) {
-                    const uint32_t mixed = (static_cast<uint32_t>(tid) * 997U) +
-                                           (static_cast<uint32_t>(iter) * 131U) +
-                                           (static_cast<uint32_t>(k) * 17U);
-                    const uint32_t raw = kShortlist + (mixed % (kVocab - kShortlist));
-                    prompt[k] = static_cast<int32_t>(raw);
-                }
-                ctx.note_prompt(prompt, 64U);
-                ctx.note_token(static_cast<int32_t>(kShortlist + ((iter * 31 + tid) % 4096)));
-
-                const uint64_t cur_gen = ctx.generation();
-                if (cur_gen < prev_gen) {
-                    mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
-                }
-                prev_gen = cur_gen;
-
-                if ((iter % 25) == 0) {
-                    if (ctx.build_padded_row_ids(row_buf) != WARP_OK) {
-                        mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
-                    }
-                }
-                if (tid == 0 && (iter % 50) == 49) {
-                    ctx.reset();
-                }
-            }
-        });
+        writers.emplace_back(
+            [&state, tid]() { run_ctx_rows_writer_loop(state, tid, kItersPerWriter); });
     }
-
-    std::thread stager([&]() {
-        uint64_t last_committed = 0ULL;
-        uint64_t iter = 0ULL;
-        while (!stop.load(std::memory_order_acquire) ||
-               ctx.generation() != ctx.committed_generation()) {
-            const std::optional<uint64_t> gen = ctx.try_begin_stage();
-            if (!gen.has_value()) {
-                std::this_thread::yield();
-                continue;
-            }
-            // Read staged_ctx_rows() lock-free twice across a yield: concurrent writers must NEVER
-            // mutate the in-flight staging buffer!
-            const std::span<const int32_t> view = ctx.staged_ctx_rows();
-            const std::vector<int32_t> first_copy(view.begin(), view.end());
-            for (const int32_t id : first_copy) {
-                if (id != -1 && (id < static_cast<int32_t>(kShortlist) ||
-                                 static_cast<uint32_t>(id) >= kVocab)) {
-                    mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
-                }
-            }
-            std::this_thread::yield();
-            if (!std::ranges::equal(first_copy, view)) {
-                mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-
-            if ((iter % 7ULL) == 0ULL) {
-                if (ctx.abort_stage(*gen) != WARP_OK) {
-                    mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
-                }
-            } else {
-                if (ctx.complete_stage(*gen) != WARP_OK || *gen < last_committed) {
-                    mutation_violations.fetch_add(1ULL, std::memory_order_relaxed);
-                }
-                last_committed = *gen;
-                stages_completed.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-            ++iter;
-        }
-    });
+    std::thread stager([&state]() { run_ctx_rows_stager_loop(state); });
 
     for (std::thread& t : writers) {
         t.join();
     }
-    stop.store(true, std::memory_order_release);
+    state.stop.store(true, std::memory_order_release);
     stager.join();
 
-    EXPECT_EQ(mutation_violations.load(), 0ULL);
-    EXPECT_GT(stages_completed.load(), 0ULL);
+    EXPECT_EQ(state.mutation_violations.load(), 0ULL);
+    EXPECT_GT(state.stages_completed.load(), 0ULL);
     EXPECT_EQ(ctx.committed_generation(), ctx.generation());
     EXPECT_FALSE(ctx.stage_in_flight());
 }

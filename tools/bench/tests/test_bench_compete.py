@@ -2124,8 +2124,9 @@ def test_bench_compete_scenario_3_http_500_oom_refusal_vs_unrelated_error() -> N
     assert "HTTP 500" in oom_cases["pp256_cold"]["reason"]
 
     # 2. Unrelated HTTP 500 without capacity hint propagates HttpStatusError loudly.
+    coro = run_engine(500, "internal null pointer dereference in JSON encoder")
     with pytest.raises(HttpStatusError, match="HTTP 500"):
-        asyncio.run(run_engine(500, "internal null pointer dereference in JSON encoder"))
+        asyncio.run(coro)
 
 
 def test_bench_compete_scenario_3_128k_tiktoken_never_overshoots_max_context() -> None:

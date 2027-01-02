@@ -3325,10 +3325,13 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                 .anchor_token_id = slot.last_token_id,
                 .d_target_x_norm =
                     (d_slot_last_x_norm_ != nullptr) ? dev_slot_last_x_norm(dp.slot_idx) : nullptr,
-                .d_swa_block_table = d_last_swa_tbl,
-                .d_global_block_table = d_last_global_tbl,
-                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                .kv =
+                    speculative::NeuralDraftKvViews{
+                        .d_swa_block_table = d_last_swa_tbl,
+                        .d_global_block_table = d_last_global_tbl,
+                        .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+                        .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                    },
                 .output_draft_probs = want_probs,
                 .output_sparse_topk = want_sparse_topk,
                 .d_draft_logits_out = logits_dst,

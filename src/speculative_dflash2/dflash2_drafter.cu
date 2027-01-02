@@ -471,7 +471,7 @@ void DFlash2Drafter::append_base_cublaslt_specs(std::vector<CublasLtPrepareSpec>
     const Dflash2LayerWeights& l0 = weights_->layers()[0];
     const uint32_t sm_target = active_cublaslt_pipeline_->sm_count_target();
     const uint64_t conv_proj_n =
-        4ULL * static_cast<uint64_t>(cfg.hidden_size / cfg.conv_group_size);
+        4ULL * static_cast<uint64_t>(cfg.hidden_size / cfg.selector.conv_group_size);
     append_unique_spec(specs,
                        CublasLtPrepareSpec{
                            .key =
@@ -492,7 +492,7 @@ void DFlash2Drafter::append_base_cublaslt_specs(std::vector<CublasLtPrepareSpec>
                                   .key =
                                       CublasLtAlgoKey{
                                           .precision = CublasLtPrecision::BF16,
-                                          .n = static_cast<uint64_t>(cfg.selector_rank),
+                                          .n = static_cast<uint64_t>(cfg.selector.selector_rank),
                                           .k = static_cast<uint64_t>(cfg.hidden_size),
                                           .regime = CublasLtRegime::Decode,
                                           .output_dtype = CublasLtOutputDtype::FP32,
@@ -650,7 +650,7 @@ bool DFlash2Drafter::build_transient_plan(size_t batch_size, TransientPlan& out)
     const auto inter = static_cast<size_t>(cfg.intermediate_size);
     const auto q_dim = static_cast<size_t>(cfg.num_heads) * static_cast<size_t>(cfg.head_dim);
     const auto kv_dim = static_cast<size_t>(cfg.num_kv_heads) * static_cast<size_t>(cfg.head_dim);
-    const auto dyn_cols = 4U * static_cast<size_t>(cfg.hidden_size / cfg.conv_group_size);
+    const auto dyn_cols = 4U * static_cast<size_t>(cfg.hidden_size / cfg.selector.conv_group_size);
     const auto m_sz = static_cast<size_t>(m);
     const int sm_i = static_cast<int>(sm_count_);
 
@@ -665,7 +665,7 @@ bool DFlash2Drafter::build_transient_plan(size_t batch_size, TransientPlan& out)
     size_t off_commit_gs = 0U;
 
     const size_t packed_bytes =
-        m_sz * static_cast<size_t>(cfg.num_target_layers) * h * sizeof(__nv_bfloat16);
+        m_sz * static_cast<size_t>(cfg.taps.num_target_layers) * h * sizeof(__nv_bfloat16);
     const size_t hidden_bf16_bytes = m_sz * h * sizeof(__nv_bfloat16);
     const size_t kv_bf16_bytes = m_sz * kv_dim * sizeof(__nv_bfloat16);
     const size_t qkv_bf16_bytes = m_sz * (q_dim + (2U * kv_dim)) * sizeof(__nv_bfloat16);
@@ -806,17 +806,18 @@ bool DFlash2Drafter::build_transient_plan(size_t batch_size, TransientPlan& out)
     size_t off_h_proj = 0U;
     size_t off_head_scratch = 0U;
     size_t off_pairs_scratch = 0U;
-    const size_t topk_logits_bytes =
-        static_cast<size_t>(draft_cols) * static_cast<size_t>(cfg.selector_top_k) * sizeof(float);
-    const size_t h_proj_bytes =
-        static_cast<size_t>(draft_cols) * static_cast<size_t>(cfg.selector_rank) * sizeof(float);
-    const size_t head_scratch_bytes =
-        dflash2_head_topk_scratch_bytes(static_cast<int32_t>(cfg.padded_head_rows), draft_cols,
-                                        static_cast<int32_t>(cfg.selector_top_k));
+    const size_t topk_logits_bytes = static_cast<size_t>(draft_cols) *
+                                     static_cast<size_t>(cfg.selector.selector_top_k) *
+                                     sizeof(float);
+    const size_t h_proj_bytes = static_cast<size_t>(draft_cols) *
+                                static_cast<size_t>(cfg.selector.selector_rank) * sizeof(float);
+    const size_t head_scratch_bytes = dflash2_head_topk_scratch_bytes(
+        static_cast<int32_t>(cfg.shortlist.padded_head_rows), draft_cols,
+        static_cast<int32_t>(cfg.selector.selector_top_k));
     const size_t pairs_scratch_bytes =
-        (batch_size == 1U)
-            ? dflash2_selector_pairs_scratch_bytes(1U, kDflash2DraftTokens, cfg.selector_top_k)
-            : 0U;
+        (batch_size == 1U) ? dflash2_selector_pairs_scratch_bytes(1U, kDflash2DraftTokens,
+                                                                  cfg.selector.selector_top_k)
+                           : 0U;
 
     if (head_scratch_bytes == 0U) {
         return false;
@@ -894,7 +895,7 @@ size_t DFlash2Drafter::max_prefill_sub_rows(size_t cap_rows) const noexcept {
     while (sub >= 1U) {
         const auto m = static_cast<int64_t>(sub);
         const size_t packed_bytes =
-            sub * static_cast<size_t>(cfg.num_target_layers) * h * sizeof(__nv_bfloat16);
+            sub * static_cast<size_t>(cfg.taps.num_target_layers) * h * sizeof(__nv_bfloat16);
         const size_t hidden_bytes = sub * h * sizeof(__nv_bfloat16);
         const size_t kv_bytes = sub * kv_dim * sizeof(__nv_bfloat16);
         const size_t qkv_bytes = sub * (q_dim + (2U * kv_dim)) * sizeof(__nv_bfloat16);
@@ -1094,7 +1095,7 @@ warp_status_t DFlash2Drafter::run_commit_slots_body(size_t batch_size,
     const auto kv_dim = static_cast<int64_t>(cfg.num_kv_heads) * static_cast<int64_t>(cfg.head_dim);
 
     if (const warp_status_t st = dflash2_pack_tap_slots_bf16(
-            weights_->d_decode_tap_lane(), d_meta, plan.d_packed_tap, cfg.num_target_layers,
+            weights_->d_decode_tap_lane(), d_meta, plan.d_packed_tap, cfg.taps.num_target_layers,
             tap_cfg.decode_lane_capacity, cfg.hidden_size, static_cast<uint32_t>(batch_size),
             cfg.block_size, stream);
         st != WARP_OK) {
@@ -1110,7 +1111,8 @@ warp_status_t DFlash2Drafter::run_commit_slots_body(size_t batch_size,
 
     if (const warp_status_t st = kernels::rmsnorm_bf16_to_bf16(
             plan.d_fc_out, weights_->hidden_norm_w(), kernels::WarpElemDType::BF16, true,
-            plan.d_fc_norm, m, static_cast<int>(cfg.hidden_size), cfg.rms_norm_eps, stream, 0.0F);
+            plan.d_fc_norm, m, static_cast<int>(cfg.hidden_size), cfg.norm_rope.rms_norm_eps,
+            stream, 0.0F);
         st != WARP_OK) {
         return st;
     }
@@ -1180,8 +1182,8 @@ warp_status_t DFlash2Drafter::run_commit_slots_body(size_t batch_size,
             .num_kv_heads = cfg.num_kv_heads,
             .head_dim = cfg.head_dim,
             .ring_cap = weights_->ring_capacity_cells(),
-            .rms_norm_eps = cfg.rms_norm_eps,
-            .rope_theta = cfg.rope_theta,
+            .rms_norm_eps = cfg.norm_rope.rms_norm_eps,
+            .rope_theta = cfg.norm_rope.rope_theta,
         };
         if (const warp_status_t st = dflash2_ctx_kv_norm_rope_ring_write_bf16(kv_params, stream);
             st != WARP_OK) {
@@ -1206,14 +1208,14 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
     const auto h_i64 = static_cast<int64_t>(cfg.hidden_size);
     const auto q_dim = static_cast<int64_t>(cfg.num_heads) * static_cast<int64_t>(cfg.head_dim);
     const auto kv_dim = static_cast<int64_t>(cfg.num_kv_heads) * static_cast<int64_t>(cfg.head_dim);
-    const auto dyn_n = static_cast<int64_t>(4U * (cfg.hidden_size / cfg.conv_group_size));
+    const auto dyn_n = static_cast<int64_t>(4U * (cfg.hidden_size / cfg.selector.conv_group_size));
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(cfg.head_dim));
 
     // 1. Build [B * 8, H] FP32 residual [anchor, mask x 7] + fused Layer 0 input_layernorm -> d_xn.
     if (const warp_status_t st = dflash2_build_draft_inputs_f32(
             target_views_.d_embed_tokens_bf16, weights_->d_mask_embed(), d_meta, plan.d_x_res,
             layers[0].input_layernorm_w, plan.d_xn, num_slots, cfg.block_size, cfg.hidden_size,
-            cfg.vocab_size, cfg.rms_norm_eps, stream);
+            cfg.vocab_size, cfg.norm_rope.rms_norm_eps, stream);
         st != WARP_OK) {
         return st;
     }
@@ -1230,7 +1232,7 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         }
         if (const warp_status_t st = dflash2_dyn_conv2_pre_bf16(
                 plan.d_xn, lw.attn_conv_base_w, plan.d_dyn, plan.d_conv_in, num_slots,
-                cfg.block_size, cfg.hidden_size, cfg.conv_group_size, stream);
+                cfg.block_size, cfg.hidden_size, cfg.selector.conv_group_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1300,8 +1302,8 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
             .num_kv_heads = cfg.num_kv_heads,
             .head_dim = cfg.head_dim,
             .ring_cap = weights_->ring_capacity_cells(),
-            .rms_norm_eps = cfg.rms_norm_eps,
-            .rope_theta = cfg.rope_theta,
+            .rms_norm_eps = cfg.norm_rope.rms_norm_eps,
+            .rope_theta = cfg.norm_rope.rope_theta,
         };
         if (const warp_status_t st = dflash2_qkv_norm_rope_ring_write_bf16(qkv_prep, stream);
             st != WARP_OK) {
@@ -1343,7 +1345,8 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         if (const warp_status_t st = dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16(
                 plan.d_x_res, plan.d_sub_out, lw.attn_conv_base_w, plan.d_dyn,
                 lw.post_attention_layernorm_w, plan.d_xn, num_slots, cfg.block_size,
-                cfg.hidden_size, cfg.conv_group_size, cfg.rms_norm_eps, false, stream);
+                cfg.hidden_size, cfg.selector.conv_group_size, cfg.norm_rope.rms_norm_eps, false,
+                stream);
             st != WARP_OK) {
             return st;
         }
@@ -1356,7 +1359,7 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         }
         if (const warp_status_t st = dflash2_dyn_conv2_pre_bf16(
                 plan.d_xn, lw.mlp_conv_base_w, plan.d_dyn, plan.d_conv_in, num_slots,
-                cfg.block_size, cfg.hidden_size, cfg.conv_group_size, stream);
+                cfg.block_size, cfg.hidden_size, cfg.selector.conv_group_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1410,8 +1413,8 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
             is_last_layer ? weights_->final_norm_w() : layers[l + 1U].input_layernorm_w;
         if (const warp_status_t st = dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16(
                 plan.d_x_res, plan.d_sub_out, lw.mlp_conv_base_w, plan.d_dyn, next_norm_w,
-                plan.d_xn, num_slots, cfg.block_size, cfg.hidden_size, cfg.conv_group_size,
-                cfg.rms_norm_eps, is_last_layer, stream);
+                plan.d_xn, num_slots, cfg.block_size, cfg.hidden_size, cfg.selector.conv_group_size,
+                cfg.norm_rope.rms_norm_eps, is_last_layer, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1419,7 +1422,7 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
 
     // 3. Gate B2 baseline sm_120 FP8 shortlist head_topk over target lm_head (25,088 rows).
     const size_t tok_off = out_lane_offset * static_cast<size_t>(kDflash2DraftTokens);
-    const size_t topk_off = tok_off * static_cast<size_t>(cfg.selector_top_k);
+    const size_t topk_off = tok_off * static_cast<size_t>(cfg.selector.selector_top_k);
     int32_t* const draft_tok_dst = d_draft_tokens_out_ + tok_off;
     int32_t* const topk_ids_dst = d_draft_topk_ids_out_ + topk_off;
     float* const topk_probs_dst = d_draft_topk_probs_out_ + topk_off;
@@ -1430,11 +1433,11 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         .d_lm_head_fp8 = target_views_.d_lm_head_fp8,
         .d_lm_head_scale_inv = target_views_.d_lm_head_scale_inv,
         .d_row_ids = weights_->d_row_ids(),
-        .padded_rows = static_cast<int32_t>(cfg.padded_head_rows),
+        .padded_rows = static_cast<int32_t>(cfg.shortlist.padded_head_rows),
         .cols = static_cast<int32_t>(draft_cols),
         .hidden_size = static_cast<int32_t>(cfg.hidden_size),
         .vocab_size = static_cast<int32_t>(cfg.vocab_size),
-        .top_k = static_cast<int32_t>(cfg.selector_top_k),
+        .top_k = static_cast<int32_t>(cfg.selector.selector_top_k),
         .d_topk_ids_out = topk_ids_dst,
         .d_topk_logits_out = plan.d_topk_logits,
         .d_scratch = plan.d_head_topk_scratch,
@@ -1448,7 +1451,7 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
     // 4. candidate_selector.hidden_projection (BF16 -> FP32 cuBLASLt, Gate A3 winner).
     if (const warp_status_t st = run_bf16_to_f32_proj(
             plan.d_xn, weights_->selector_hidden_proj_w(), plan.d_h_proj, draft_cols,
-            static_cast<int64_t>(cfg.selector_rank), h_i64, stream);
+            static_cast<int64_t>(cfg.selector.selector_rank), h_i64, stream);
         st != WARP_OK) {
         return st;
     }
@@ -1475,8 +1478,8 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         .temperature = 0.0F,
         .num_slots = num_slots,
         .num_drafts = kDflash2DraftTokens,
-        .top_k = cfg.selector_top_k,
-        .selector_rank = cfg.selector_rank,
+        .top_k = cfg.selector.selector_top_k,
+        .selector_rank = cfg.selector.selector_rank,
         .vocab_size = cfg.vocab_size,
     };
     if (batch_size == 1U) {
@@ -1847,7 +1850,7 @@ warp_status_t DFlash2Drafter::commit_prefill_taps(int slot_idx, int prompt_len, 
         const size_t sub = std::min(max_sub, ov_len - done);
         const auto sub_i64 = static_cast<int64_t>(sub);
         const size_t packed_bytes =
-            sub * static_cast<size_t>(cfg.num_target_layers) * h * sizeof(__nv_bfloat16);
+            sub * static_cast<size_t>(cfg.taps.num_target_layers) * h * sizeof(__nv_bfloat16);
         const size_t hidden_bytes = sub * h * sizeof(__nv_bfloat16);
         const size_t kv_bytes = sub * kv_dim * sizeof(__nv_bfloat16);
         const size_t qkv_bytes = sub * (q_dim + (2U * kv_dim)) * sizeof(__nv_bfloat16);
@@ -1904,7 +1907,7 @@ warp_status_t DFlash2Drafter::commit_prefill_taps(int slot_idx, int prompt_len, 
         const bool allow_win = sub_i64 < m_switch;
 
         if (const warp_status_t st = dflash2_pack_tap_bf16(
-                weights_->d_prefill_tap_lane(), d_packed, cfg.num_target_layers,
+                weights_->d_prefill_tap_lane(), d_packed, cfg.taps.num_target_layers,
                 tap_cfg.prefill_lane_capacity, cfg.hidden_size,
                 row_in_lane_base + static_cast<uint32_t>(done), static_cast<uint32_t>(sub), stream);
             st != WARP_OK) {
@@ -1917,7 +1920,8 @@ warp_status_t DFlash2Drafter::commit_prefill_taps(int slot_idx, int prompt_len, 
         }
         if (const warp_status_t st = kernels::rmsnorm_bf16_to_bf16(
                 d_fc_out, weights_->hidden_norm_w(), kernels::WarpElemDType::BF16, true, d_fc_norm,
-                sub_i64, static_cast<int>(cfg.hidden_size), cfg.rms_norm_eps, stream, 0.0F);
+                sub_i64, static_cast<int>(cfg.hidden_size), cfg.norm_rope.rms_norm_eps, stream,
+                0.0F);
             st != WARP_OK) {
             return st;
         }
@@ -1983,8 +1987,8 @@ warp_status_t DFlash2Drafter::commit_prefill_taps(int slot_idx, int prompt_len, 
                 .num_kv_heads = cfg.num_kv_heads,
                 .head_dim = cfg.head_dim,
                 .ring_cap = weights_->ring_capacity_cells(),
-                .rms_norm_eps = cfg.rms_norm_eps,
-                .rope_theta = cfg.rope_theta,
+                .rms_norm_eps = cfg.norm_rope.rms_norm_eps,
+                .rope_theta = cfg.norm_rope.rope_theta,
             };
             if (const warp_status_t st =
                     dflash2_ctx_kv_norm_rope_ring_write_bf16(kv_params, stream);
@@ -2339,7 +2343,7 @@ warp_status_t DFlash2Drafter::draft_batch(std::span<const speculative::NeuralDra
         speculative::NeuralDraftResult& res = outs[i];
         const size_t out_lane = use_batched ? static_cast<size_t>(req.slot_idx) : i;
         const size_t tok_base = out_lane * static_cast<size_t>(kDflash2DraftTokens);
-        const size_t topk_base = tok_base * static_cast<size_t>(cfg.selector_top_k);
+        const size_t topk_base = tok_base * static_cast<size_t>(cfg.selector.selector_top_k);
 
         res.proposal.draft_len = req.draft_len;
         res.proposal.source = speculative::DraftSource::Neural;
@@ -2356,7 +2360,7 @@ warp_status_t DFlash2Drafter::draft_batch(std::span<const speculative::NeuralDra
         res.d_draft_logits = nullptr;
         res.d_draft_topk_ids = emit_sparse ? (d_draft_topk_ids_out_ + topk_base) : nullptr;
         res.d_draft_topk_probs = emit_sparse ? (d_draft_topk_probs_out_ + topk_base) : nullptr;
-        res.draft_topk_k = emit_sparse ? static_cast<uint8_t>(cfg.selector_top_k) : 0U;
+        res.draft_topk_k = emit_sparse ? static_cast<uint8_t>(cfg.selector.selector_top_k) : 0U;
         res.drafter_time_us = time_us;
         res.used_cuda_graph = used_graph;
     }

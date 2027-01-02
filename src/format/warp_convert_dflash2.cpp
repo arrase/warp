@@ -92,14 +92,31 @@ Result<bool> validate_dflash2_architectures(const nlohmann::json& cfg) {
             "DFlash 2 config.json missing required architectures array containing "
             "'DFlash2DraftModel'");
     }
-    const bool matched = std::ranges::any_of(*arch_it, [](const nlohmann::json& item) {
-        return item.is_string() && item.get_ref<const std::string&>() == "DFlash2DraftModel";
-    });
-    if (!matched) {
+    if (const bool matched = std::ranges::any_of(*arch_it,
+                                                 [](const nlohmann::json& item) {
+                                                     return item.is_string() &&
+                                                            item.get_ref<const std::string&>() ==
+                                                                "DFlash2DraftModel";
+                                                 });
+        !matched) {
         return Result<bool>::failure(
             "DFlash 2 config.json architectures must contain 'DFlash2DraftModel'");
     }
     return Result<bool>::success(true);
+}
+
+Result<std::optional<double>> read_optional_dflash2_pos_f64(const nlohmann::json& obj,
+                                                            std::string_view key,
+                                                            std::string_view label) {
+    if (const auto it = obj.find(key); it == obj.end() || it->is_null()) {
+        return Result<std::optional<double>>::success(std::nullopt);
+    }
+    double val = 0.0;
+    if (!read_pos_f64(obj, key, val)) {
+        return Result<std::optional<double>>::failure(
+            std::format("DFlash 2 config.json {} must be a finite positive number", label));
+    }
+    return Result<std::optional<double>>::success(val);
 }
 
 Result<bool> parse_dflash2_rope_params(const nlohmann::json& cfg, double& out_theta,
@@ -112,56 +129,48 @@ Result<bool> parse_dflash2_rope_params(const nlohmann::json& cfg, double& out_th
         rope_params = std::to_address(rp_it);
     }
 
-    std::optional<double> top_theta;
-    if (const auto it = cfg.find("rope_theta"); it != cfg.end() && !it->is_null()) {
-        double v = 0.0;
-        if (!read_pos_f64(cfg, "rope_theta", v)) {
-            return Result<bool>::failure(
-                "DFlash 2 config.json rope_theta must be a finite positive number");
-        }
-        top_theta = v;
+    auto top_theta = read_optional_dflash2_pos_f64(cfg, "rope_theta", "rope_theta");
+    if (!top_theta.ok()) {
+        return Result<bool>::failure(std::move(top_theta.error));
     }
 
     std::optional<double> nested_theta;
     if (rope_params != nullptr) {
-        if (const auto it = rope_params->find("rope_theta");
-            it != rope_params->end() && !it->is_null()) {
-            double v = 0.0;
-            if (!read_pos_f64(*rope_params, "rope_theta", v)) {
-                return Result<bool>::failure(
-                    "DFlash 2 config.json rope_parameters.rope_theta must be a finite positive "
-                    "number");
-            }
-            nested_theta = v;
+        auto res =
+            read_optional_dflash2_pos_f64(*rope_params, "rope_theta", "rope_parameters.rope_theta");
+        if (!res.ok()) {
+            return Result<bool>::failure(std::move(res.error));
         }
+        nested_theta = *res.value;
     }
 
-    if (top_theta.has_value() && nested_theta.has_value() &&
-        std::fabs(*top_theta - *nested_theta) > 1.0e-6 * std::max(*top_theta, *nested_theta)) {
+    if (top_theta.value->has_value() && nested_theta.has_value() &&
+        std::fabs(**top_theta.value - *nested_theta) >
+            1.0e-6 * std::max(**top_theta.value, *nested_theta)) {
         return Result<bool>::failure(
             "DFlash 2 config.json rope_theta disagrees with rope_parameters.rope_theta");
     }
-    if (!top_theta.has_value() && !nested_theta.has_value()) {
+    if (!top_theta.value->has_value() && !nested_theta.has_value()) {
         return Result<bool>::failure(
             "DFlash 2 config.json missing required rope_theta (or rope_parameters.rope_theta)");
     }
-    out_theta = top_theta.value_or(nested_theta.value_or(0.0));
+    out_theta = top_theta.value->value_or(nested_theta.value_or(0.0));
 
-    out_partial_rotary = 1.0;
-    if (const auto it = cfg.find("partial_rotary_factor"); it != cfg.end() && !it->is_null()) {
-        if (!read_pos_f64(cfg, "partial_rotary_factor", out_partial_rotary)) {
-            return Result<bool>::failure(
-                "DFlash 2 config.json partial_rotary_factor must be a finite positive number");
-        }
-    } else if (rope_params != nullptr) {
-        if (const auto rpit = rope_params->find("partial_rotary_factor");
-            rpit != rope_params->end() && !rpit->is_null() &&
-            !read_pos_f64(*rope_params, "partial_rotary_factor", out_partial_rotary)) {
-            return Result<bool>::failure(
-                "DFlash 2 config.json rope_parameters.partial_rotary_factor must be a finite "
-                "positive number");
-        }
+    auto top_prf =
+        read_optional_dflash2_pos_f64(cfg, "partial_rotary_factor", "partial_rotary_factor");
+    if (!top_prf.ok()) {
+        return Result<bool>::failure(std::move(top_prf.error));
     }
+    std::optional<double> prf = *top_prf.value;
+    if (!prf.has_value() && rope_params != nullptr) {
+        auto res = read_optional_dflash2_pos_f64(*rope_params, "partial_rotary_factor",
+                                                 "rope_parameters.partial_rotary_factor");
+        if (!res.ok()) {
+            return Result<bool>::failure(std::move(res.error));
+        }
+        prf = *res.value;
+    }
+    out_partial_rotary = prf.value_or(1.0);
     if (out_partial_rotary != 1.0) {
         return Result<bool>::failure(std::format(
             "DFlash 2 requires full-head 1D NeoX RoPE (partial_rotary_factor == 1.0, got {})",
@@ -407,41 +416,84 @@ bool is_ascii_digit(char c) noexcept {
     return std::isdigit(static_cast<unsigned char>(c)) != 0;
 }
 
+Result<bool> validate_n_vocab_at(std::string_view comment, size_t val_start, uint32_t vocab_size) {
+    size_t val_end = val_start;
+    while (val_end < comment.size() && is_ascii_digit(comment[val_end])) {
+        ++val_end;
+    }
+    const bool bad_boundary = val_end < comment.size() && is_ascii_ident(comment[val_end]);
+    const std::string_view val_sv = comment.substr(val_start, val_end - val_start);
+    uint64_t parsed = 0ULL;
+    bool parse_ok = !val_sv.empty() && !bad_boundary;
+    if (parse_ok) {
+        const auto [ptr, ec] =
+            std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), parsed);
+        parse_ok = (ec == std::errc{}) && (ptr == val_sv.data() + val_sv.size());
+    }
+    if (!parse_ok) {
+        size_t token_end = val_end;
+        while (token_end < comment.size() && !is_ascii_space(comment[token_end])) {
+            ++token_end;
+        }
+        return Result<bool>::failure(
+            std::format("malformed 'n_vocab=' header in drafter_vocab file: '{}'",
+                        comment.substr(val_start, token_end - val_start)));
+    }
+    if (parsed != vocab_size) {
+        return Result<bool>::failure(std::format(
+            "drafter_vocab 'n_vocab={}' does not match model vocab_size ({})", parsed, vocab_size));
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> validate_vocab_comment_n_vocab(std::string_view comment, uint32_t vocab_size) {
     constexpr std::string_view kKey = "n_vocab=";
-    size_t pos = comment.find(kKey);
-    while (pos != std::string_view::npos) {
-        if (pos == 0U || !is_ascii_ident(comment[pos - 1U])) {
-            const size_t val_start = pos + kKey.size();
-            size_t val_end = val_start;
-            while (val_end < comment.size() && is_ascii_digit(comment[val_end])) {
-                ++val_end;
-            }
-            const bool bad_boundary = val_end < comment.size() && is_ascii_ident(comment[val_end]);
-            const std::string_view val_sv = comment.substr(val_start, val_end - val_start);
-            uint64_t parsed = 0ULL;
-            bool parse_ok = !val_sv.empty() && !bad_boundary;
-            if (parse_ok) {
-                const auto [ptr, ec] =
-                    std::from_chars(val_sv.data(), val_sv.data() + val_sv.size(), parsed);
-                parse_ok = (ec == std::errc{}) && (ptr == val_sv.data() + val_sv.size());
-            }
-            if (!parse_ok) {
-                size_t token_end = val_end;
-                while (token_end < comment.size() && !is_ascii_space(comment[token_end])) {
-                    ++token_end;
-                }
-                return Result<bool>::failure(
-                    std::format("malformed 'n_vocab=' header in drafter_vocab file: '{}'",
-                                comment.substr(val_start, token_end - val_start)));
-            }
-            if (parsed != vocab_size) {
-                return Result<bool>::failure(
-                    std::format("drafter_vocab 'n_vocab={}' does not match model vocab_size ({})",
-                                parsed, vocab_size));
-            }
+    for (size_t pos = comment.find(kKey); pos != std::string_view::npos;
+         pos = comment.find(kKey, pos + kKey.size())) {
+        if (pos > 0U && is_ascii_ident(comment[pos - 1U])) {
+            continue;
         }
-        pos = comment.find(kKey, pos + kKey.size());
+        if (auto r = validate_n_vocab_at(comment, pos + kKey.size(), vocab_size); !r.ok()) {
+            return r;
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_vocab_shortlist_line(std::string_view line, std::string_view path,
+                                        uint32_t vocab_size, std::vector<uint32_t>& ids) {
+    if (const size_t hash = line.find('#'); hash != std::string_view::npos) {
+        if (auto chk = validate_vocab_comment_n_vocab(line.substr(hash + 1U), vocab_size);
+            !chk.ok()) {
+            return chk;
+        }
+        line = line.substr(0U, hash);
+    }
+
+    size_t pos = 0U;
+    while (pos < line.size()) {
+        while (pos < line.size() && is_ascii_space(line[pos])) {
+            ++pos;
+        }
+        if (pos >= line.size()) {
+            break;
+        }
+        const size_t tok_start = pos;
+        while (pos < line.size() && !is_ascii_space(line[pos])) {
+            ++pos;
+        }
+        const std::string_view tok = line.substr(tok_start, pos - tok_start);
+        uint64_t raw_id = 0ULL;
+        if (const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), raw_id);
+            ec != std::errc{} || ptr != tok.data() + tok.size()) {
+            return Result<bool>::failure(
+                std::format("invalid token ID '{}' in drafter_vocab file '{}'", tok, path));
+        }
+        if (raw_id >= vocab_size) {
+            return Result<bool>::failure(
+                std::format("drafter_vocab token ID {} out of bounds [0, {})", raw_id, vocab_size));
+        }
+        ids.push_back(static_cast<uint32_t>(raw_id));
     }
     return Result<bool>::success(true);
 }
@@ -463,54 +515,22 @@ Result<std::vector<uint32_t>> load_dflash2_shortlist_ids(const ConvertOptions& o
         return Result<std::vector<uint32_t>>::success(std::move(ids));
     }
 
-    auto bytes_res = read_file_bytes(std::filesystem::path(options.drafter_vocab_path));
-    if (!bytes_res.ok()) {
-        return Result<std::vector<uint32_t>>::failure(std::move(bytes_res.error));
+    auto text_res = read_file_text(std::filesystem::path(options.drafter_vocab_path));
+    if (!text_res.ok()) {
+        return Result<std::vector<uint32_t>>::failure(std::move(text_res.error));
     }
-    const std::string_view text(reinterpret_cast<const char*>(bytes_res.value->data()),
-                                bytes_res.value->size());
+    const std::string_view text = *text_res.value;
 
     std::vector<uint32_t> ids;
     size_t line_start = 0U;
     while (line_start < text.size()) {
         const size_t nl = text.find('\n', line_start);
         const size_t line_end = (nl == std::string_view::npos) ? text.size() : nl;
-        std::string_view line = text.substr(line_start, line_end - line_start);
+        const std::string_view line = text.substr(line_start, line_end - line_start);
         line_start = (nl == std::string_view::npos) ? text.size() : (nl + 1U);
-
-        if (const size_t hash = line.find('#'); hash != std::string_view::npos) {
-            if (auto chk = validate_vocab_comment_n_vocab(line.substr(hash + 1U), vocab_size);
-                !chk.ok()) {
-                return Result<std::vector<uint32_t>>::failure(std::move(chk.error));
-            }
-            line = line.substr(0U, hash);
-        }
-
-        size_t pos = 0U;
-        while (pos < line.size()) {
-            while (pos < line.size() && is_ascii_space(line[pos])) {
-                ++pos;
-            }
-            if (pos >= line.size()) {
-                break;
-            }
-            const size_t tok_start = pos;
-            while (pos < line.size() && !is_ascii_space(line[pos])) {
-                ++pos;
-            }
-            const std::string_view tok = line.substr(tok_start, pos - tok_start);
-            uint64_t raw_id = 0ULL;
-            const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), raw_id);
-            if (ec != std::errc{} || ptr != tok.data() + tok.size()) {
-                return Result<std::vector<uint32_t>>::failure(
-                    std::format("invalid token ID '{}' in drafter_vocab file '{}'", tok,
-                                options.drafter_vocab_path));
-            }
-            if (raw_id >= vocab_size) {
-                return Result<std::vector<uint32_t>>::failure(std::format(
-                    "drafter_vocab token ID {} out of bounds [0, {})", raw_id, vocab_size));
-            }
-            ids.push_back(static_cast<uint32_t>(raw_id));
+        if (auto r = parse_vocab_shortlist_line(line, options.drafter_vocab_path, vocab_size, ids);
+            !r.ok()) {
+            return Result<std::vector<uint32_t>>::failure(std::move(r.error));
         }
     }
 
@@ -572,11 +592,18 @@ Result<std::vector<uint8_t>> pack_dflash2_vocab_section(uint32_t vocab_size,
     return Result<std::vector<uint8_t>>::success(std::move(blob));
 }
 
-Result<bool> append_dflash2_linear(const SafetensorsCheckpoint& ckpt, Dflash2BodyCodec body_codec,
-                                   const std::string& dst_name,
+struct Dflash2PlanCtx {
+    const ConvertOptions* options = nullptr;
+    const SafetensorsCheckpoint* ckpt = nullptr;
+    DrafterPlan* drafter = nullptr;
+    size_t* out_quantized = nullptr;
+};
+
+Result<bool> append_dflash2_linear(const Dflash2PlanCtx& ctx, const std::string& dst_name,
                                    const std::vector<SliceSpec>& slices, uint64_t expected_rows,
-                                   uint64_t expected_cols, DrafterPlan& drafter,
-                                   size_t& out_quantized) {
+                                   uint64_t expected_cols) {
+    const SafetensorsCheckpoint& ckpt = *ctx.ckpt;
+    DrafterPlan& drafter = *ctx.drafter;
     for (const SliceSpec& slice : slices) {
         const TensorInfo* info = ckpt.find(slice.src_name);
         if (info == nullptr) {
@@ -591,7 +618,7 @@ Result<bool> append_dflash2_linear(const SafetensorsCheckpoint& ckpt, Dflash2Bod
 
     // DFlash 2 tensors always use layer_index = -1 so target Qwen4 --calibration-dir shards are
     // never misapplied to DFlash 2 layers.
-    auto pt = (body_codec == Dflash2BodyCodec::Nvfp4Planes)
+    auto pt = (ctx.options->dflash2_body_codec == Dflash2BodyCodec::Nvfp4Planes)
                   ? plan_nvfp4_tensor(ckpt, dst_name, slices, drafter.section_size, -1,
                                       kSectionDrafterDflash2)
                   : plan_fp8_tensor(ckpt, dst_name, slices, drafter.section_size, -1,
@@ -605,28 +632,19 @@ Result<bool> append_dflash2_linear(const SafetensorsCheckpoint& ckpt, Dflash2Bod
                                                  dst_name, expected_rows, expected_cols));
     }
     drafter.tensors.push_back(std::move(*pt.value));
-    ++out_quantized;
+    ++(*ctx.out_quantized);
     return Result<bool>::success(true);
 }
 
-Result<bool> plan_dflash2_layer(const ConvertOptions& options, const SafetensorsCheckpoint& ckpt,
-                                const Dflash2Config& cfg, std::string_view src_root,
-                                uint32_t layer_idx, DrafterPlan& drafter, size_t& out_quantized) {
+Result<bool> plan_dflash2_layer_attention(const Dflash2PlanCtx& ctx, const Dflash2Config& cfg,
+                                          const std::string& dst_p, const std::string& src_p,
+                                          SectionTensorSink sink) {
+    const SafetensorsCheckpoint& ckpt = *ctx.ckpt;
     const uint64_t hidden = cfg.hidden_size;
-    const uint64_t inter = cfg.intermediate_size;
     const uint64_t q_dim = static_cast<uint64_t>(cfg.num_heads) * cfg.head_dim;
     const uint64_t kv_dim = static_cast<uint64_t>(cfg.num_kv_heads) * cfg.head_dim;
-    const uint64_t conv_rows = static_cast<uint64_t>(cfg.conv_kernel_size) * 2ULL;
-    const uint64_t conv_groups = hidden / cfg.conv_group_size;
-    const uint64_t conv_proj_rows = conv_rows * conv_groups;
-
-    const std::string dst_p = std::format("{}layers.{}.", kDflash2TensorPrefix, layer_idx);
-    const std::string src_p = std::format("{}layers.{}.", src_root, layer_idx);
-    const SectionTensorSink sink{
-        .section = kSectionDrafterDflash2,
-        .cursor = &drafter.section_size,
-        .tensors = &drafter.tensors,
-    };
+    const uint64_t conv_proj_rows =
+        static_cast<uint64_t>(cfg.conv_kernel_size) * 2ULL * (hidden / cfg.conv_group_size);
 
     const std::array<uint64_t, 1> hidden_1d{hidden};
     const std::array<uint64_t, 1> head_1d{cfg.head_dim};
@@ -650,37 +668,37 @@ Result<bool> plan_dflash2_layer(const ConvertOptions& options, const Safetensors
         return r;
     }
 
-    if (options.dflash2_fuse_qkv) {
+    if (ctx.options->dflash2_fuse_qkv) {
         if (auto r = append_dflash2_linear(
-                ckpt, options.dflash2_body_codec, dst_p + "self_attn.qkv_proj.weight",
+                ctx, dst_p + "self_attn.qkv_proj.weight",
                 {
                     {.label = "q_proj", .src_name = src_p + "self_attn.q_proj.weight"},
                     {.label = "k_proj", .src_name = src_p + "self_attn.k_proj.weight"},
                     {.label = "v_proj", .src_name = src_p + "self_attn.v_proj.weight"},
                 },
-                q_dim + (2ULL * kv_dim), hidden, drafter, out_quantized);
+                q_dim + (2ULL * kv_dim), hidden);
             !r.ok()) {
             return r;
         }
     } else {
         if (auto r = append_dflash2_linear(
-                ckpt, options.dflash2_body_codec, dst_p + "self_attn.q_proj.weight",
-                {{.label = "q_proj", .src_name = src_p + "self_attn.q_proj.weight"}}, q_dim, hidden,
-                drafter, out_quantized);
+                ctx, dst_p + "self_attn.q_proj.weight",
+                {{.label = "q_proj", .src_name = src_p + "self_attn.q_proj.weight"}}, q_dim,
+                hidden);
             !r.ok()) {
             return r;
         }
         if (auto r = append_dflash2_linear(
-                ckpt, options.dflash2_body_codec, dst_p + "self_attn.k_proj.weight",
+                ctx, dst_p + "self_attn.k_proj.weight",
                 {{.label = "k_proj", .src_name = src_p + "self_attn.k_proj.weight"}}, kv_dim,
-                hidden, drafter, out_quantized);
+                hidden);
             !r.ok()) {
             return r;
         }
         if (auto r = append_dflash2_linear(
-                ckpt, options.dflash2_body_codec, dst_p + "self_attn.v_proj.weight",
+                ctx, dst_p + "self_attn.v_proj.weight",
                 {{.label = "v_proj", .src_name = src_p + "self_attn.v_proj.weight"}}, kv_dim,
-                hidden, drafter, out_quantized);
+                hidden);
             !r.ok()) {
             return r;
         }
@@ -696,13 +714,24 @@ Result<bool> plan_dflash2_layer(const ConvertOptions& options, const Safetensors
         !r.ok()) {
         return r;
     }
-    if (auto r = append_dflash2_linear(
-            ckpt, options.dflash2_body_codec, dst_p + "self_attn.o_proj.weight",
-            {{.label = "o_proj", .src_name = src_p + "self_attn.o_proj.weight"}}, hidden, q_dim,
-            drafter, out_quantized);
-        !r.ok()) {
-        return r;
-    }
+    return append_dflash2_linear(
+        ctx, dst_p + "self_attn.o_proj.weight",
+        {{.label = "o_proj", .src_name = src_p + "self_attn.o_proj.weight"}}, hidden, q_dim);
+}
+
+Result<bool> plan_dflash2_layer_mlp(const Dflash2PlanCtx& ctx, const Dflash2Config& cfg,
+                                    const std::string& dst_p, const std::string& src_p,
+                                    SectionTensorSink sink) {
+    const SafetensorsCheckpoint& ckpt = *ctx.ckpt;
+    const uint64_t hidden = cfg.hidden_size;
+    const uint64_t inter = cfg.intermediate_size;
+    const uint64_t conv_proj_rows =
+        static_cast<uint64_t>(cfg.conv_kernel_size) * 2ULL * (hidden / cfg.conv_group_size);
+
+    const std::array<uint64_t, 1> hidden_1d{hidden};
+    const std::array<uint64_t, 3> base_k_3d{2ULL, cfg.conv_kernel_size, hidden};
+    const std::array<uint64_t, 2> kproj_2d{conv_proj_rows, hidden};
+
     if (auto r =
             append_bf16_checked_tensor(ckpt, dst_p + "post_attention_layernorm.weight",
                                        src_p + "post_attention_layernorm.weight", hidden_1d, sink);
@@ -721,38 +750,52 @@ Result<bool> plan_dflash2_layer(const ConvertOptions& options, const Safetensors
         return r;
     }
 
-    if (options.fuse_gate_up) {
+    if (ctx.options->fuse_gate_up) {
         if (auto r = append_dflash2_linear(
-                ckpt, options.dflash2_body_codec, dst_p + "mlp.gate_up_proj.weight",
+                ctx, dst_p + "mlp.gate_up_proj.weight",
                 {
                     {.label = "gate_proj", .src_name = src_p + "mlp.gate_proj.weight"},
                     {.label = "up_proj", .src_name = src_p + "mlp.up_proj.weight"},
                 },
-                inter * 2ULL, hidden, drafter, out_quantized);
+                inter * 2ULL, hidden);
             !r.ok()) {
             return r;
         }
     } else {
         if (auto r = append_dflash2_linear(
-                ckpt, options.dflash2_body_codec, dst_p + "mlp.gate_proj.weight",
-                {{.label = "gate_proj", .src_name = src_p + "mlp.gate_proj.weight"}}, inter, hidden,
-                drafter, out_quantized);
+                ctx, dst_p + "mlp.gate_proj.weight",
+                {{.label = "gate_proj", .src_name = src_p + "mlp.gate_proj.weight"}}, inter,
+                hidden);
             !r.ok()) {
             return r;
         }
         if (auto r = append_dflash2_linear(
-                ckpt, options.dflash2_body_codec, dst_p + "mlp.up_proj.weight",
-                {{.label = "up_proj", .src_name = src_p + "mlp.up_proj.weight"}}, inter, hidden,
-                drafter, out_quantized);
+                ctx, dst_p + "mlp.up_proj.weight",
+                {{.label = "up_proj", .src_name = src_p + "mlp.up_proj.weight"}}, inter, hidden);
             !r.ok()) {
             return r;
         }
     }
 
     return append_dflash2_linear(
-        ckpt, options.dflash2_body_codec, dst_p + "mlp.down_proj.weight",
-        {{.label = "down_proj", .src_name = src_p + "mlp.down_proj.weight"}}, hidden, inter,
-        drafter, out_quantized);
+        ctx, dst_p + "mlp.down_proj.weight",
+        {{.label = "down_proj", .src_name = src_p + "mlp.down_proj.weight"}}, hidden, inter);
+}
+
+Result<bool> plan_dflash2_layer(const Dflash2PlanCtx& ctx, const Dflash2Config& cfg,
+                                std::string_view src_root, uint32_t layer_idx) {
+    const std::string dst_p = std::format("{}layers.{}.", kDflash2TensorPrefix, layer_idx);
+    const std::string src_p = std::format("{}layers.{}.", src_root, layer_idx);
+    const SectionTensorSink sink{
+        .section = kSectionDrafterDflash2,
+        .cursor = &ctx.drafter->section_size,
+        .tensors = &ctx.drafter->tensors,
+    };
+
+    if (auto r = plan_dflash2_layer_attention(ctx, cfg, dst_p, src_p, sink); !r.ok()) {
+        return r;
+    }
+    return plan_dflash2_layer_mlp(ctx, cfg, dst_p, src_p, sink);
 }
 
 struct Dflash2MetaFootprints {
@@ -880,12 +923,18 @@ Result<DrafterPlan> plan_drafter_dflash2(const ConvertOptions& options,
     const std::array<uint64_t, 2> sel_proj_2d{cfg.selector_rank, cfg.hidden_size};
     const std::array<uint64_t, 2> codebook_2d{cfg.vocab_size, cfg.selector_rank};
 
+    const Dflash2PlanCtx plan_ctx{
+        .options = &options,
+        .ckpt = &drafter_ckpt,
+        .drafter = &drafter,
+        .out_quantized = &out_quantized_tensors,
+    };
+
     // 1. VRAM-resident body tensors placed contiguously in [0, vram_body_bytes).
     if (auto r = append_dflash2_linear(
-            drafter_ckpt, options.dflash2_body_codec,
-            std::format("{}fc.weight", kDflash2TensorPrefix),
+            plan_ctx, std::format("{}fc.weight", kDflash2TensorPrefix),
             {{.label = "fc", .src_name = std::format("{}fc.weight", src_root)}}, cfg.hidden_size,
-            fc_in_cols, drafter, out_quantized_tensors);
+            fc_in_cols);
         !r.ok()) {
         return Result<DrafterPlan>::failure(std::move(r.error));
     }
@@ -897,9 +946,7 @@ Result<DrafterPlan> plan_drafter_dflash2(const ConvertOptions& options,
     }
 
     for (uint32_t i = 0U; i < cfg.num_layers; ++i) {
-        if (auto r = plan_dflash2_layer(options, drafter_ckpt, cfg, src_root, i, drafter,
-                                        out_quantized_tensors);
-            !r.ok()) {
+        if (auto r = plan_dflash2_layer(plan_ctx, cfg, src_root, i); !r.ok()) {
             return Result<DrafterPlan>::failure(std::move(r.error));
         }
     }
@@ -973,8 +1020,8 @@ Result<DrafterPlan> plan_drafter_dflash2(const ConvertOptions& options,
         return Result<DrafterPlan>::failure(std::move(r.error));
     }
 
-    uint64_t expected_section_size = 0ULL;
-    if (!checked_add_u64(vram_body_bytes, pinned_codebook_bytes, expected_section_size) ||
+    if (uint64_t expected_section_size = 0ULL;
+        !checked_add_u64(vram_body_bytes, pinned_codebook_bytes, expected_section_size) ||
         drafter.section_size != expected_section_size) {
         return Result<DrafterPlan>::failure(
             std::format("DFlash 2 section size ({}) does not equal vram_body_bytes ({}) + "

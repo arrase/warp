@@ -1514,10 +1514,10 @@ warp_status_t Gemma4MtpDrafter::stage_request_inputs(const NeuralDraftRequest& r
 
     if (has_swa_layers_) {
         const size_t entries_per_seq =
-            static_cast<size_t>(request.max_swa_blocks_per_seq) *
+            static_cast<size_t>(request.kv.max_swa_blocks_per_seq) *
             static_cast<size_t>(std::max(1, swa_geom_.block_ids_per_logical_block));
         const uint32_t* src =
-            request.d_swa_block_table + (static_cast<size_t>(request.seq_id) * entries_per_seq);
+            request.kv.d_swa_block_table + (static_cast<size_t>(request.seq_id) * entries_per_seq);
         if (const cudaError_t err =
                 cudaMemcpyAsync(d_in_swa_block_table_, src, entries_per_seq * sizeof(uint32_t),
                                 cudaMemcpyDeviceToDevice, stream);
@@ -1528,10 +1528,10 @@ warp_status_t Gemma4MtpDrafter::stage_request_inputs(const NeuralDraftRequest& r
 
     if (has_global_layers_) {
         const size_t entries_per_seq =
-            static_cast<size_t>(request.max_global_blocks_per_seq) *
+            static_cast<size_t>(request.kv.max_global_blocks_per_seq) *
             static_cast<size_t>(std::max(1, global_geom_.block_ids_per_logical_block));
-        const uint32_t* src =
-            request.d_global_block_table + (static_cast<size_t>(request.seq_id) * entries_per_seq);
+        const uint32_t* src = request.kv.d_global_block_table +
+                              (static_cast<size_t>(request.seq_id) * entries_per_seq);
         if (const cudaError_t err =
                 cudaMemcpyAsync(d_in_global_block_table_, src, entries_per_seq * sizeof(uint32_t),
                                 cudaMemcpyDeviceToDevice, stream);
@@ -1860,13 +1860,13 @@ warp_status_t Gemma4MtpDrafter::draft_tokens(const NeuralDraftRequest& request,
         return WARP_ERR_INVALID_ARG;
     }
     if (has_swa_layers_ &&
-        (request.d_swa_block_table == nullptr || request.max_swa_blocks_per_seq <= 0 ||
-         request.max_swa_blocks_per_seq > max_swa_blocks_cap_)) {
+        (request.kv.d_swa_block_table == nullptr || request.kv.max_swa_blocks_per_seq <= 0 ||
+         request.kv.max_swa_blocks_per_seq > max_swa_blocks_cap_)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (has_global_layers_ &&
-        (request.d_global_block_table == nullptr || request.max_global_blocks_per_seq <= 0 ||
-         request.max_global_blocks_per_seq > max_global_blocks_cap_)) {
+        (request.kv.d_global_block_table == nullptr || request.kv.max_global_blocks_per_seq <= 0 ||
+         request.kv.max_global_blocks_per_seq > max_global_blocks_cap_)) {
         return WARP_ERR_INVALID_ARG;
     }
 

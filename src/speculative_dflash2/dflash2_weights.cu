@@ -326,12 +326,13 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
     }
 
     uint64_t expected_sec_size = 0ULL;
-    if (!checked_add_u64(cfg.vram_body_bytes, cfg.pinned_codebook_bytes, expected_sec_size) ||
+    if (!checked_add_u64(cfg.artifact.vram_body_bytes, cfg.artifact.pinned_codebook_bytes,
+                         expected_sec_size) ||
         sec_dflash2->size != expected_sec_size) {
-        return Result<std::unique_ptr<DFlash2Weights>>::failure(
-            std::format("drafter/dflash2 section size ({}) != vram_body_bytes ({}) + "
-                        "pinned_codebook_bytes ({})",
-                        sec_dflash2->size, cfg.vram_body_bytes, cfg.pinned_codebook_bytes));
+        return Result<std::unique_ptr<DFlash2Weights>>::failure(std::format(
+            "drafter/dflash2 section size ({}) != vram_body_bytes ({}) + "
+            "pinned_codebook_bytes ({})",
+            sec_dflash2->size, cfg.artifact.vram_body_bytes, cfg.artifact.pinned_codebook_bytes));
     }
 
     auto vocab_bytes_res = warp_file.read_section_bytes(kSectionDrafterVocab);
@@ -349,9 +350,9 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
             std::format("failed to parse drafter/vocab section (status={})", static_cast<int>(st)));
     }
     if (vocab_table.vocab_size != cfg.vocab_size ||
-        vocab_table.shortlist_count != cfg.vocab_shortlist_size ||
-        vocab_table.ctx_ring_rows != cfg.ctx_ring_rows ||
-        vocab_table.padded_rows != cfg.padded_head_rows) {
+        vocab_table.shortlist_count != cfg.shortlist.vocab_shortlist_size ||
+        vocab_table.ctx_ring_rows != cfg.shortlist.ctx_ring_rows ||
+        vocab_table.padded_rows != cfg.shortlist.padded_head_rows) {
         return Result<std::unique_ptr<DFlash2Weights>>::failure(
             "drafter/vocab geometry disagrees with meta.drafter");
     }
@@ -366,10 +367,10 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
 
     hc::LayerTapConfig tap_cfg{};
     tap_cfg.tap_layers.fill(0U);
-    for (uint32_t i = 0U; i < cfg.num_target_layers; ++i) {
-        tap_cfg.tap_layers[i] = cfg.target_layer_ids[i] + 1U;
+    for (uint32_t i = 0U; i < cfg.taps.num_target_layers; ++i) {
+        tap_cfg.tap_layers[i] = cfg.taps.target_layer_ids[i] + 1U;
     }
-    tap_cfg.num_tap_layers = cfg.num_target_layers;
+    tap_cfg.num_tap_layers = cfg.taps.num_target_layers;
     tap_cfg.hidden_size = cfg.hidden_size;
     tap_cfg.prefill_lane_capacity = kDflash2DefaultTapPrefillCap;
     tap_cfg.decode_lane_capacity = kDflash2DefaultTapDecodeCap;
@@ -443,16 +444,17 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
 
     // Resolve all VRAM body tensor views against fixed_arena_.base_va() [0, vram_body_bytes).
     auto* const fixed_base = reinterpret_cast<std::byte*>(out->fixed_arena_.base_va());
-    const uint64_t body_bytes = cfg.vram_body_bytes;
+    const uint64_t body_bytes = cfg.artifact.vram_body_bytes;
     const auto h_u64 = static_cast<uint64_t>(cfg.hidden_size);
     const auto inter_u64 = static_cast<uint64_t>(cfg.intermediate_size);
     const auto q_dim_u64 =
         static_cast<uint64_t>(cfg.num_heads) * static_cast<uint64_t>(cfg.head_dim);
     const auto kv_dim_u64 =
         static_cast<uint64_t>(cfg.num_kv_heads) * static_cast<uint64_t>(cfg.head_dim);
-    const auto conv_proj_rows = 4ULL * static_cast<uint64_t>(cfg.hidden_size / cfg.conv_group_size);
+    const auto conv_proj_rows =
+        4ULL * static_cast<uint64_t>(cfg.hidden_size / cfg.selector.conv_group_size);
     const auto fc_in_cols =
-        static_cast<int64_t>(cfg.num_target_layers) * static_cast<int64_t>(cfg.hidden_size);
+        static_cast<int64_t>(cfg.taps.num_target_layers) * static_cast<int64_t>(cfg.hidden_size);
 
     std::vector<PendingFp8ScaleRef> fp8_pending;
     out->layers_.resize(cfg.num_layers);
@@ -466,10 +468,11 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
 
     const std::array<uint64_t, 1U> hidden_1d{h_u64};
     const std::array<uint64_t, 1U> head_1d{static_cast<uint64_t>(cfg.head_dim)};
-    const std::array<uint64_t, 3U> conv_base_3d{2ULL, static_cast<uint64_t>(cfg.conv_kernel_size),
-                                                h_u64};
+    const std::array<uint64_t, 3U> conv_base_3d{
+        2ULL, static_cast<uint64_t>(cfg.selector.conv_kernel_size), h_u64};
     const std::array<uint64_t, 2U> conv_proj_2d{conv_proj_rows, h_u64};
-    const std::array<uint64_t, 2U> sel_proj_2d{static_cast<uint64_t>(cfg.selector_rank), h_u64};
+    const std::array<uint64_t, 2U> sel_proj_2d{static_cast<uint64_t>(cfg.selector.selector_rank),
+                                               h_u64};
 
     auto hnorm_res = resolve_bf16_body_tensor(idx, "drafter.dflash2.hidden_norm.weight", fixed_base,
                                               body_bytes, hidden_1d, false);
@@ -607,13 +610,13 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
 
     auto pred_off = resolve_codebook_rel_offset(
         idx, "drafter.dflash2.candidate_selector.predecessor_codebook", body_bytes,
-        sec_dflash2->size, cfg.vocab_size, cfg.selector_rank);
+        sec_dflash2->size, cfg.vocab_size, cfg.selector.selector_rank);
     if (!pred_off.ok()) {
         return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(pred_off.error));
     }
     auto succ_off = resolve_codebook_rel_offset(
         idx, "drafter.dflash2.candidate_selector.successor_codebook", body_bytes, sec_dflash2->size,
-        cfg.vocab_size, cfg.selector_rank);
+        cfg.vocab_size, cfg.selector.selector_rank);
     if (!succ_off.ok()) {
         return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(succ_off.error));
     }
@@ -655,7 +658,8 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
     size_t off_beta_zero = 0U;
     size_t off_fp8_scales = 0U;
     size_t off_drafter_scratch = 0U;
-    const size_t row_ids_bytes = static_cast<size_t>(cfg.padded_head_rows) * sizeof(int32_t);
+    const size_t row_ids_bytes =
+        static_cast<size_t>(cfg.shortlist.padded_head_rows) * sizeof(int32_t);
     const size_t mask_embed_bytes = static_cast<size_t>(cfg.hidden_size) * sizeof(__nv_bfloat16);
     const size_t fp8_scales_bytes = out->fp8_host_scales_.size() * kScratchAlign;
     const bool ws_ok =
@@ -752,9 +756,9 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
 
         // 1. Stream contiguous VRAM body [0, vram_body_bytes) directly into fixed_arena_.
         if (auto sr = WarpVramStreamer::stream_range(
-                wf, section_offset_, config_.vram_body_bytes, config_.vram_body_bytes,
-                reinterpret_cast<void*>(fixed_arena_.base_va()),
-                static_cast<size_t>(config_.vram_body_bytes));
+                wf, section_offset_, config_.artifact.vram_body_bytes,
+                config_.artifact.vram_body_bytes, reinterpret_cast<void*>(fixed_arena_.base_va()),
+                static_cast<size_t>(config_.artifact.vram_body_bytes));
             !sr.ok()) {
             unmap_all_rollback();
             return WARP_ERR_IO;
@@ -764,8 +768,9 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
         PinnedLoadOptions pin_opts{};
         pin_opts.register_mode = HostRegisterMode::PortableMapped;
         pin_opts.register_order = RegisterOrder::PostRead;
-        auto pin_res = PinnedWarpLoader::load_range(wf, section_offset_ + config_.vram_body_bytes,
-                                                    config_.pinned_codebook_bytes, pin_opts);
+        auto pin_res =
+            PinnedWarpLoader::load_range(wf, section_offset_ + config_.artifact.vram_body_bytes,
+                                         config_.artifact.pinned_codebook_bytes, pin_opts);
         if (!pin_res.ok()) {
             unmap_all_rollback();
             return WARP_ERR_OUT_OF_MEMORY;
@@ -782,7 +787,8 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
         d_full_succ_cb_ = reinterpret_cast<const __nv_bfloat16*>(full_dev + succ_cb_rel_offset_);
 
         // 3. Gather 24,000-row VRAM base codebooks on CPU and upload H2D (0 numerical drift).
-        const size_t row_bytes = static_cast<size_t>(config_.selector_rank) * sizeof(__nv_bfloat16);
+        const size_t row_bytes =
+            static_cast<size_t>(config_.selector.selector_rank) * sizeof(__nv_bfloat16);
         const size_t shortlist_count = vocab_table_.base_ids.size();
         const size_t single_base_bytes = shortlist_count * row_bytes;
         std::vector<std::byte> host_base_cb(single_base_bytes);
@@ -858,7 +864,7 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
         }
 
         // 7. Upload initial padded d_row_ids [base_ids, ctx_ring, -1 sentinels].
-        std::vector<int32_t> init_rows(config_.padded_head_rows, -1);
+        std::vector<int32_t> init_rows(config_.shortlist.padded_head_rows, -1);
         if (const warp_status_t st = ctx_rows_.build_padded_row_ids(init_rows); st != WARP_OK) {
             unmap_all_rollback();
             return st;
@@ -874,7 +880,8 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
         // 8. Allocate tiny pinned host staging + event for async dynamic ctx_rows updates.
         void* raw_ctx_stage = nullptr;
         if (const cudaError_t err = cudaHostAlloc(
-                &raw_ctx_stage, static_cast<size_t>(config_.ctx_ring_rows) * sizeof(int32_t),
+                &raw_ctx_stage,
+                static_cast<size_t>(config_.shortlist.ctx_ring_rows) * sizeof(int32_t),
                 cudaHostAllocPortable);
             err != cudaSuccess) {
             unmap_all_rollback();
@@ -1108,8 +1115,8 @@ warp_status_t DFlash2Weights::cache_mask_embed(const __nv_bfloat16* d_embed_toke
     }
 
     const __nv_bfloat16* const src =
-        d_embed_tokens_bf16 +
-        (static_cast<size_t>(config_.mask_token_id) * static_cast<size_t>(config_.hidden_size));
+        d_embed_tokens_bf16 + (static_cast<size_t>(config_.shortlist.mask_token_id) *
+                               static_cast<size_t>(config_.hidden_size));
     const size_t bytes = static_cast<size_t>(config_.hidden_size) * sizeof(__nv_bfloat16);
     if (const cudaError_t err =
             cudaMemcpyAsync(d_mask_embed_, src, bytes, cudaMemcpyDefault, stream);
@@ -1142,14 +1149,15 @@ warp_status_t DFlash2Weights::sync_ctx_rows_async(cudaStream_t stream) noexcept 
         }
     }
 
-    const std::span<int32_t> stage_span(h_ctx_ring_stage_, config_.ctx_ring_rows);
+    const std::span<int32_t> stage_span(h_ctx_ring_stage_, config_.shortlist.ctx_ring_rows);
     const std::optional<uint64_t> gen = ctx_rows_.try_begin_stage(stage_span);
     if (!gen.has_value()) {
         return WARP_OK;
     }
 
-    int32_t* const dst = d_row_ids_ + config_.vocab_shortlist_size;
-    const size_t copy_bytes = static_cast<size_t>(config_.ctx_ring_rows) * sizeof(int32_t);
+    int32_t* const dst = d_row_ids_ + config_.shortlist.vocab_shortlist_size;
+    const size_t copy_bytes =
+        static_cast<size_t>(config_.shortlist.ctx_ring_rows) * sizeof(int32_t);
     if (const cudaError_t err =
             cudaMemcpyAsync(dst, h_ctx_ring_stage_, copy_bytes, cudaMemcpyHostToDevice, stream);
         err != cudaSuccess) {

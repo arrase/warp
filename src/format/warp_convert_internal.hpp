@@ -188,6 +188,7 @@ struct CommonMetaInputs {
 };
 
 [[nodiscard]] Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path);
+[[nodiscard]] Result<std::string> read_file_text(const std::filesystem::path& path);
 [[nodiscard]] Result<nlohmann::json> read_json_file(const std::filesystem::path& path);
 [[nodiscard]] Result<nlohmann::json> read_optional_json_file(const std::filesystem::path& path);
 [[nodiscard]] Result<nlohmann::json> read_optional_text_file(const std::filesystem::path& path);
@@ -341,8 +342,8 @@ struct Moe3DLayerSpec {
 [[nodiscard]] inline Nvfp4QuantMethod
 resolve_tensor_nvfp4_method(const ConvertOptions& options, std::string_view section) noexcept {
     if (section == kSectionDrafterDflash2) {
-        return (options.nvfp4_method == Nvfp4QuantMethod::Rtn) ? Nvfp4QuantMethod::Rtn
-                                                               : Nvfp4QuantMethod::FourOverSix;
+        using enum Nvfp4QuantMethod;
+        return (options.nvfp4_method == Rtn) ? Rtn : FourOverSix;
     }
     return options.nvfp4_method;
 }
@@ -350,8 +351,8 @@ resolve_tensor_nvfp4_method(const ConvertOptions& options, std::string_view sect
 [[nodiscard]] inline Fp8QuantMethod resolve_tensor_fp8_method(const ConvertOptions& options,
                                                               std::string_view section) noexcept {
     if (section == kSectionDrafterDflash2) {
-        return (options.fp8_method == Fp8QuantMethod::Mse) ? Fp8QuantMethod::Mse
-                                                           : Fp8QuantMethod::Absmax;
+        using enum Fp8QuantMethod;
+        return (options.fp8_method == Mse) ? Mse : Absmax;
     }
     return options.fp8_method;
 }

@@ -45,14 +45,86 @@ SyntheticTensor make_i64_tensor(std::string name, std::vector<int64_t> values) {
     return t;
 }
 
+uint32_t read_vocab_token_id(std::span<const std::byte> blob, size_t index) {
+    const size_t offset = sizeof(Dflash2VocabHeader) + (index * sizeof(uint32_t));
+    uint32_t val = 0U;
+    std::memcpy(&val, blob.subspan(offset, sizeof(val)).data(), sizeof(val));
+    return val;
+}
+
+void write_vocab_token_id(std::span<std::byte> blob, size_t index, uint32_t val) {
+    const size_t offset = sizeof(Dflash2VocabHeader) + (index * sizeof(uint32_t));
+    std::memcpy(blob.subspan(offset, sizeof(val)).data(), &val, sizeof(val));
+}
+
+void append_tiny_qwen4_ple_tensors(const std::string& lp, uint64_t seed, uint64_t hc_hidden,
+                                   std::vector<SyntheticTensor>& tensors) {
+    constexpr uint64_t kPleEmbedDim = 512ULL;
+    constexpr uint64_t kPleRows = 16ULL;
+
+    tensors.push_back(
+        make_bf16_tensor(lp + "ple.key_proj.weight", {hc_hidden, kPleEmbedDim}, seed + 1U));
+    tensors.push_back(
+        make_bf16_tensor(lp + "ple.value_proj.weight", {kTinyHidden, kPleEmbedDim}, seed + 2U));
+    tensors.push_back(make_bf16_tensor(lp + "ple.norm_key.weight", {hc_hidden}, seed + 3U));
+    tensors.push_back(make_bf16_tensor(lp + "ple.norm_query.weight", {hc_hidden}, seed + 4U));
+    tensors.push_back(make_bf16_tensor(lp + "ple.norm_conv.weight", {hc_hidden}, seed + 5U));
+    tensors.push_back(
+        make_bf16_tensor(lp + "ple.conv1d.weight", {hc_hidden, 1ULL, 4ULL}, seed + 6U));
+    tensors.push_back(
+        make_i64_tensor(lp + "ple.ple_embedding.layer_multipliers", {101LL, 203LL, 305LL}));
+    tensors.push_back(
+        make_i64_tensor(lp + "ple.ple_embedding.ngram_heads_offsets", {0LL, 4LL, 8LL, 12LL}));
+    tensors.push_back(
+        make_i64_tensor(lp + "ple.ple_embedding.ngram_heads_vocab_sizes", {4LL, 4LL, 4LL, 4LL}));
+    tensors.push_back(make_bf16_tensor(lp + "ple.ple_embedding.ngram_embedding.weight",
+                                       {kPleRows, ple::kPleRowDim}, seed + 7U));
+}
+
+void append_tiny_qwen4_layer_attn(const std::string& lp, uint32_t layer_idx, uint64_t seed,
+                                  std::vector<SyntheticTensor>& tensors) {
+    if (layer_idx + 1U < kTinyQwenLayers) {
+        tensors.push_back(make_bf16_tensor(lp + "linear_attn.in_proj_qkv.weight",
+                                           {256ULL, kTinyHidden}, seed + 20U));
+        tensors.push_back(make_bf16_tensor(lp + "linear_attn.in_proj_z.weight",
+                                           {128ULL, kTinyHidden}, seed + 21U));
+        tensors.push_back(
+            make_bf16_tensor(lp + "linear_attn.in_proj_a.weight", {8ULL, kTinyHidden}, seed + 22U));
+        tensors.push_back(
+            make_bf16_tensor(lp + "linear_attn.in_proj_b.weight", {8ULL, kTinyHidden}, seed + 23U));
+        tensors.push_back(
+            make_bf16_tensor(lp + "linear_attn.conv1d.weight", {256ULL, 1ULL, 4ULL}, seed + 24U));
+        tensors.push_back(make_f32_tensor(lp + "linear_attn.A_log", {8ULL}, seed + 25U));
+        tensors.push_back(make_f32_tensor(lp + "linear_attn.dt_bias", {8ULL}, seed + 26U));
+        tensors.push_back(make_f32_tensor(lp + "linear_attn.norm.weight", {64ULL}, seed + 27U));
+        tensors.push_back(make_bf16_tensor(lp + "linear_attn.out_proj.weight",
+                                           {kTinyHidden, 128ULL}, seed + 28U));
+        return;
+    }
+    tensors.push_back(
+        make_bf16_tensor(lp + "self_attn.q_proj.weight", {512ULL, kTinyHidden}, seed + 20U));
+    tensors.push_back(
+        make_bf16_tensor(lp + "self_attn.k_proj.weight", {64ULL, kTinyHidden}, seed + 21U));
+    tensors.push_back(
+        make_bf16_tensor(lp + "self_attn.v_proj.weight", {64ULL, kTinyHidden}, seed + 22U));
+    tensors.push_back(make_bf16_tensor(lp + "self_attn.q_norm.weight", {64ULL}, seed + 23U));
+    tensors.push_back(make_bf16_tensor(lp + "self_attn.k_norm.weight", {64ULL}, seed + 24U));
+    tensors.push_back(
+        make_bf16_tensor(lp + "self_attn.o_proj.weight", {kTinyHidden, 256ULL}, seed + 25U));
+    tensors.push_back(make_bf16_tensor(lp + "self_attn.indexer.index_qk_proj.weight",
+                                       {160ULL, kTinyHidden}, seed + 26U));
+    tensors.push_back(
+        make_bf16_tensor(lp + "self_attn.indexer.q_layernorm.weight", {32ULL}, seed + 27U));
+    tensors.push_back(
+        make_bf16_tensor(lp + "self_attn.indexer.k_layernorm.weight", {32ULL}, seed + 28U));
+}
+
 std::vector<SyntheticTensor> build_tiny_qwen4_tensors() {
     constexpr uint64_t kHcCount = 4ULL;
     constexpr uint64_t kHcHidden = kHcCount * kTinyHidden;
     constexpr uint64_t kHcLowrank = 64ULL;
     constexpr uint64_t kNumExperts = 2ULL;
     constexpr uint64_t kMoeInter = 256ULL;
-    constexpr uint64_t kPleEmbedDim = 512ULL;
-    constexpr uint64_t kPleRows = 16ULL;
 
     const std::string pfx = "model.language_model.";
     std::vector<SyntheticTensor> tensors;
@@ -63,23 +135,7 @@ std::vector<SyntheticTensor> build_tiny_qwen4_tensors() {
         const uint64_t s = 100ULL + (static_cast<uint64_t>(l) * 50ULL);
 
         if (l == 1U) {
-            tensors.push_back(
-                make_bf16_tensor(lp + "ple.key_proj.weight", {kHcHidden, kPleEmbedDim}, s + 1U));
-            tensors.push_back(make_bf16_tensor(lp + "ple.value_proj.weight",
-                                               {kTinyHidden, kPleEmbedDim}, s + 2U));
-            tensors.push_back(make_bf16_tensor(lp + "ple.norm_key.weight", {kHcHidden}, s + 3U));
-            tensors.push_back(make_bf16_tensor(lp + "ple.norm_query.weight", {kHcHidden}, s + 4U));
-            tensors.push_back(make_bf16_tensor(lp + "ple.norm_conv.weight", {kHcHidden}, s + 5U));
-            tensors.push_back(
-                make_bf16_tensor(lp + "ple.conv1d.weight", {kHcHidden, 1ULL, 4ULL}, s + 6U));
-            tensors.push_back(
-                make_i64_tensor(lp + "ple.ple_embedding.layer_multipliers", {101LL, 203LL, 305LL}));
-            tensors.push_back(make_i64_tensor(lp + "ple.ple_embedding.ngram_heads_offsets",
-                                              {0LL, 4LL, 8LL, 12LL}));
-            tensors.push_back(make_i64_tensor(lp + "ple.ple_embedding.ngram_heads_vocab_sizes",
-                                              {4LL, 4LL, 4LL, 4LL}));
-            tensors.push_back(make_bf16_tensor(lp + "ple.ple_embedding.ngram_embedding.weight",
-                                               {kPleRows, ple::kPleRowDim}, s + 7U));
+            append_tiny_qwen4_ple_tensors(lp, s, kHcHidden, tensors);
         }
 
         for (const std::string_view hc : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
@@ -93,40 +149,7 @@ std::vector<SyntheticTensor> build_tiny_qwen4_tensors() {
                                                {kHcCount, kHcHidden}, s + 13U));
         }
 
-        if (l + 1U < kTinyQwenLayers) {
-            tensors.push_back(make_bf16_tensor(lp + "linear_attn.in_proj_qkv.weight",
-                                               {256ULL, kTinyHidden}, s + 20U));
-            tensors.push_back(make_bf16_tensor(lp + "linear_attn.in_proj_z.weight",
-                                               {128ULL, kTinyHidden}, s + 21U));
-            tensors.push_back(make_bf16_tensor(lp + "linear_attn.in_proj_a.weight",
-                                               {8ULL, kTinyHidden}, s + 22U));
-            tensors.push_back(make_bf16_tensor(lp + "linear_attn.in_proj_b.weight",
-                                               {8ULL, kTinyHidden}, s + 23U));
-            tensors.push_back(
-                make_bf16_tensor(lp + "linear_attn.conv1d.weight", {256ULL, 1ULL, 4ULL}, s + 24U));
-            tensors.push_back(make_f32_tensor(lp + "linear_attn.A_log", {8ULL}, s + 25U));
-            tensors.push_back(make_f32_tensor(lp + "linear_attn.dt_bias", {8ULL}, s + 26U));
-            tensors.push_back(make_f32_tensor(lp + "linear_attn.norm.weight", {64ULL}, s + 27U));
-            tensors.push_back(make_bf16_tensor(lp + "linear_attn.out_proj.weight",
-                                               {kTinyHidden, 128ULL}, s + 28U));
-        } else {
-            tensors.push_back(
-                make_bf16_tensor(lp + "self_attn.q_proj.weight", {512ULL, kTinyHidden}, s + 20U));
-            tensors.push_back(
-                make_bf16_tensor(lp + "self_attn.k_proj.weight", {64ULL, kTinyHidden}, s + 21U));
-            tensors.push_back(
-                make_bf16_tensor(lp + "self_attn.v_proj.weight", {64ULL, kTinyHidden}, s + 22U));
-            tensors.push_back(make_bf16_tensor(lp + "self_attn.q_norm.weight", {64ULL}, s + 23U));
-            tensors.push_back(make_bf16_tensor(lp + "self_attn.k_norm.weight", {64ULL}, s + 24U));
-            tensors.push_back(
-                make_bf16_tensor(lp + "self_attn.o_proj.weight", {kTinyHidden, 256ULL}, s + 25U));
-            tensors.push_back(make_bf16_tensor(lp + "self_attn.indexer.index_qk_proj.weight",
-                                               {160ULL, kTinyHidden}, s + 26U));
-            tensors.push_back(
-                make_bf16_tensor(lp + "self_attn.indexer.q_layernorm.weight", {32ULL}, s + 27U));
-            tensors.push_back(
-                make_bf16_tensor(lp + "self_attn.indexer.k_layernorm.weight", {32ULL}, s + 28U));
-        }
+        append_tiny_qwen4_layer_attn(lp, l, s, tensors);
 
         tensors.push_back(
             make_bf16_tensor(lp + "mlp.gate.weight", {kNumExperts, kTinyHidden}, s + 30U));
@@ -488,12 +511,8 @@ TEST(Dflash2FormatTest, EndToEndNvfp4AndFp8ConversionAndVerification) {
             12U, 13U, 14U, 15U, 16U, 42U, 88U, 99U, 128U, 199U, 250U, 255U,
         };
         for (size_t i = 0U; i < expected_ids.size(); ++i) {
-            uint32_t got = 0U;
-            std::memcpy(&got,
-                        vocab_bytes.value->data() + sizeof(Dflash2VocabHeader) +
-                            (i * sizeof(uint32_t)),
-                        sizeof(got));
-            EXPECT_EQ(got, expected_ids[i]) << "at index " << i;
+            EXPECT_EQ(read_vocab_token_id(*vocab_bytes.value, i), expected_ids[i])
+                << "at index " << i;
         }
 
         // Verify meta.drafter, capabilities, and footprint.
@@ -861,9 +880,7 @@ TEST(Dflash2FormatTest, VerifyTamperRedControlsCatchCorruption) {
     // 2. Duplicate token ID in drafter/vocab (with valid SHA-256).
     {
         std::vector<std::byte> bad_vocab = *orig_vocab_res.value;
-        const uint32_t dup_val = 0U;
-        std::memcpy(bad_vocab.data() + sizeof(Dflash2VocabHeader) + sizeof(uint32_t), &dup_val,
-                    sizeof(dup_val));
+        write_vocab_token_id(bad_vocab, 1U, 0U);
 
         const auto p = tmp.path / "tamper_vocab_dup.warp";
         rewrite_warp_replacing_section(base_warp, p, kSectionDrafterVocab, bad_vocab);
@@ -876,10 +893,7 @@ TEST(Dflash2FormatTest, VerifyTamperRedControlsCatchCorruption) {
     // 3. Out-of-bounds token ID in drafter/vocab (with valid SHA-256).
     {
         std::vector<std::byte> bad_vocab = *orig_vocab_res.value;
-        const uint32_t oob_val = kTinyVocab;
-        std::memcpy(bad_vocab.data() + sizeof(Dflash2VocabHeader) +
-                        ((kTinyVocab - 1U) * sizeof(uint32_t)),
-                    &oob_val, sizeof(oob_val));
+        write_vocab_token_id(bad_vocab, kTinyVocab - 1U, kTinyVocab);
 
         const auto p = tmp.path / "tamper_vocab_oob.warp";
         rewrite_warp_replacing_section(base_warp, p, kSectionDrafterVocab, bad_vocab);
@@ -970,8 +984,7 @@ TEST(Dflash2FormatTest, VerifyTamperRedControlsCatchCorruption) {
                                            (kTooSmall * sizeof(uint32_t)));
         std::memcpy(small_vocab.data(), &small_hdr, sizeof(small_hdr));
         for (uint32_t i = 0U; i < kTooSmall; ++i) {
-            std::memcpy(small_vocab.data() + sizeof(Dflash2VocabHeader) + (i * sizeof(uint32_t)),
-                        &i, sizeof(i));
+            write_vocab_token_id(small_vocab, i, i);
         }
 
         const auto p = tmp.path / "tamper_vocab_too_small.warp";
