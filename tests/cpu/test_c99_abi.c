@@ -865,9 +865,9 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_media_item_desc_t, byte_offset) == 24U);
     failures += check_cond("media_item_off_content_hash_hi",
                            offsetof(warp_media_item_desc_t, content_hash_hi) == 48U);
-    failures += check_cond("feasibility_size_216", sizeof(warp_feasibility_t) == 216U);
+    failures += check_cond("feasibility_size_232", sizeof(warp_feasibility_t) == 232U);
     failures += check_cond("model_config_size_80", sizeof(warp_model_config_t) == 80U);
-    failures += check_cond("model_load_result_size_336", sizeof(warp_model_load_result_t) == 336U);
+    failures += check_cond("model_load_result_size_352", sizeof(warp_model_load_result_t) == 352U);
     failures += check_cond("model_info_size_392", sizeof(warp_model_info_t) == 392U);
     failures += check_cond("engine_metrics_size_520", sizeof(warp_engine_metrics_t) == 520U);
 
@@ -893,6 +893,10 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_feasibility_t, host_ple_bytes) == 200U);
     failures += check_cond("feasibility_off_vram_gdn_slot_bytes",
                            offsetof(warp_feasibility_t, vram_gdn_slot_bytes) == 208U);
+    failures += check_cond("feasibility_off_pinned_drafter_bytes",
+                           offsetof(warp_feasibility_t, pinned_drafter_bytes) == 216U);
+    failures += check_cond("feasibility_off_vram_drafter_slot_bytes",
+                           offsetof(warp_feasibility_t, vram_drafter_slot_bytes) == 224U);
     failures += check_cond("model_config_off_target_residency",
                            offsetof(warp_model_config_t, target_residency) == 40U);
     failures +=
@@ -916,23 +920,23 @@ static int test_phase13_struct_layouts_and_enums(void) {
     failures += check_cond("model_load_result_off_feasibility",
                            offsetof(warp_model_load_result_t, feasibility) == 64U);
     failures += check_cond("model_load_result_off_vision_mode",
-                           offsetof(warp_model_load_result_t, vision_mode) == 280U);
+                           offsetof(warp_model_load_result_t, vision_mode) == 296U);
     failures += check_cond("model_load_result_off_audio_mode",
-                           offsetof(warp_model_load_result_t, audio_mode) == 284U);
+                           offsetof(warp_model_load_result_t, audio_mode) == 300U);
     failures += check_cond("model_load_result_off_vram_vision",
-                           offsetof(warp_model_load_result_t, vram_vision_bytes) == 288U);
+                           offsetof(warp_model_load_result_t, vram_vision_bytes) == 304U);
     failures += check_cond("model_load_result_off_pinned_vision",
-                           offsetof(warp_model_load_result_t, pinned_vision_bytes) == 296U);
+                           offsetof(warp_model_load_result_t, pinned_vision_bytes) == 312U);
     failures += check_cond("model_load_result_off_vram_audio",
-                           offsetof(warp_model_load_result_t, vram_audio_bytes) == 304U);
+                           offsetof(warp_model_load_result_t, vram_audio_bytes) == 320U);
     failures += check_cond("model_load_result_off_pinned_audio",
-                           offsetof(warp_model_load_result_t, pinned_audio_bytes) == 312U);
+                           offsetof(warp_model_load_result_t, pinned_audio_bytes) == 328U);
     failures += check_cond("model_load_result_off_ple_placement",
-                           offsetof(warp_model_load_result_t, ple_placement) == 320U);
+                           offsetof(warp_model_load_result_t, ple_placement) == 336U);
     failures += check_cond("model_load_result_off_reserved_ple",
-                           offsetof(warp_model_load_result_t, reserved_ple) == 324U);
+                           offsetof(warp_model_load_result_t, reserved_ple) == 340U);
     failures += check_cond("model_load_result_off_host_ple_bytes",
-                           offsetof(warp_model_load_result_t, host_ple_bytes) == 328U);
+                           offsetof(warp_model_load_result_t, host_ple_bytes) == 344U);
     failures +=
         check_cond("model_info_off_is_mlocked", offsetof(warp_model_info_t, is_mlocked) == 196U);
     failures += check_cond("model_info_off_vram_weights",
@@ -1060,6 +1064,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
         res.feasibility.reserved_ple = 0U;
         res.feasibility.host_ple_bytes = 11703119872ULL;
         res.feasibility.vram_gdn_slot_bytes = 67108864ULL;
+        res.feasibility.pinned_drafter_bytes = 254279680ULL;
+        res.feasibility.vram_drafter_slot_bytes = 10813440ULL;
         res.ple_placement = (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM;
         res.reserved_ple = 0U;
         res.host_ple_bytes = 11703119872ULL;
@@ -1075,6 +1081,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
                                    res.feasibility.reserved_ple == 0U &&
                                    res.feasibility.host_ple_bytes == 11703119872ULL &&
                                    res.feasibility.vram_gdn_slot_bytes == 67108864ULL &&
+                                   res.feasibility.pinned_drafter_bytes == 254279680ULL &&
+                                   res.feasibility.vram_drafter_slot_bytes == 10813440ULL &&
                                    res.ple_placement == (uint32_t)WARP_PLE_PLACEMENT_HOST_RAM &&
                                    res.reserved_ple == 0U && res.host_ple_bytes == 11703119872ULL);
 

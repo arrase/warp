@@ -14,7 +14,7 @@ namespace {
 
 static_assert(std::is_standard_layout_v<warp_feasibility_model_spec_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_model_spec_t>);
-static_assert(sizeof(warp_feasibility_model_spec_t) == 224U);
+static_assert(sizeof(warp_feasibility_model_spec_t) == 240U);
 static_assert(offsetof(warp_feasibility_model_spec_t, struct_size) == 0U);
 static_assert(offsetof(warp_feasibility_model_spec_t, arch_id) == 4U);
 static_assert(offsetof(warp_feasibility_model_spec_t, pipeline_kind) == 8U);
@@ -42,6 +42,8 @@ static_assert(offsetof(warp_feasibility_model_spec_t, ple_bytes) == 200U);
 static_assert(offsetof(warp_feasibility_model_spec_t, ple_iouring_ram_bytes) == 208U);
 static_assert(offsetof(warp_feasibility_model_spec_t, qsa_indexer_head_dim) == 216U);
 static_assert(offsetof(warp_feasibility_model_spec_t, qsa_indexer_compress_ratio) == 220U);
+static_assert(offsetof(warp_feasibility_model_spec_t, pinned_drafter_bytes) == 224U);
+static_assert(offsetof(warp_feasibility_model_spec_t, vram_drafter_slot_bytes) == 232U);
 
 static_assert(std::is_standard_layout_v<warp_feasibility_budget_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_budget_t>);
@@ -59,7 +61,7 @@ static_assert(offsetof(warp_feasibility_budget_t, effective_host_total_bytes) ==
 
 static_assert(std::is_standard_layout_v<warp_feasibility_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_t>);
-static_assert(sizeof(warp_feasibility_t) == 216U);
+static_assert(sizeof(warp_feasibility_t) == 232U);
 static_assert(alignof(warp_feasibility_t) == 8U);
 static_assert(offsetof(warp_feasibility_t, feasible) == 0U);
 static_assert(offsetof(warp_feasibility_t, infeasible_reason) == 4U);
@@ -79,6 +81,8 @@ static_assert(offsetof(warp_feasibility_t, recommended_ple_placement) == 192U);
 static_assert(offsetof(warp_feasibility_t, reserved_ple) == 196U);
 static_assert(offsetof(warp_feasibility_t, host_ple_bytes) == 200U);
 static_assert(offsetof(warp_feasibility_t, vram_gdn_slot_bytes) == 208U);
+static_assert(offsetof(warp_feasibility_t, pinned_drafter_bytes) == 216U);
+static_assert(offsetof(warp_feasibility_t, vram_drafter_slot_bytes) == 224U);
 
 static_assert(std::is_standard_layout_v<warp_model_config_t>);
 static_assert(std::is_trivially_copyable_v<warp_model_config_t>);
@@ -96,19 +100,19 @@ static_assert(offsetof(warp_model_config_t, reserved_ple) == 76U);
 
 static_assert(std::is_standard_layout_v<warp_model_load_result_t>);
 static_assert(std::is_trivially_copyable_v<warp_model_load_result_t>);
-static_assert(sizeof(warp_model_load_result_t) == 336U);
+static_assert(sizeof(warp_model_load_result_t) == 352U);
 static_assert(alignof(warp_model_load_result_t) == 8U);
 static_assert(offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
 static_assert(offsetof(warp_model_load_result_t, feasibility) == 64U);
-static_assert(offsetof(warp_model_load_result_t, vision_mode) == 280U);
-static_assert(offsetof(warp_model_load_result_t, audio_mode) == 284U);
-static_assert(offsetof(warp_model_load_result_t, vram_vision_bytes) == 288U);
-static_assert(offsetof(warp_model_load_result_t, pinned_vision_bytes) == 296U);
-static_assert(offsetof(warp_model_load_result_t, vram_audio_bytes) == 304U);
-static_assert(offsetof(warp_model_load_result_t, pinned_audio_bytes) == 312U);
-static_assert(offsetof(warp_model_load_result_t, ple_placement) == 320U);
-static_assert(offsetof(warp_model_load_result_t, reserved_ple) == 324U);
-static_assert(offsetof(warp_model_load_result_t, host_ple_bytes) == 328U);
+static_assert(offsetof(warp_model_load_result_t, vision_mode) == 296U);
+static_assert(offsetof(warp_model_load_result_t, audio_mode) == 300U);
+static_assert(offsetof(warp_model_load_result_t, vram_vision_bytes) == 304U);
+static_assert(offsetof(warp_model_load_result_t, pinned_vision_bytes) == 312U);
+static_assert(offsetof(warp_model_load_result_t, vram_audio_bytes) == 320U);
+static_assert(offsetof(warp_model_load_result_t, pinned_audio_bytes) == 328U);
+static_assert(offsetof(warp_model_load_result_t, ple_placement) == 336U);
+static_assert(offsetof(warp_model_load_result_t, reserved_ple) == 340U);
+static_assert(offsetof(warp_model_load_result_t, host_ple_bytes) == 344U);
 
 template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn) noexcept {
     try {

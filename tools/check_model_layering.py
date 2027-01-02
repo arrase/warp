@@ -5,7 +5,7 @@ Enforces three isolation layers across the repository:
   1. Shared C++/CUDA runtime (`include/` and shared libraries under `src/`):
      - `no-model-include`: zero `#include` directives referencing `models/` or `src/models/`.
      - `no-cmake-model-dep`: zero CMake references to `warp_model_*`, `warp_pipe_b_*`,
-       or `warp_speculative_mtp` targets.
+       `warp_speculative_mtp*`, or `warp_speculative_dflash2*` targets.
      - `no-model-token`: zero model-specific names, identifiers, or reasoning dialect tags
        (narrow allowlist for `.warp` container discriminator headers).
   2. Pipeline A <-> Pipeline B isolation (`src/models/`):
@@ -14,9 +14,9 @@ Enforces three isolation layers across the repository:
        `warp_attn`, `warp_scheduler*`, `warp_sampling*`, `warp_speculative*`, `warp_gdn*`,
        `warp_qsa*`, `warp_4hc*`, `warp_ple*`, `warp_kernels_*`, or `warp_model_*` targets.
      - `no-pipe-a-to-pipe-b-cmake-dep` / `no-pipe-a-to-pipe-b-include`: Pipeline A models
-       (`src/models/{gemma4_12b,gemma4_26b,pplx_decider,qwen4_35b}/` and
-       `src/encoders/qwen_vit/`) must not include or link `warp_pipe_b_*` or
-       `pipeline_b_runtime`.
+       (`src/models/{gemma4_12b,gemma4_26b,pplx_decider,qwen4_35b}/`,
+       `src/encoders/qwen_vit/`, and `src/speculative_dflash2/`) must not include or link
+       `warp_pipe_b_*` or `pipeline_b_runtime`.
   3. Rust crate boundaries (`crates/`):
      - `no-rust-model-token`: zero model-specific names/tags in shared low-level crates
        (`warp-ffi`, `warp-security`, `warp-media-*`), with a narrow allowlist for media DSP
@@ -69,6 +69,7 @@ PIPE_A_MODEL_DIRS: tuple[str, ...] = (
     "src/models/pplx_decider",
     "src/models/qwen4_35b",
     "src/encoders/qwen_vit",
+    "src/speculative_dflash2",
 )
 
 PIPE_B_MODEL_DIRS: tuple[str, ...] = ("src/models/embeddinggemma2",)
@@ -160,6 +161,7 @@ CMAKE_MODEL_DEP_RE = re.compile(
     r"\bwarp_model_[A-Za-z0-9_-]*"
     r"|\bwarp_pipe_b_[A-Za-z0-9_-]*"
     r"|\bwarp_speculative_mtp[A-Za-z0-9_-]*"
+    r"|\bwarp_speculative_dflash2[A-Za-z0-9_-]*"
     r"|(?<![A-Za-z0-9_])(?:src/)?models/",
     re.IGNORECASE,
 )

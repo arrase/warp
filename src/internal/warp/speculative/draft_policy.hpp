@@ -32,6 +32,9 @@ struct DraftPolicyConfig {
 
     uint32_t probe_interval_steps = 8U;
     int probe_draft_len = 2;
+
+    DraftCostModel neural_cost_model = DraftCostModel::AutoregressiveLinear;
+    int suffix_override_min_len = 0;
 };
 
 struct DraftPolicyRequest {

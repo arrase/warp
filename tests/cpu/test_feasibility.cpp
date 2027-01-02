@@ -2810,5 +2810,457 @@ TEST(FeasibilityQwen4Phase22FixesTest,
     }
 }
 
+[[nodiscard]] ModelFootprintSpec make_qwen4_dflash2_spec() noexcept {
+    constexpr uint64_t kVramBodyBytes = 166723584ULL;         // 159.0 MiB (NVFP4_PLANES + BF16)
+    constexpr uint64_t kVramBaseCodebookBytes = 24576000ULL;  // 23.4375 MiB (24k * 256 * 2 * 2)
+    constexpr uint64_t kPinnedCodebookBytes = 254279680ULL;   // 242.50 MiB (248320 * 256 * 2 * 2)
+    constexpr uint64_t kVramSlotRingBytes = 10813440ULL;      // 10.3125 MiB/slot (5L * 2112 * 1024)
+    constexpr uint64_t kColOfBytes = 248320ULL * sizeof(int32_t);
+    constexpr uint64_t kTapStagingBytes = 5ULL * (512ULL + 16ULL) * 2048ULL * sizeof(uint16_t);
+    constexpr uint64_t kWorkingScratchBytes = 4ULL * kMiB;
+
+    ModelFootprintSpec s = make_qwen4exp_qsa_spec();
+    s.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
+    s.weights.vram_bytes = align_up_u64(mib(2238ULL), kVmmPageBytes); // ~2.185 GiB dense
+    s.weights.pinned_embed_bytes = align_up_u64(248320ULL * 2048ULL * 2ULL, kPageAlign4K);
+    s.weights.vram_drafter_bytes = round_up_u64(kVramBodyBytes + kVramBaseCodebookBytes +
+                                                    kColOfBytes + kTapStagingBytes +
+                                                    kWorkingScratchBytes,
+                                                kVmmPageBytes); // 198 MiB
+    s.weights.pinned_drafter_bytes = kPinnedCodebookBytes;
+    s.weights.vram_drafter_slot_bytes = kVramSlotRingBytes;
+    s.vision.bytes = round_up_u64(893145088ULL, kVmmPageBytes); // 0.832 GiB QwenViT
+    s.vision.encoder_borrow_pages = 456U;
+    return s;
+}
+
+TEST(FeasibilityDflash2Test, InspectsWarpAndMetaJsonRoundTripsCAbiAndRejectsMalformed) {
+    constexpr uint64_t kVramBodyBytes = 166723584ULL;
+    constexpr uint64_t kVramBaseCodebookBytes = 24576000ULL;
+    constexpr uint64_t kPinnedCodebookBytes = 254279680ULL;
+    constexpr uint64_t kVramSlotRingBytes = 10813440ULL;
+    constexpr uint64_t kVocabSize = 248320ULL;
+    constexpr uint64_t kHiddenSize = 2048ULL;
+    constexpr uint64_t kTapStagingBytes = 5ULL * (512ULL + 16ULL) * kHiddenSize * sizeof(uint16_t);
+    constexpr uint64_t kWorkingScratchBytes = 4ULL * kMiB;
+    const uint64_t expected_vram_drafter =
+        round_up_u64(kVramBodyBytes + kVramBaseCodebookBytes + (kVocabSize * sizeof(int32_t)) +
+                         kTapStagingBytes + kWorkingScratchBytes,
+                     kVmmPageBytes);
+    ASSERT_EQ(expected_vram_drafter, mib(198ULL));
+
+    nlohmann::json layer_types = nlohmann::json::array();
+    for (int i = 0; i < 40; ++i) {
+        layer_types.push_back((i % 4 == 3) ? "indexed_attention" : "linear_attention");
+    }
+    const nlohmann::json meta = {
+        {"arch", "qwen4exp"},
+        {"pipeline", "A"},
+        {"embed_placement", "pinned_ram"},
+        {"capabilities",
+         {
+             {"chat", true},
+             {"dflash", true},
+             {"suffix_drafter", true},
+             {"moe", true},
+             {"ple", true},
+         }},
+        {"hf_config",
+         {
+             {"model_type", "qwen4exp"},
+             {"text_config",
+              {
+                  {"vocab_size", kVocabSize},
+                  {"hidden_size", kHiddenSize},
+                  {"num_hidden_layers", 40},
+                  {"num_attention_heads", 16},
+                  {"num_key_value_heads", 2},
+                  {"head_dim", 256},
+                  {"indexer_head_dim", 128},
+                  {"indexer_compress_ratio", 4},
+                  {"linear_num_key_heads", 16},
+                  {"linear_num_value_heads", 32},
+                  {"linear_key_head_dim", 128},
+                  {"linear_value_head_dim", 128},
+                  {"linear_conv_kernel_dim", 4},
+                  {"max_position_embeddings", 1048576},
+                  {"partial_rotary_factor", 0.25},
+                  {"layer_types", layer_types},
+              }},
+         }},
+        {"drafter",
+         {
+             {"type", "dflash2"},
+             {"block_size", 8U},
+             {"is_causal", true},
+             {"sliding_window", 2048U},
+             {"num_layers", 5U},
+             {"hidden_size", kHiddenSize},
+             {"vocab_size", kVocabSize},
+             {"target_layer_ids", {19U, 23U, 27U, 31U, 35U}},
+             {"vram_body_bytes", kVramBodyBytes},
+             {"vram_base_codebook_bytes", kVramBaseCodebookBytes},
+             {"pinned_codebook_bytes", kPinnedCodebookBytes},
+             {"vram_slot_ring_bytes", kVramSlotRingBytes},
+         }},
+        {"footprint",
+         {
+             {"dense", 4096ULL},
+             {std::string(kSectionDrafterVocab), 96032ULL},
+             {std::string(kSectionDrafterDflash2), kVramBodyBytes + kPinnedCodebookBytes},
+         }},
+    };
+
+    // 1. from_warp_meta_json accurately parses DFlash 2 VRAM, slot-ring, and pinned footprints.
+    const auto from_json = ModelFootprintSpec::from_warp_meta_json(
+        static_cast<uint32_t>(WarpArchId::QWEN4EXP), meta.dump());
+    ASSERT_TRUE(from_json.ok()) << from_json.error;
+    EXPECT_EQ(from_json.value->weights.vram_bytes, kVmmPageBytes);
+    EXPECT_EQ(from_json.value->weights.vram_drafter_bytes, expected_vram_drafter);
+    EXPECT_EQ(from_json.value->weights.vram_drafter_slot_bytes, kVramSlotRingBytes);
+    EXPECT_EQ(from_json.value->weights.pinned_drafter_bytes, kPinnedCodebookBytes);
+    EXPECT_EQ(from_json.value->supported_speculative_mask,
+              WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY);
+
+    // 2. Real .warp container inspection via C-ABI (ALIGN_4K drafter/vocab before ALIGN_2M).
+    const std::filesystem::path tmp_warp =
+        std::filesystem::temp_directory_path() / "warp_test_feas_drafter_dflash2.warp";
+    std::error_code ec;
+    std::filesystem::remove(tmp_warp, ec);
+    const std::string meta_str = meta.dump();
+    {
+        auto writer_res = WarpWriter::create(tmp_warp, WarpArchId::QWEN4EXP);
+        ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+        WarpWriter& w = *writer_res.value;
+        ASSERT_TRUE(
+            w.write_section("meta", kWarpAlign4K,
+                            std::as_bytes(std::span<const char>(meta_str.data(), meta_str.size())))
+                .ok());
+        ASSERT_TRUE(w.write_section(kSectionDrafterVocab, kWarpAlign4K,
+                                    std::vector<std::byte>(4096U, std::byte{0x12}))
+                        .ok());
+        ASSERT_TRUE(w.write_section("dense", kWarpAlign2M,
+                                    std::vector<std::byte>(4096U, std::byte{0x34}))
+                        .ok());
+        ASSERT_TRUE(w.write_section(kSectionDrafterDflash2, kWarpAlign2M,
+                                    std::vector<std::byte>(4096U, std::byte{0x56}))
+                        .ok());
+        ASSERT_TRUE(w.finalize().ok());
+    }
+
+    warp_feasibility_model_spec_t c_spec{};
+    c_spec.struct_size = static_cast<uint32_t>(sizeof(c_spec));
+    ASSERT_EQ(warp_feasibility_inspect_path(tmp_warp.c_str(), &c_spec), WARP_OK);
+    std::filesystem::remove(tmp_warp, ec);
+
+    EXPECT_EQ(c_spec.vram_weights_bytes, kVmmPageBytes);
+    EXPECT_EQ(c_spec.vram_drafter_bytes, expected_vram_drafter);
+    EXPECT_EQ(c_spec.vram_drafter_slot_bytes, kVramSlotRingBytes);
+    EXPECT_EQ(c_spec.pinned_drafter_bytes, kPinnedCodebookBytes);
+    EXPECT_EQ(c_spec.supported_speculative_mask,
+              WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY);
+
+    const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
+    EXPECT_EQ(rt.weights.vram_drafter_bytes, expected_vram_drafter);
+    EXPECT_EQ(rt.weights.vram_drafter_slot_bytes, kVramSlotRingBytes);
+    EXPECT_EQ(rt.weights.pinned_drafter_bytes, kPinnedCodebookBytes);
+    const warp_feasibility_model_spec_t rt_c = rt.to_c();
+    EXPECT_EQ(rt_c.vram_drafter_bytes, expected_vram_drafter);
+    EXPECT_EQ(rt_c.vram_drafter_slot_bytes, kVramSlotRingBytes);
+    EXPECT_EQ(rt_c.pinned_drafter_bytes, kPinnedCodebookBytes);
+
+    // 3. Negative controls: missing drafter/vocab, missing meta.drafter, mixed MTP+DFlash2,
+    //    and uint64 overflow in meta.drafter must fail cleanly.
+    {
+        nlohmann::json no_vocab = meta;
+        no_vocab["footprint"].erase(std::string(kSectionDrafterVocab));
+        EXPECT_FALSE(ModelFootprintSpec::from_warp_meta_json(
+                         static_cast<uint32_t>(WarpArchId::QWEN4EXP), no_vocab.dump())
+                         .ok());
+
+        nlohmann::json no_meta = meta;
+        no_meta.erase("drafter");
+        EXPECT_FALSE(ModelFootprintSpec::from_warp_meta_json(
+                         static_cast<uint32_t>(WarpArchId::QWEN4EXP), no_meta.dump())
+                         .ok());
+
+        nlohmann::json both_drafters = meta;
+        both_drafters["footprint"][std::string(kSectionDrafterMtp)] = 4096ULL;
+        EXPECT_FALSE(ModelFootprintSpec::from_warp_meta_json(
+                         static_cast<uint32_t>(WarpArchId::QWEN4EXP), both_drafters.dump())
+                         .ok());
+
+        nlohmann::json overflow_meta = meta;
+        overflow_meta["drafter"]["vocab_size"] = std::numeric_limits<uint64_t>::max();
+        EXPECT_FALSE(ModelFootprintSpec::from_warp_meta_json(
+                         static_cast<uint32_t>(WarpArchId::QWEN4EXP), overflow_meta.dump())
+                         .ok());
+    }
+
+    // 4. Tap staging bytes align up to kWarpPlaneAlign (256 B) before 2 MiB VMM rounding,
+    //    matching dflash2_host.cpp byte-for-byte even when raw tap bytes are non-256 B multiples.
+    {
+        nlohmann::json aligned_tap_meta = meta;
+        aligned_tap_meta["drafter"]["target_layer_ids"] = nlohmann::json::array({19U});
+        aligned_tap_meta["drafter"]["hidden_size"] = 1ULL;
+        aligned_tap_meta["drafter"]["vocab_size"] = 65ULL;
+        aligned_tap_meta["drafter"]["vram_body_bytes"] = 2093056ULL;
+        aligned_tap_meta["drafter"]["vram_base_codebook_bytes"] = 2560ULL;
+        aligned_tap_meta["drafter"]["pinned_codebook_bytes"] = 4096ULL;
+        aligned_tap_meta["drafter"]["vram_slot_ring_bytes"] = 4096ULL;
+        // Raw tap = 1 * 528 * 1 * 2 = 1056 B (would stay <= 6 MiB); aligned = 1280 B (> 6 MiB).
+        const auto res = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::QWEN4EXP), aligned_tap_meta.dump());
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->weights.vram_drafter_bytes, mib(8ULL));
+    }
+}
+
+TEST(FeasibilityDflash2Test, ZeroDriftActiveDisabledSuffixParkedAndGraphPoolAccounting) {
+    const ModelFootprintSpec q4 = make_qwen4_dflash2_spec();
+    const BudgetSnapshot b32 = make_budget(30500ULL, 1272ULL, 56ULL, 28ULL, 64ULL);
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+    cfg.max_chunk_tokens = 512U;
+    cfg.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+    cfg.vision_mode = WARP_VISION_MODE_DISABLED;
+    cfg.ple_placement = WARP_PLE_PLACEMENT_NVME_IOURING;
+
+    cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    const warp_feasibility_t f_off = MemoryGovernorCore::evaluate_feasibility(q4, b32, &cfg);
+    cfg.speculative = WARP_SPECULATIVE_SUFFIX_ONLY;
+    const warp_feasibility_t f_suf = MemoryGovernorCore::evaluate_feasibility(q4, b32, &cfg);
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t f_on = MemoryGovernorCore::evaluate_feasibility(q4, b32, &cfg);
+    cfg.speculative = WARP_SPECULATIVE_AUTO;
+    const warp_feasibility_t f_auto = MemoryGovernorCore::evaluate_feasibility(q4, b32, &cfg);
+
+    ASSERT_EQ(f_off.feasible, 1U);
+    ASSERT_EQ(f_suf.feasible, 1U);
+    ASSERT_EQ(f_on.feasible, 1U);
+    ASSERT_EQ(f_auto.feasible, 1U);
+
+    // 1. DISABLED and SUFFIX_ONLY charge strictly 0 B drafter VRAM and 0 B drafter Pinned RAM.
+    EXPECT_EQ(f_off.vram_weights_bytes, q4.weights.vram_bytes);
+    EXPECT_EQ(f_off.pinned_drafter_bytes, 0ULL);
+    EXPECT_EQ(f_off.vram_drafter_slot_bytes, 0ULL);
+    EXPECT_EQ(f_suf.vram_weights_bytes, q4.weights.vram_bytes);
+    EXPECT_EQ(f_suf.pinned_drafter_bytes, 0ULL);
+    EXPECT_EQ(f_suf.vram_drafter_slot_bytes, 0ULL);
+    EXPECT_EQ(f_suf.pinned_ram_bytes, f_off.pinned_ram_bytes);
+
+    // 2. ENABLED and AUTO charge vram_drafter_bytes + round_up_2m(B * 10,813,440) VRAM and
+    //    exact 254,279,680 B pinned (+ pinned/36 kernel RAM + pinned/512 GPU MMU VRAM).
+    const uint64_t expected_slot_vram_b4 =
+        round_up_u64(4ULL * q4.weights.vram_drafter_slot_bytes, kVmmPageBytes);
+    ASSERT_EQ(expected_slot_vram_b4, mib(42ULL));
+    const uint64_t expected_weights_on =
+        q4.weights.vram_bytes + q4.weights.vram_drafter_bytes + expected_slot_vram_b4;
+    EXPECT_EQ(f_on.vram_weights_bytes, expected_weights_on);
+    EXPECT_EQ(f_auto.vram_weights_bytes, expected_weights_on);
+    EXPECT_EQ(f_on.vram_drafter_slot_bytes, q4.weights.vram_drafter_slot_bytes);
+    EXPECT_EQ(f_auto.vram_drafter_slot_bytes, q4.weights.vram_drafter_slot_bytes);
+    EXPECT_EQ(f_on.pinned_drafter_bytes, q4.weights.pinned_drafter_bytes);
+    EXPECT_EQ(f_auto.pinned_drafter_bytes, q4.weights.pinned_drafter_bytes);
+    EXPECT_EQ(f_on.pinned_ram_bytes, f_off.pinned_ram_bytes + q4.weights.pinned_drafter_bytes);
+    EXPECT_EQ(f_on.pinned_driver_ram_overhead_bytes,
+              pinned_driver_ram_overhead_bytes(f_on.pinned_ram_bytes));
+    EXPECT_EQ(f_on.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(f_on.pinned_ram_bytes));
+    EXPECT_EQ(f_on.vram_runtime_overhead_bytes, b32.vram_reserved_runtime_overhead_bytes);
+    EXPECT_EQ(f_on.vram_total_required_bytes, f_on.vram_weights_bytes + f_on.vram_moe_budget_bytes +
+                                                  f_on.vram_vision_bytes + f_on.vram_audio_bytes +
+                                                  f_on.vram_kv_budget_bytes + f_on.vram_gdn_bytes +
+                                                  f_on.vram_runtime_overhead_bytes +
+                                                  f_on.vram_mmu_overhead_bytes);
+    EXPECT_EQ(f_on.max_achievable_context_tokens,
+              binary_search_reference_solver(q4, b32, cfg, f_on.recommended_kv_codec));
+
+    // 3. RAM_PARKED charges strictly 0 B VRAM, 0 B Pinned RAM, and 0 B weight parking
+    //    (host_mlocked_bytes / host_ram_bytes) for DFlash 2.
+    warp_model_config_t park_cfg = cfg;
+    park_cfg.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+    park_cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    const warp_feasibility_t p_off = MemoryGovernorCore::evaluate_feasibility(q4, b32, &park_cfg);
+    park_cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t p_on = MemoryGovernorCore::evaluate_feasibility(q4, b32, &park_cfg);
+    EXPECT_EQ(p_on.feasible, 1U);
+    EXPECT_EQ(p_on.vram_weights_bytes, 0ULL);
+    EXPECT_EQ(p_on.vram_drafter_slot_bytes, 0ULL);
+    EXPECT_EQ(p_on.pinned_drafter_bytes, 0ULL);
+    EXPECT_EQ(p_on.pinned_ram_bytes, p_off.pinned_ram_bytes);
+    EXPECT_EQ(p_on.pinned_driver_ram_overhead_bytes, p_off.pinned_driver_ram_overhead_bytes);
+    EXPECT_EQ(p_on.vram_mmu_overhead_bytes, p_off.vram_mmu_overhead_bytes);
+    EXPECT_EQ(p_on.vram_total_required_bytes, p_off.vram_total_required_bytes);
+    EXPECT_EQ(p_on.host_mlocked_bytes, p_off.host_mlocked_bytes);
+    EXPECT_EQ(p_on.host_ram_bytes, p_off.host_ram_bytes);
+    EXPECT_EQ(p_on.host_mlocked_bytes, q4.weights.vram_bytes + q4.moe.vram_experts_bytes);
+
+    BudgetSnapshot b32_no_mlock = b32;
+    b32_no_mlock.host.rlimit_memlock_remaining_bytes = 0ULL;
+    park_cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    const warp_feasibility_t p_deg_off =
+        MemoryGovernorCore::evaluate_feasibility(q4, b32_no_mlock, &park_cfg);
+    park_cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t p_deg_on =
+        MemoryGovernorCore::evaluate_feasibility(q4, b32_no_mlock, &park_cfg);
+    EXPECT_EQ(p_deg_on.feasible, 1U);
+    EXPECT_EQ(p_deg_on.host_mlocked_bytes, 0ULL);
+    EXPECT_EQ(p_deg_on.host_ram_bytes, p_deg_off.host_ram_bytes);
+
+    // 4. Negative control: overflowing vram_drafter_slot_bytes saturates and fails VRAM budget
+    //    instead of wrapping uint64_t into a false feasible == 1.
+    {
+        ModelFootprintSpec overflow_moe = q4;
+        overflow_moe.weights.vram_drafter_slot_bytes = std::numeric_limits<uint64_t>::max() / 2ULL;
+        cfg.max_batch = 4U;
+        cfg.speculative = WARP_SPECULATIVE_ENABLED;
+        const warp_feasibility_t f_ov_moe =
+            MemoryGovernorCore::evaluate_feasibility(overflow_moe, b32, &cfg);
+        EXPECT_EQ(f_ov_moe.feasible, 0U);
+        EXPECT_EQ(f_ov_moe.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+        EXPECT_GT(f_ov_moe.vram_deficit_bytes, 0ULL);
+        EXPECT_EQ(f_ov_moe.max_achievable_context_tokens, 0U);
+
+        ModelFootprintSpec overflow_dense = overflow_moe;
+        overflow_dense.moe = {};
+        const warp_feasibility_t f_ov_dense =
+            MemoryGovernorCore::evaluate_feasibility(overflow_dense, b32, &cfg);
+        EXPECT_EQ(f_ov_dense.feasible, 0U);
+        EXPECT_EQ(f_ov_dense.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+        EXPECT_GT(f_ov_dense.vram_deficit_bytes, 0ULL);
+        EXPECT_EQ(f_ov_dense.max_achievable_context_tokens, 0U);
+    }
+
+    // 5. Negative control: tight host pinned budget passes DISABLED/SUFFIX_ONLY but rejects
+    //    ENABLED when the extra 242.50 MiB (+ pinned/36) overflows max_pinned_ram_budget_bytes.
+    BudgetSnapshot b_tight_pin = b32;
+    const uint64_t off_pinned_with_tax =
+        f_off.pinned_ram_bytes + f_off.pinned_driver_ram_overhead_bytes;
+    b_tight_pin.host.pinned_budget_bytes = off_pinned_with_tax + mib(128ULL);
+    cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    EXPECT_EQ(MemoryGovernorCore::evaluate_feasibility(q4, b_tight_pin, &cfg).feasible, 1U);
+    cfg.speculative = WARP_SPECULATIVE_SUFFIX_ONLY;
+    EXPECT_EQ(MemoryGovernorCore::evaluate_feasibility(q4, b_tight_pin, &cfg).feasible, 1U);
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t f_pin_fail =
+        MemoryGovernorCore::evaluate_feasibility(q4, b_tight_pin, &cfg);
+    EXPECT_EQ(f_pin_fail.feasible, 0U);
+    EXPECT_EQ(f_pin_fail.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_HOST_PINNED_BUDGET));
+    EXPECT_GT(f_pin_fail.ram_deficit_bytes, 0ULL);
+
+    // 6. CudaGraphsPoolBudget: never double-counts when pool >= 22 MiB, and charges exact
+    //    shortfall when 0 < pool < 22 MiB unless CUDA graphs or speculative are disabled.
+    BudgetSnapshot b_small_graph = b32;
+    b_small_graph.cuda_graphs_pool_bytes = mib(16ULL);
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t f_small_g =
+        MemoryGovernorCore::evaluate_feasibility(q4, b_small_graph, &cfg);
+    EXPECT_EQ(f_small_g.vram_runtime_overhead_bytes,
+              b_small_graph.vram_reserved_runtime_overhead_bytes + mib(6ULL));
+    EXPECT_EQ(f_small_g.max_achievable_context_tokens,
+              binary_search_reference_solver(q4, b_small_graph, cfg,
+                                             f_small_g.recommended_kv_codec));
+
+    warp_model_config_t no_graph_cfg = cfg;
+    no_graph_cfg.flags |= WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;
+    EXPECT_EQ(MemoryGovernorCore::evaluate_feasibility(q4, b_small_graph, &no_graph_cfg)
+                  .vram_runtime_overhead_bytes,
+              b_small_graph.vram_reserved_runtime_overhead_bytes);
+}
+
+TEST(FeasibilityDflash2Test, Qwen4Tiers16G24G32G96GStayFeasibleIncludingTight32GiBHost) {
+    const ModelFootprintSpec q4 = make_qwen4_dflash2_spec();
+
+    // 1. 16 GB GPU + tight 32 GiB host RAM (~20.22 GiB baseline pinned + 242.50 MiB DFlash 2 +
+    //    pinned/36 <= 22 GiB pinned budget): stays feasible at B=4, ctx=32768 with prefix cache!
+    BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 25ULL, 22ULL, 32ULL);
+    b16.gpu_tier = WARP_TIER_16G;
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+    cfg.max_chunk_tokens = 512U;
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+
+    const warp_feasibility_t f16 = MemoryGovernorCore::evaluate_feasibility(q4, b16, &cfg);
+    EXPECT_EQ(f16.feasible, 1U);
+    EXPECT_EQ(f16.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(f16.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_ENCODER_REGION));
+    EXPECT_EQ(f16.recommended_ple_placement,
+              static_cast<uint32_t>(WARP_PLE_PLACEMENT_NVME_IOURING));
+    EXPECT_EQ(f16.pinned_drafter_bytes, q4.weights.pinned_drafter_bytes);
+    EXPECT_EQ(f16.vram_drafter_slot_bytes, q4.weights.vram_drafter_slot_bytes);
+    EXPECT_GT(f16.pinned_ram_bytes, gib(19ULL));
+    EXPECT_LE(f16.pinned_ram_bytes + f16.pinned_driver_ram_overhead_bytes,
+              b16.host.pinned_budget_bytes);
+    EXPECT_EQ(f16.vram_deficit_bytes, 0ULL);
+    EXPECT_EQ(f16.ram_deficit_bytes, 0ULL);
+    EXPECT_EQ(f16.max_achievable_context_tokens,
+              binary_search_reference_solver(q4, b16, cfg, f16.recommended_kv_codec));
+
+    // Also verify tight 32 GiB host with ~20.22 GiB baseline pinned + 242.50 MiB DFlash 2 +
+    // pinned/36 fits cleanly within a 22 GiB pinned budget.
+    BudgetSnapshot b16_tight_host = b16;
+    b16_tight_host.host.pinned_used_bytes = mib(1100ULL);
+    const warp_feasibility_t f16_tight_host =
+        MemoryGovernorCore::evaluate_feasibility(q4, b16_tight_host, &cfg);
+    EXPECT_EQ(f16_tight_host.feasible, 1U);
+    EXPECT_GT(b16_tight_host.host.pinned_used_bytes + f16_tight_host.pinned_ram_bytes,
+              static_cast<uint64_t>(20.4 * static_cast<double>(kGiB)));
+    EXPECT_LE(b16_tight_host.host.pinned_used_bytes + f16_tight_host.pinned_ram_bytes +
+                  f16_tight_host.pinned_driver_ram_overhead_bytes,
+              b16_tight_host.host.pinned_budget_bytes);
+
+    // Verify HYBRID VA_MoE shrinks by exact DFlash 2 VRAM + slot rings + MMU overhead on 16 GB.
+    warp_model_config_t cfg_off = cfg;
+    cfg_off.speculative = WARP_SPECULATIVE_DISABLED;
+    const warp_feasibility_t f16_off = MemoryGovernorCore::evaluate_feasibility(q4, b16, &cfg_off);
+    ASSERT_EQ(f16_off.feasible, 1U);
+    EXPECT_LT(f16.vram_moe_budget_bytes, f16_off.vram_moe_budget_bytes);
+    EXPECT_EQ(f16.pinned_ram_bytes, f16_off.pinned_ram_bytes + q4.weights.pinned_drafter_bytes);
+
+    // 2. 24 GB GPU + 32 GiB host RAM: stays feasible with DFlash 2 enabled!
+    BudgetSnapshot b24 = make_budget(22500ULL, 1026ULL, 25ULL, 22ULL, 32ULL);
+    b24.gpu_tier = WARP_TIER_24G;
+    const warp_feasibility_t f24 = MemoryGovernorCore::evaluate_feasibility(q4, b24, &cfg);
+    EXPECT_EQ(f24.feasible, 1U);
+    EXPECT_EQ(f24.pinned_drafter_bytes, q4.weights.pinned_drafter_bytes);
+    EXPECT_EQ(f24.vram_drafter_slot_bytes, q4.weights.vram_drafter_slot_bytes);
+    EXPECT_EQ(f24.max_achievable_context_tokens,
+              binary_search_reference_solver(q4, b24, cfg, f24.recommended_kv_codec));
+
+    // 3. 32 GB GPU + 64 GiB host RAM: FULL_RESIDENT + Vision VRAM + PLE HOST_RAM + DFlash 2!
+    BudgetSnapshot b32 = make_budget(30500ULL, 1272ULL, 52ULL, 24ULL, 64ULL);
+    b32.gpu_tier = WARP_TIER_32G;
+    const warp_feasibility_t f32 = MemoryGovernorCore::evaluate_feasibility(q4, b32, &cfg);
+    EXPECT_EQ(f32.feasible, 1U);
+    EXPECT_EQ(f32.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+    EXPECT_EQ(f32.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+    EXPECT_EQ(f32.recommended_ple_placement, static_cast<uint32_t>(WARP_PLE_PLACEMENT_HOST_RAM));
+    EXPECT_EQ(f32.pinned_drafter_bytes, q4.weights.pinned_drafter_bytes);
+    EXPECT_EQ(f32.vram_drafter_slot_bytes, q4.weights.vram_drafter_slot_bytes);
+    EXPECT_EQ(f32.max_achievable_context_tokens,
+              binary_search_reference_solver(q4, b32, cfg, f32.recommended_kv_codec));
+
+    // 4. 96 GB GPU + 128 GiB host RAM @ 256K ctx: FULL_RESIDENT + DFlash 2 feasible!
+    BudgetSnapshot b96 = make_budget(94000ULL, 1376ULL, 112ULL, 64ULL, 128ULL);
+    b96.gpu_tier = WARP_TIER_96G;
+    warp_model_config_t cfg_96 = cfg;
+    cfg_96.max_context_tokens = 262144U;
+    const warp_feasibility_t f96 = MemoryGovernorCore::evaluate_feasibility(q4, b96, &cfg_96);
+    EXPECT_EQ(f96.feasible, 1U);
+    EXPECT_EQ(f96.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+    EXPECT_EQ(f96.pinned_drafter_bytes, q4.weights.pinned_drafter_bytes);
+    EXPECT_EQ(f96.vram_drafter_slot_bytes, q4.weights.vram_drafter_slot_bytes);
+    EXPECT_EQ(f96.max_achievable_context_tokens,
+              binary_search_reference_solver(q4, b96, cfg_96, f96.recommended_kv_codec));
+}
+
 } // namespace
 } // namespace warp::core

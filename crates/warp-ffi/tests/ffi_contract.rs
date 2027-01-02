@@ -42,18 +42,18 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(size_of::<sys::warp_event_t>(), 64);
     assert_eq!(align_of::<sys::warp_event_t>(), 64);
     assert_eq!(size_of::<sys::warp_format_header_info_t>(), 64);
-    assert_eq!(size_of::<sys::warp_feasibility_t>(), 216);
+    assert_eq!(size_of::<sys::warp_feasibility_t>(), 232);
     assert_eq!(align_of::<sys::warp_feasibility_t>(), 8);
     assert_eq!(size_of::<sys::warp_model_config_t>(), 80);
     assert_eq!(align_of::<sys::warp_model_config_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 336);
+    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 352);
     assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
     assert_eq!(size_of::<sys::warp_model_info_t>(), 392);
     assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
     assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 520);
     assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
     assert_eq!(sys::WARP_REASONING_EFFORT_XHIGH as u32, 4);
-    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 224);
+    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 240);
     assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
     assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 168);
     assert_eq!(align_of::<sys::warp_feasibility_budget_t>(), 8);
@@ -151,6 +151,14 @@ fn c_abi_status_messages_and_event_layout() {
         offset_of!(sys::warp_feasibility_t, vram_gdn_slot_bytes),
         208
     );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_t, pinned_drafter_bytes),
+        216
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_t, vram_drafter_slot_bytes),
+        224
+    );
     assert_eq!(offset_of!(sys::warp_model_config_t, target_residency), 40);
     assert_eq!(offset_of!(sys::warp_model_config_t, kv_codec), 44);
     assert_eq!(offset_of!(sys::warp_model_config_t, speculative), 48);
@@ -168,32 +176,32 @@ fn c_abi_status_messages_and_event_layout() {
         40
     );
     assert_eq!(offset_of!(sys::warp_model_load_result_t, feasibility), 64);
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, vision_mode), 280);
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, audio_mode), 284);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, vision_mode), 296);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, audio_mode), 300);
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, vram_vision_bytes),
-        288
-    );
-    assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, pinned_vision_bytes),
-        296
-    );
-    assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, vram_audio_bytes),
         304
     );
     assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, pinned_audio_bytes),
+        offset_of!(sys::warp_model_load_result_t, pinned_vision_bytes),
         312
     );
     assert_eq!(
-        offset_of!(sys::warp_model_load_result_t, ple_placement),
+        offset_of!(sys::warp_model_load_result_t, vram_audio_bytes),
         320
     );
-    assert_eq!(offset_of!(sys::warp_model_load_result_t, reserved_ple), 324);
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, pinned_audio_bytes),
+        328
+    );
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, ple_placement),
+        336
+    );
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, reserved_ple), 340);
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, host_ple_bytes),
-        328
+        344
     );
     assert_eq!(offset_of!(sys::warp_model_info_t, is_mlocked), 196);
     assert_eq!(offset_of!(sys::warp_model_info_t, vram_weights_bytes), 200);
@@ -401,6 +409,14 @@ fn c_abi_status_messages_and_event_layout() {
             qsa_indexer_compress_ratio
         ),
         220
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, pinned_drafter_bytes),
+        224
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, vram_drafter_slot_bytes),
+        232
     );
     assert_eq!(
         offset_of!(sys::warp_feasibility_budget_t, vram_total_bytes),
@@ -1815,4 +1831,64 @@ fn feasibility_ple_placement_and_qsa_c_abi_contract() {
         unsafe { sys::warp_model_load(ptr::null_mut(), &bad_reserved_ple, &mut load_res) },
         sys::WARP_ERR_INVALID_ARG
     );
+
+    // 7. DFlash 2 drafter fields round-trip across C-ABI and are charged strictly when ENABLED.
+    const DFLASH2_VRAM_BYTES: u64 = 198 * MIB;
+    const DFLASH2_PINNED_BYTES: u64 = 254_279_680;
+    const DFLASH2_SLOT_BYTES: u64 = 10_813_440;
+    let dflash_spec = sys::warp_feasibility_model_spec_t {
+        supported_speculative_mask: sys::WARP_SPEC_MASK_ENABLED | sys::WARP_SPEC_MASK_SUFFIX_ONLY,
+        vram_drafter_bytes: DFLASH2_VRAM_BYTES,
+        pinned_drafter_bytes: DFLASH2_PINNED_BYTES,
+        vram_drafter_slot_bytes: DFLASH2_SLOT_BYTES,
+        ..ple_spec
+    };
+    let dflash_on_cfg = WarpModelConfig {
+        speculative: sys::WARP_SPECULATIVE_ENABLED,
+        max_batch: 2,
+        max_context_tokens: 32_768,
+        ..Default::default()
+    };
+    let dflash_off_cfg = WarpModelConfig {
+        speculative: sys::WARP_SPECULATIVE_DISABLED,
+        ..dflash_on_cfg.clone()
+    };
+    let dflash_park_cfg = WarpModelConfig {
+        target_residency: sys::WARP_TARGET_RESIDENCY_RAM_PARKED,
+        ..dflash_on_cfg.clone()
+    };
+    let dflash_park_off_cfg = WarpModelConfig {
+        target_residency: sys::WARP_TARGET_RESIDENCY_RAM_PARKED,
+        ..dflash_off_cfg.clone()
+    };
+    let f_on = evaluate_feasibility(&dflash_spec, &budget_64g, Some(&dflash_on_cfg))
+        .expect("dflash2 enabled eval");
+    let f_off = evaluate_feasibility(&dflash_spec, &budget_64g, Some(&dflash_off_cfg))
+        .expect("dflash2 disabled eval");
+    let f_park = evaluate_feasibility(&dflash_spec, &budget_64g, Some(&dflash_park_cfg))
+        .expect("dflash2 parked eval");
+    let f_park_off = evaluate_feasibility(&dflash_spec, &budget_64g, Some(&dflash_park_off_cfg))
+        .expect("dflash2 parked disabled eval");
+    assert_eq!(f_on.feasible, 1);
+    assert_eq!(f_off.feasible, 1);
+    assert_eq!(f_park.feasible, 1);
+    assert_eq!(f_park_off.feasible, 1);
+    assert_eq!(f_on.pinned_drafter_bytes, DFLASH2_PINNED_BYTES);
+    assert_eq!(f_on.vram_drafter_slot_bytes, DFLASH2_SLOT_BYTES);
+    assert_eq!(
+        f_on.vram_weights_bytes,
+        f_off.vram_weights_bytes + DFLASH2_VRAM_BYTES + 22 * MIB
+    );
+    assert_eq!(
+        f_on.pinned_ram_bytes,
+        f_off.pinned_ram_bytes + DFLASH2_PINNED_BYTES
+    );
+    assert_eq!(f_off.pinned_drafter_bytes, 0);
+    assert_eq!(f_off.vram_drafter_slot_bytes, 0);
+    assert_eq!(f_park.pinned_drafter_bytes, 0);
+    assert_eq!(f_park.vram_drafter_slot_bytes, 0);
+    assert_eq!(f_park.vram_weights_bytes, 0);
+    assert_eq!(f_park.pinned_ram_bytes, f_park_off.pinned_ram_bytes);
+    assert_eq!(f_park.host_mlocked_bytes, f_park_off.host_mlocked_bytes);
+    assert_eq!(f_park.host_ram_bytes, f_park_off.host_ram_bytes);
 }

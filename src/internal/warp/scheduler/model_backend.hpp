@@ -133,6 +133,8 @@ struct BackendMemoryStats {
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t pinned_gdn_snapshot_bytes = 0ULL;
     uint64_t host_ple_bytes = 0ULL;
+    uint64_t pinned_drafter_bytes = 0ULL;
+    uint64_t vram_drafter_slot_bytes = 0ULL;
 };
 
 struct BackendAttnGeometry {
