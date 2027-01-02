@@ -43,8 +43,7 @@ enum class Dflash2BodyCodec : uint8_t {
     Fp8 = 1U,
 };
 
-[[nodiscard]] constexpr std::string_view
-dflash2_body_codec_name(Dflash2BodyCodec codec) noexcept {
+[[nodiscard]] constexpr std::string_view dflash2_body_codec_name(Dflash2BodyCodec codec) noexcept {
     using enum Dflash2BodyCodec;
     switch (codec) {
     case Nvfp4Planes:

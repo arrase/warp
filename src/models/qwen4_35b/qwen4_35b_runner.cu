@@ -2681,9 +2681,9 @@ warp_status_t Qwen4_35bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf16
 
     if (use_per_row_fp8) {
         auto* const d_row_scales = static_cast<float*>(scratch_.core.d_lm_act_amax);
-        if (const warp_status_t q_st = qwen4_act_fp8_per_row_bf16(
-                d_in, scratch_.core.d_lm_act_fp8, d_row_scales, scratch_.core.d_lm_act_scale, rows,
-                lm.k, stream);
+        if (const warp_status_t q_st =
+                qwen4_act_fp8_per_row_bf16(d_in, scratch_.core.d_lm_act_fp8, d_row_scales,
+                                           scratch_.core.d_lm_act_scale, rows, lm.k, stream);
             q_st != WARP_OK) {
             return q_st;
         }
@@ -2753,9 +2753,9 @@ warp_status_t Qwen4_35bBackend::forward_lm_head_rows_slice(const uint16_t* d_nor
                                               : scratch_.core.d_final_hidden;
         if (use_per_row_fp8) {
             auto* const d_row_scales = static_cast<float*>(scratch_.core.d_lm_act_amax);
-            if (const warp_status_t q_st = qwen4_act_fp8_per_row_bf16(
-                    d_in, scratch_.core.d_lm_act_fp8, d_row_scales, scratch_.core.d_lm_act_scale,
-                    rows, lm.k, stream);
+            if (const warp_status_t q_st =
+                    qwen4_act_fp8_per_row_bf16(d_in, scratch_.core.d_lm_act_fp8, d_row_scales,
+                                               scratch_.core.d_lm_act_scale, rows, lm.k, stream);
                 q_st != WARP_OK) {
                 return q_st;
             }
@@ -2843,9 +2843,10 @@ void Qwen4_35bBackend::RecurrentHooks::on_slot_released(size_t slot_idx,
     }
 }
 
-warp_status_t Qwen4_35bBackend::RecurrentHooks::on_prefix_hit_restore(
-    size_t slot_idx, scheduler::PrefixHash key, int hit_tokens, int32_t& out_mrope_delta,
-    cudaStream_t stream) noexcept {
+warp_status_t
+Qwen4_35bBackend::RecurrentHooks::on_prefix_hit_restore(size_t slot_idx, scheduler::PrefixHash key,
+                                                        int hit_tokens, int32_t& out_mrope_delta,
+                                                        cudaStream_t stream) noexcept {
     out_mrope_delta = 0;
     if (slot_idx >= owner_.slot_states_.size() || owner_.snapshot_cache_ == nullptr) {
         return WARP_ERR_NOT_FOUND;
@@ -3159,9 +3160,8 @@ warp_status_t Qwen4_35bBackend::reconfigure(const scheduler::SchedulerConfig& ne
     const size_t old_global_max_pages = weights_->arenas().global_kv_arena.max_pages();
 
     // Disable-first: release drafter VRAM/pinned pages before growing KV/GDN/MoE/vision.
-    const bool disable_drafter_first =
-        !weights_parked_ && had_drafter &&
-        (!want_drafter || new_cfg.max_batch != old_limits.max_batch);
+    const bool disable_drafter_first = !weights_parked_ && had_drafter &&
+                                       (!want_drafter || new_cfg.max_batch != old_limits.max_batch);
     if (disable_drafter_first) {
         if (const warp_status_t dst = drafter_->set_enabled(false); dst != WARP_OK) {
             return dst;

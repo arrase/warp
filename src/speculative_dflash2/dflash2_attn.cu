@@ -372,11 +372,10 @@ __global__ void __launch_bounds__(kSplitThreads, 2)
         const uint32_t q_head = (kv_head * group_size) + (m_idx - (t_idx * group_size));
         const size_t global_row = (static_cast<size_t>(slot) * static_cast<size_t>(block_size)) +
                                   static_cast<size_t>(t_idx);
-        const size_t part_base =
-            (((global_row * static_cast<size_t>(num_heads)) + q_head) *
-                 static_cast<size_t>(num_splits) +
-             split_idx) *
-            static_cast<size_t>(kPartialStride);
+        const size_t part_base = (((global_row * static_cast<size_t>(num_heads)) + q_head) *
+                                      static_cast<size_t>(num_splits) +
+                                  split_idx) *
+                                 static_cast<size_t>(kPartialStride);
         float* const dst = partial_scratch + part_base;
         if (tid_in_group == 0) {
             dst[0] = m_val;
@@ -386,8 +385,7 @@ __global__ void __launch_bounds__(kSplitThreads, 2)
 #pragma unroll
         for (int ob = 0; ob < kOBlocks; ++ob) {
             const int col_f2 = (ob * 4) + tid_in_group;
-            dst_f2[col_f2] =
-                make_float2(o_acc[ob][2 * kHalfRow], o_acc[ob][(2 * kHalfRow) + 1]);
+            dst_f2[col_f2] = make_float2(o_acc[ob][2 * kHalfRow], o_acc[ob][(2 * kHalfRow) + 1]);
         }
     };
 
@@ -442,10 +440,10 @@ __global__ void __launch_bounds__(kHeadDim)
     }
 
     const float* const row_part =
-        partial_scratch + ((((static_cast<size_t>(global_row) * static_cast<size_t>(num_heads)) +
-                             h) *
-                            static_cast<size_t>(num_splits)) *
-                           static_cast<size_t>(kPartialStride));
+        partial_scratch +
+        ((((static_cast<size_t>(global_row) * static_cast<size_t>(num_heads)) + h) *
+          static_cast<size_t>(num_splits)) *
+         static_cast<size_t>(kPartialStride));
 
     float m_max = kAttnNegInf;
     for (uint32_t b = 0U; b < used_splits; ++b) {
@@ -483,16 +481,16 @@ uint32_t dflash2_ring_attn_num_splits(uint32_t sliding_window, uint32_t block_si
         return 0U;
     }
     const uint64_t span = static_cast<uint64_t>(sliding_window) + static_cast<uint64_t>(block_size);
-    const uint64_t max_chunks =
-        ((span + static_cast<uint64_t>(kDflash2AttnChunkSize) - 1ULL) /
-         static_cast<uint64_t>(kDflash2AttnChunkSize)) +
-        1ULL;
+    const uint64_t max_chunks = ((span + static_cast<uint64_t>(kDflash2AttnChunkSize) - 1ULL) /
+                                 static_cast<uint64_t>(kDflash2AttnChunkSize)) +
+                                1ULL;
     const uint64_t cap_splits =
         std::min<uint64_t>(max_chunks, static_cast<uint64_t>(kDflash2AttnMaxSplits));
 
     const uint64_t base_ctas =
         static_cast<uint64_t>(num_slots) * static_cast<uint64_t>(num_kv_heads);
-    const uint64_t target_waves = (sm_count > 0U) ? (static_cast<uint64_t>(sm_count) * 2ULL) : 64ULL;
+    const uint64_t target_waves =
+        (sm_count > 0U) ? (static_cast<uint64_t>(sm_count) * 2ULL) : 64ULL;
     const uint64_t target_splits = std::max<uint64_t>(1ULL, target_waves / base_ctas);
     return static_cast<uint32_t>(std::min<uint64_t>(cap_splits, target_splits));
 }
@@ -580,10 +578,10 @@ warp_status_t dflash2_ring_window_attn_bf16(const Dflash2RingAttnParams& params,
 
     const dim3 merge_grid(params.num_heads, static_cast<uint32_t>(total_rows));
     const dim3 merge_block(static_cast<uint32_t>(kHeadDim));
-    return warp::kernels::launch_pdl(
-        dflash2_ring_window_attn_merge_kernel, merge_grid, merge_block, 0U, stream,
-        params.partial_scratch, params.d_meta, params.out, params.block_size, params.num_heads,
-        params.sliding_window, params.num_splits);
+    return warp::kernels::launch_pdl(dflash2_ring_window_attn_merge_kernel, merge_grid, merge_block,
+                                     0U, stream, params.partial_scratch, params.d_meta, params.out,
+                                     params.block_size, params.num_heads, params.sliding_window,
+                                     params.num_splits);
 }
 
 } // namespace warp::speculative_dflash2

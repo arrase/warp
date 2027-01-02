@@ -1586,15 +1586,15 @@ Result<bool> stream_optional_trailing_sections(WarpWriter& writer,
                 "internal error: missing drafter checkpoint for {} section", drafter.section_name));
         }
         const ConvertQuantBackend* dr_backend = drafter.use_quant_backend ? quant_backend : nullptr;
-        if (auto dr = stream_tensor_section(writer, *drafter_ckpt,
-                                            TensorSectionDesc{
-                                                .name = drafter.section_name,
-                                                .plan = drafter.tensors,
-                                                .expected_bytes = drafter.section_size,
-                                                .validate_finite_bf16 =
-                                                    drafter.validate_finite_bf16,
-                                            },
-                                            options, dr_backend);
+        if (auto dr =
+                stream_tensor_section(writer, *drafter_ckpt,
+                                      TensorSectionDesc{
+                                          .name = drafter.section_name,
+                                          .plan = drafter.tensors,
+                                          .expected_bytes = drafter.section_size,
+                                          .validate_finite_bf16 = drafter.validate_finite_bf16,
+                                      },
+                                      options, dr_backend);
             !dr.ok()) {
             return Result<bool>::failure(std::move(dr.error));
         }

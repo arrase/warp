@@ -433,8 +433,7 @@ TEST(Dflash2HeadTopKGpuTest, SyntheticSweepSm120AndSm120aExactParity) {
         std::vector<__nv_bfloat16> h_x(static_cast<size_t>(cs.cols) *
                                        static_cast<size_t>(cs.hidden_size));
         for (__nv_bfloat16& v : h_x) {
-            const float f =
-                (static_cast<float>(xorshift32(rng) & 0xFFFFU) / 32768.0F) - 1.0F;
+            const float f = (static_cast<float>(xorshift32(rng) & 0xFFFFU) / 32768.0F) - 1.0F;
             v = __float2bfloat16_rn(f);
         }
 
@@ -521,9 +520,8 @@ TEST(Dflash2HeadTopKGpuTest, DeterministicExactTieBreakingLowerIdWins) {
     // 40 distinct token IDs placed in scrambled order across all 4 producer CTAs (128-row) / 8
     // producer CTAs (64-row), all pointing to identical FP8 weight rows so scores tie bit-exactly.
     const std::vector<int32_t> tied_ids = {
-        950, 12,  777, 3,   420, 19,  88,  0,   512, 7,   640, 25,  101, 4,   333, 15,  999, 2,
-        61,  808, 11,  270, 5,   144, 73,  9,   600, 31,  18,  45,  222, 6,   10,  1,   89,  14,
-        77,  13,  8,   16,
+        950, 12,  777, 3,   420, 19, 88,  0,  512, 7,  640, 25, 101, 4, 333, 15, 999, 2,  61, 808,
+        11,  270, 5,   144, 73,  9,  600, 31, 18,  45, 222, 6,  10,  1, 89,  14, 77,  13, 8,  16,
     };
     std::vector<int32_t> expected_sorted = tied_ids;
     std::sort(expected_sorted.begin(), expected_sorted.end());
@@ -633,8 +631,7 @@ TEST(Dflash2HeadTopKGpuTest, SentinelOobSafetyAndUnderfilledShortlist) {
     for (const int32_t cols : {7, 28}) {
         std::vector<__nv_bfloat16> h_x(static_cast<size_t>(cols * kHidden));
         for (__nv_bfloat16& v : h_x) {
-            const float f =
-                (static_cast<float>(xorshift32(rng) & 0xFFFFU) / 32768.0F) - 1.0F;
+            const float f = (static_cast<float>(xorshift32(rng) & 0xFFFFU) / 32768.0F) - 1.0F;
             v = __float2bfloat16_rn(f);
         }
 
@@ -699,8 +696,7 @@ TEST(Dflash2HeadTopKGpuTest, PdlAndCudaGraphReplayBitExact) {
     for (const int32_t cols : {7, 28}) {
         std::vector<__nv_bfloat16> h_x(static_cast<size_t>(cols * kHidden));
         for (__nv_bfloat16& v : h_x) {
-            const float f =
-                (static_cast<float>(xorshift32(rng) & 0xFFFFU) / 32768.0F) - 1.0F;
+            const float f = (static_cast<float>(xorshift32(rng) & 0xFFFFU) / 32768.0F) - 1.0F;
             v = __float2bfloat16_rn(f);
         }
 
@@ -773,8 +769,7 @@ TEST(Dflash2HeadTopKGpuTest, PdlAndCudaGraphReplayBitExact) {
 TEST(Dflash2HeadTopKGpuTest, RealGoldenTraceDflash2Parity) {
     const std::filesystem::path trace_dir =
         source_root() / ".warp_golden" / "phase23" / "dflash2_trace_real";
-    const std::filesystem::path warp_path =
-        source_root() / ".warp_golden" / "qwen4:35b-a3b.warp";
+    const std::filesystem::path warp_path = source_root() / ".warp_golden" / "qwen4:35b-a3b.warp";
 
     if (!std::filesystem::exists(trace_dir) || !std::filesystem::exists(warp_path)) {
         GTEST_SKIP() << "Missing .warp_golden/phase23/dflash2_trace_real or qwen4:35b-a3b.warp";
@@ -945,9 +940,9 @@ TEST(Dflash2HeadTopKGpuTest, RealGoldenTraceDflash2Parity) {
         const size_t row_off = static_cast<size_t>(c) * static_cast<size_t>(kTopK);
         EXPECT_EQ(sm120_ids[row_off], g_ids[row_off]) << "Top-1 ID mismatch at row=" << c;
 
-        std::unordered_set<int32_t> golden_set(
-            g_ids.begin() + static_cast<std::ptrdiff_t>(row_off),
-            g_ids.begin() + static_cast<std::ptrdiff_t>(row_off + kTopK));
+        std::unordered_set<int32_t> golden_set(g_ids.begin() + static_cast<std::ptrdiff_t>(row_off),
+                                               g_ids.begin() +
+                                                   static_cast<std::ptrdiff_t>(row_off + kTopK));
         int overlap = 0;
         for (int32_t r = 0; r < kTopK; ++r) {
             if (golden_set.contains(sm120_ids[row_off + static_cast<size_t>(r)])) {

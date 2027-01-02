@@ -155,9 +155,9 @@ struct MappedPinnedBuf {
 
     explicit MappedPinnedBuf(size_t n_bytes) : bytes(n_bytes) {
         if (n_bytes > 0U) {
-            EXPECT_EQ(cudaHostAlloc(&host_ptr, n_bytes,
-                                    cudaHostAllocPortable | cudaHostAllocMapped),
-                      cudaSuccess);
+            EXPECT_EQ(
+                cudaHostAlloc(&host_ptr, n_bytes, cudaHostAllocPortable | cudaHostAllocMapped),
+                cudaSuccess);
             if (host_ptr != nullptr) {
                 EXPECT_EQ(cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0U), cudaSuccess);
             }
@@ -282,8 +282,8 @@ void check_f64_parity(std::span<const double> ref, std::span<const double> got, 
         .min_cosine_similarity = min_cosine,
     };
     const CompareReport rep = compare_tensors(ref, got, shape, tol);
-    EXPECT_TRUE(rep.passed) << label << ": " << rep.error << " (cos="
-                            << rep.metrics.cosine_similarity
+    EXPECT_TRUE(rep.passed) << label << ": " << rep.error
+                            << " (cos=" << rep.metrics.cosine_similarity
                             << ", max_abs=" << rep.metrics.max_abs_err
                             << ", rel_l2=" << rep.metrics.rel_l2_err << ")";
 }
@@ -427,11 +427,12 @@ struct CpuSelectorOut {
     std::vector<double> conf;
 };
 
-[[nodiscard]] CpuSelectorOut candidate_path_cpu_f64(
-    std::span<const int32_t> topk_ids, std::span<const float> topk_logits,
-    std::span<const float> h_proj, std::span<const __nv_bfloat16> pred_full,
-    std::span<const __nv_bfloat16> succ_full, std::span<const Dflash2GpuSlotMeta> metas,
-    uint32_t num_drafts, uint32_t top_k, uint32_t rank, float temperature, uint64_t seed) {
+[[nodiscard]] CpuSelectorOut
+candidate_path_cpu_f64(std::span<const int32_t> topk_ids, std::span<const float> topk_logits,
+                       std::span<const float> h_proj, std::span<const __nv_bfloat16> pred_full,
+                       std::span<const __nv_bfloat16> succ_full,
+                       std::span<const Dflash2GpuSlotMeta> metas, uint32_t num_drafts,
+                       uint32_t top_k, uint32_t rank, float temperature, uint64_t seed) {
     const size_t num_slots = metas.size();
     CpuSelectorOut out{};
     out.tokens.resize(num_slots * num_drafts, 0);
@@ -533,9 +534,8 @@ struct CpuSelectorOut {
     if (home == nullptr) {
         return {};
     }
-    const std::filesystem::path snapshots =
-        std::filesystem::path(home) / ".cache" / "huggingface" / "hub" / model_dir_name /
-        "snapshots";
+    const std::filesystem::path snapshots = std::filesystem::path(home) / ".cache" / "huggingface" /
+                                            "hub" / model_dir_name / "snapshots";
     if (!std::filesystem::is_directory(snapshots)) {
         return {};
     }
@@ -619,10 +619,10 @@ TEST(Dflash2KernelsGpuTest, PackTapPrefillAndSlotDecode) {
 
     {
         const warp::PdlScope pdl;
-        ASSERT_EQ(dflash2_pack_tap_slots_bf16(
-                      d_tap.as<const __nv_bfloat16>(), d_meta.as<const Dflash2GpuSlotMeta>(),
-                      d_packed_slots.as<__nv_bfloat16>(), kNumTaps, kLaneCap, kH, kSlots,
-                      kRowsPerSlot, stream.handle),
+        ASSERT_EQ(dflash2_pack_tap_slots_bf16(d_tap.as<const __nv_bfloat16>(),
+                                              d_meta.as<const Dflash2GpuSlotMeta>(),
+                                              d_packed_slots.as<__nv_bfloat16>(), kNumTaps,
+                                              kLaneCap, kH, kSlots, kRowsPerSlot, stream.handle),
                   WARP_OK);
     }
 
@@ -634,7 +634,8 @@ TEST(Dflash2KernelsGpuTest, PackTapPrefillAndSlotDecode) {
         for (uint32_t r = 0U; r < kRowsPerSlot; ++r) {
             const uint32_t out_r = (s * kRowsPerSlot) + r;
             const bool valid = static_cast<int32_t>(r) < h_meta[s].keep;
-            const uint32_t src_row = (static_cast<uint32_t>(h_meta[s].commit_src_row) + r) % kLaneCap;
+            const uint32_t src_row =
+                (static_cast<uint32_t>(h_meta[s].commit_src_row) + r) % kLaneCap;
             for (uint32_t l = 0U; l < kNumTaps; ++l) {
                 for (uint32_t c = 0U; c < kH; ++c) {
                     const size_t dst_idx = (((out_r * kNumTaps) + l) * kH) + c;
@@ -694,16 +695,14 @@ TEST(Dflash2KernelsGpuTest, BuildDraftInputsVramAndMappedPinned) {
         fill_bf16_bits(d_xn_split.as<__nv_bfloat16>(), out_elems, kSentinelBf16Bits, stream.handle);
         fill_bf16_bits(d_xn_fused.as<__nv_bfloat16>(), out_elems, kSentinelBf16Bits, stream.handle);
 
-        const __nv_bfloat16* embed_ptr =
-            use_pinned ? pinned_embed.dev<const __nv_bfloat16>()
-                       : d_embed_vram.as<const __nv_bfloat16>();
+        const __nv_bfloat16* embed_ptr = use_pinned ? pinned_embed.dev<const __nv_bfloat16>()
+                                                    : d_embed_vram.as<const __nv_bfloat16>();
         {
             const warp::PdlScope pdl;
-            ASSERT_EQ(dflash2_build_draft_inputs_f32(embed_ptr, d_mask.as<const __nv_bfloat16>(),
-                                                     d_meta.as<const Dflash2GpuSlotMeta>(),
-                                                     d_res_standalone.as<float>(), nullptr, nullptr,
-                                                     kSlots, kBlock, kH, kVocab, kProdEps,
-                                                     stream.handle),
+            ASSERT_EQ(dflash2_build_draft_inputs_f32(
+                          embed_ptr, d_mask.as<const __nv_bfloat16>(),
+                          d_meta.as<const Dflash2GpuSlotMeta>(), d_res_standalone.as<float>(),
+                          nullptr, nullptr, kSlots, kBlock, kH, kVocab, kProdEps, stream.handle),
                       WARP_OK);
             ASSERT_EQ(warp::kernels::rmsnorm_f32_to_bf16(
                           d_res_standalone.as<const float>(), d_nw.as<const void>(),
@@ -737,9 +736,9 @@ TEST(Dflash2KernelsGpuTest, BuildDraftInputsVramAndMappedPinned) {
                 for (uint32_t c = 0U; c < kH; ++c) {
                     const size_t dst_idx = (((s * kBlock) + t) * kH) + c;
                     const __nv_bfloat16 exp =
-                        (t == 0U) ? h_embed[(static_cast<size_t>(h_meta[s].anchor_token_id) * kH) +
-                                            c]
-                                  : h_mask[c];
+                        (t == 0U)
+                            ? h_embed[(static_cast<size_t>(h_meta[s].anchor_token_id) * kH) + c]
+                            : h_mask[c];
                     const uint32_t exp_f32_bits = std::bit_cast<uint32_t>(__bfloat162float(exp));
                     ASSERT_EQ(std::bit_cast<uint32_t>(got_res[dst_idx]), exp_f32_bits);
                     ASSERT_EQ(std::bit_cast<uint32_t>(got_res_fused[dst_idx]), exp_f32_bits);
@@ -874,7 +873,8 @@ TEST(Dflash2KernelsGpuTest, DynConv2PrePostAndFusedNormBitExactParity) {
             for (uint32_t c = 0U; c < kH; ++c) {
                 const uint32_t g = c / kGroupSize;
                 const double b2 = static_cast<double>(__bfloat162float(h_base[(2U * kH) + c]));
-                const double d2 = static_cast<double>(h_dyn[(r * 4U * kGroups) + (2U * kGroups) + g]);
+                const double d2 =
+                    static_cast<double>(h_dyn[(r * 4U * kGroups) + (2U * kGroups) + g]);
                 double acc = static_cast<double>(h_res0[(r * kH) + c]) +
                              ((b2 + d2) * static_cast<double>(h_sub_f32[(r * kH) + c]));
                 if (t > 0U) {
@@ -970,10 +970,10 @@ TEST(Dflash2KernelsGpuTest, DynConv2PrePostAndFusedNormBitExactParity) {
     d_unit_base.upload(h_unit_base.data(), d_unit_base.bytes, stream.handle);
     d_zero_dyn.upload(h_zero_dyn.data(), d_zero_dyn.bytes, stream.handle);
 
-    ASSERT_EQ(dflash2_dyn_conv2_post_add_f32(
-                  d_out_res.as<float>(), d_out_sub.as<const float>(),
-                  d_unit_base.as<const __nv_bfloat16>(), d_zero_dyn.as<const float>(), 1U, kBlock,
-                  kH, kGroupSize, stream.handle),
+    ASSERT_EQ(dflash2_dyn_conv2_post_add_f32(d_out_res.as<float>(), d_out_sub.as<const float>(),
+                                             d_unit_base.as<const __nv_bfloat16>(),
+                                             d_zero_dyn.as<const float>(), 1U, kBlock, kH,
+                                             kGroupSize, stream.handle),
               WARP_OK);
     std::vector<float> got_outlier(h_outlier_res.size());
     d_out_res.download(got_outlier.data(), d_out_res.bytes, stream.handle);
@@ -1341,8 +1341,10 @@ TEST(Dflash2KernelsGpuTest, CandidatePathParallelVsSlotsGreedyAndPhilox) {
             const size_t base = ((s * kDrafts) + p) * kTopK;
             for (uint32_t k = 0U; k < kTopK; ++k) {
                 // Mix even (VRAM) and odd (UVA mapped pinned) candidate IDs + one -1 sentinel slot.
-                h_topk_ids[base + k] = (k == kTopK - 1U) ? -1
-                                                         : static_cast<int32_t>(((s * 97U) + (p * 31U) + (k * 17U)) % kVocab);
+                h_topk_ids[base + k] =
+                    (k == kTopK - 1U)
+                        ? -1
+                        : static_cast<int32_t>(((s * 97U) + (p * 31U) + (k * 17U)) % kVocab);
                 h_topk_logits[base + k] = rand_signed(rng, 2.5F);
             }
         }
@@ -1475,9 +1477,9 @@ TEST(Dflash2KernelsGpuTest, CandidatePathParallelVsSlotsGreedyAndPhilox) {
         }
 
         // Parity against clean-room CPU FP64 + Philox oracle.
-        const auto ref = candidate_path_cpu_f64(h_topk_ids, h_topk_logits, h_proj, h_pred_full,
-                                                h_succ_full, h_meta, kDrafts, kTopK, kRank, temp,
-                                                kSeed);
+        const auto ref =
+            candidate_path_cpu_f64(h_topk_ids, h_topk_logits, h_proj, h_pred_full, h_succ_full,
+                                   h_meta, kDrafts, kTopK, kRank, temp, kSeed);
         EXPECT_EQ(tok_par, ref.tokens);
         EXPECT_EQ(ids_par, ref.q_ids);
         check_f64_parity(ref.q_probs, f32_vec_to_f64(probs_par), 0.999999, 1.0e-4, 1.0e-5,
@@ -1636,8 +1638,7 @@ TEST(Dflash2KernelsGpuTest, RealCheckpointFiveLayerBisectableGoldenParity) {
         assert_no_f32_sentinel(got, tag);
         auto ref_res = pkg.read_f64(golden_name);
         ASSERT_TRUE(ref_res.ok()) << ref_res.error;
-        check_f64_parity(*ref_res.value, f32_vec_to_f64(got), min_cosine, max_rel_l2, max_abs,
-                         tag);
+        check_f64_parity(*ref_res.value, f32_vec_to_f64(got), min_cosine, max_rel_l2, max_abs, tag);
     };
 
     auto upload_golden_bf16 = [&](std::string_view golden_name, GpuBuf& dst) {
@@ -1676,9 +1677,10 @@ TEST(Dflash2KernelsGpuTest, RealCheckpointFiveLayerBisectableGoldenParity) {
     d_taps.upload(h_taps.data(), d_taps.bytes, stream.handle);
 
     // Extract anchor and mask embeddings from Qwen4 target checkpoint (zero-copy mmap slice).
-    const std::string_view embed_key = target_ckpt.contains("model.language_model.embed_tokens.weight")
-                                           ? "model.language_model.embed_tokens.weight"
-                                           : "model.embed_tokens.weight";
+    const std::string_view embed_key =
+        target_ckpt.contains("model.language_model.embed_tokens.weight")
+            ? "model.language_model.embed_tokens.weight"
+            : "model.embed_tokens.weight";
     auto embed_bytes_res = target_ckpt.tensor_bytes(embed_key);
     ASSERT_TRUE(embed_bytes_res.ok()) << embed_bytes_res.error;
     const size_t row_bytes = static_cast<size_t>(kProdHidden) * sizeof(__nv_bfloat16);
@@ -1706,8 +1708,8 @@ TEST(Dflash2KernelsGpuTest, RealCheckpointFiveLayerBisectableGoldenParity) {
 
     const uint32_t num_splits =
         dflash2_ring_attn_num_splits(kProdWindow, kDflash2BlockSize, 1U, kProdKvHeads, 36U);
-    const size_t attn_scratch_bytes =
-        dflash2_ring_attn_scratch_bytes(1U, kDflash2BlockSize, kProdHeads, kProdHeadDim, num_splits);
+    const size_t attn_scratch_bytes = dflash2_ring_attn_scratch_bytes(
+        1U, kDflash2BlockSize, kProdHeads, kProdHeadDim, num_splits);
 
     Dflash2GpuSlotMeta meta_build{};
     meta_build.anchor_token_id = 0;
@@ -1861,10 +1863,10 @@ TEST(Dflash2KernelsGpuTest, RealCheckpointFiveLayerBisectableGoldenParity) {
         auto gold_attn_f32 = pkg.read_f32("trace.layer0_attn_out_f32");
         ASSERT_TRUE(gold_attn_f32.ok());
         d_sub_out.upload(gold_attn_f32.value->data(), d_sub_out.bytes, stream.handle);
-        ASSERT_EQ(dflash2_dyn_conv2_post_add_f32(
-                      d_x_res.as<float>(), d_sub_out.as<const float>(),
-                      d_l0_ac_base.as<const __nv_bfloat16>(), d_dyn.as<const float>(), 1U,
-                      kDflash2BlockSize, kProdHidden, kProdConvGroup, stream.handle),
+        ASSERT_EQ(dflash2_dyn_conv2_post_add_f32(d_x_res.as<float>(), d_sub_out.as<const float>(),
+                                                 d_l0_ac_base.as<const __nv_bfloat16>(),
+                                                 d_dyn.as<const float>(), 1U, kDflash2BlockSize,
+                                                 kProdHidden, kProdConvGroup, stream.handle),
                   WARP_OK);
         check_stage_f32("trace.layer0_post_attn_f32", d_x_res, kBlockElems, 0.99995, 0.005, 5.0,
                         "bisected.layer0_post_attn");
@@ -1881,11 +1883,10 @@ TEST(Dflash2KernelsGpuTest, RealCheckpointFiveLayerBisectableGoldenParity) {
                   WARP_OK);
         run_bf16_gemm(d_l0_mc_proj, d_xn, d_dyn, kDflash2BlockSize, 512U, kProdHidden,
                       CublasLtOutputDtype::FP32);
-        ASSERT_EQ(dflash2_dyn_conv2_pre_bf16(d_xn.as<const __nv_bfloat16>(),
-                                             d_l0_mc_base.as<const __nv_bfloat16>(),
-                                             d_dyn.as<const float>(), d_conv_in.as<__nv_bfloat16>(),
-                                             1U, kDflash2BlockSize, kProdHidden, kProdConvGroup,
-                                             stream.handle),
+        ASSERT_EQ(dflash2_dyn_conv2_pre_bf16(
+                      d_xn.as<const __nv_bfloat16>(), d_l0_mc_base.as<const __nv_bfloat16>(),
+                      d_dyn.as<const float>(), d_conv_in.as<__nv_bfloat16>(), 1U, kDflash2BlockSize,
+                      kProdHidden, kProdConvGroup, stream.handle),
                   WARP_OK);
         run_bf16_gemm(d_l0_gate_w, d_conv_in, d_gate, kDflash2BlockSize, kProdIntermediate,
                       kProdHidden);
@@ -1990,11 +1991,10 @@ TEST(Dflash2KernelsGpuTest, RealCheckpointFiveLayerBisectableGoldenParity) {
         // Attention sublayer (cuBLASLt BF16 -> FP32 for kernel_projection & o_proj).
         run_bf16_gemm(d_ac_proj, d_xn, d_dyn, kDflash2BlockSize, 512U, kProdHidden,
                       CublasLtOutputDtype::FP32);
-        ASSERT_EQ(dflash2_dyn_conv2_pre_bf16(d_xn.as<const __nv_bfloat16>(),
-                                             d_ac_base.as<const __nv_bfloat16>(),
-                                             d_dyn.as<const float>(), d_conv_in.as<__nv_bfloat16>(),
-                                             1U, kDflash2BlockSize, kProdHidden, kProdConvGroup,
-                                             stream.handle),
+        ASSERT_EQ(dflash2_dyn_conv2_pre_bf16(
+                      d_xn.as<const __nv_bfloat16>(), d_ac_base.as<const __nv_bfloat16>(),
+                      d_dyn.as<const float>(), d_conv_in.as<__nv_bfloat16>(), 1U, kDflash2BlockSize,
+                      kProdHidden, kProdConvGroup, stream.handle),
                   WARP_OK);
         if (layer == 0U) {
             check_stage_bf16("trace.layer0_pre_conv_f32", d_conv_in, kBlockElems, 0.99995, 0.005,
@@ -2071,11 +2071,10 @@ TEST(Dflash2KernelsGpuTest, RealCheckpointFiveLayerBisectableGoldenParity) {
         // MLP sublayer.
         run_bf16_gemm(d_mc_proj, d_xn, d_dyn, kDflash2BlockSize, 512U, kProdHidden,
                       CublasLtOutputDtype::FP32);
-        ASSERT_EQ(dflash2_dyn_conv2_pre_bf16(d_xn.as<const __nv_bfloat16>(),
-                                             d_mc_base.as<const __nv_bfloat16>(),
-                                             d_dyn.as<const float>(), d_conv_in.as<__nv_bfloat16>(),
-                                             1U, kDflash2BlockSize, kProdHidden, kProdConvGroup,
-                                             stream.handle),
+        ASSERT_EQ(dflash2_dyn_conv2_pre_bf16(
+                      d_xn.as<const __nv_bfloat16>(), d_mc_base.as<const __nv_bfloat16>(),
+                      d_dyn.as<const float>(), d_conv_in.as<__nv_bfloat16>(), 1U, kDflash2BlockSize,
+                      kProdHidden, kProdConvGroup, stream.handle),
                   WARP_OK);
         run_bf16_gemm(d_gate_w, d_conv_in, d_gate, kDflash2BlockSize, kProdIntermediate,
                       kProdHidden);
@@ -2252,9 +2251,9 @@ TEST(Dflash2KernelsGpuTest, InvalidArgNegativeTests) {
               WARP_ERR_INVALID_ARG);
     EXPECT_EQ(dflash2_dyn_conv2_pre_bf16(bf, bf, fl, bf + 16, 1U, 8U, 2048U, 15U, stream.handle),
               WARP_ERR_INVALID_ARG);
-    EXPECT_EQ(dflash2_dyn_conv2_post_add_f32(fl, fl, bf, fl + 64, 1U, 8U, 2048U, 16U,
-                                             stream.handle),
-              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(
+        dflash2_dyn_conv2_post_add_f32(fl, fl, bf, fl + 64, 1U, 8U, 2048U, 16U, stream.handle),
+        WARP_ERR_INVALID_ARG);
     EXPECT_EQ(dflash2_dyn_conv2_post_add_rmsnorm_f32(fl, fl + 16, bf + 32, fl + 48, bf + 64,
                                                      bf + 80, 1U, 1U, 2048U, 16U, 1e-6F, true,
                                                      stream.handle),
@@ -2342,16 +2341,16 @@ TEST(Dflash2KernelsGpuTest, GateB1C1MicroBenchmarkAB) {
 
     const float b1_split_us = time_us([&]() {
         const warp::PdlScope pdl;
-        ASSERT_EQ(dflash2_dyn_conv2_post_add_f32(
-                      d_res.as<float>(), d_sub.as<const float>(), d_base.as<const __nv_bfloat16>(),
-                      d_dyn.as<const float>(), 1U, kDflash2BlockSize, kProdHidden, kProdConvGroup,
-                      stream.handle),
+        ASSERT_EQ(dflash2_dyn_conv2_post_add_f32(d_res.as<float>(), d_sub.as<const float>(),
+                                                 d_base.as<const __nv_bfloat16>(),
+                                                 d_dyn.as<const float>(), 1U, kDflash2BlockSize,
+                                                 kProdHidden, kProdConvGroup, stream.handle),
                   WARP_OK);
-        ASSERT_EQ(warp::kernels::rmsnorm_f32_to_bf16(
-                      d_res.as<const float>(), d_nw.as<const void>(),
-                      warp::kernels::WarpElemDType::BF16, d_xn.as<__nv_bfloat16>(),
-                      kDflash2BlockSize, static_cast<int>(kProdHidden), kProdEps, stream.handle,
-                      0.0F),
+        ASSERT_EQ(warp::kernels::rmsnorm_f32_to_bf16(d_res.as<const float>(), d_nw.as<const void>(),
+                                                     warp::kernels::WarpElemDType::BF16,
+                                                     d_xn.as<__nv_bfloat16>(), kDflash2BlockSize,
+                                                     static_cast<int>(kProdHidden), kProdEps,
+                                                     stream.handle, 0.0F),
                   WARP_OK);
     });
     const float b1_fused_us = time_us([&]() {

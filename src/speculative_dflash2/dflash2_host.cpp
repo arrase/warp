@@ -226,8 +226,8 @@ warp_status_t parse_dflash2_config_from_meta_json(std::string_view meta_json, Df
         return WARP_ERR_FORMAT;
     }
 
-    const nlohmann::json doc = nlohmann::json::parse(meta_json.begin(), meta_json.end(), nullptr,
-                                                     false);
+    const nlohmann::json doc =
+        nlohmann::json::parse(meta_json.begin(), meta_json.end(), nullptr, false);
     if (doc.is_discarded() || !doc.is_object()) {
         return WARP_ERR_FORMAT;
     }
@@ -416,8 +416,7 @@ warp_status_t parse_dflash2_vocab_section(std::span<const uint8_t> bytes, Dflash
     std::vector<int32_t> col_of(hdr.vocab_size, -1);
     for (uint32_t i = 0U; i < hdr.shortlist_count; ++i) {
         uint32_t id = 0U;
-        const size_t off =
-            sizeof(Dflash2VocabHeader) + (static_cast<size_t>(i) * sizeof(uint32_t));
+        const size_t off = sizeof(Dflash2VocabHeader) + (static_cast<size_t>(i) * sizeof(uint32_t));
         std::memcpy(&id, bytes.data() + off, sizeof(id));
         if (id >= hdr.vocab_size) {
             return WARP_ERR_FORMAT;
@@ -467,7 +466,7 @@ warp_status_t Dflash2CtxRows::init(const Dflash2VocabTable& vocab) {
     for (uint32_t i = 0U; i < vocab.shortlist_count; ++i) {
         const uint32_t id = vocab.base_ids[i];
         if (id >= vocab.vocab_size || (i > 0U && id <= vocab.base_ids[i - 1U]) ||
-            vocab.col_of[id] != static_cast<int32_t>(i)) {
+            !std::cmp_equal(vocab.col_of[id], i)) {
             return WARP_ERR_INVALID_ARG;
         }
         state[id] = kTokenListed;
@@ -492,7 +491,7 @@ warp_status_t Dflash2CtxRows::init(const Dflash2VocabTable& vocab) {
 }
 
 bool Dflash2CtxRows::note_token_locked(int32_t token_id) noexcept {
-    if (!initialized_ || token_id < 0 || static_cast<uint32_t>(token_id) >= vocab_size_) {
+    if (!initialized_ || token_id < 0 || std::cmp_greater_equal(token_id, vocab_size_)) {
         return false;
     }
     const auto idx = static_cast<size_t>(token_id);
@@ -532,7 +531,7 @@ uint32_t Dflash2CtxRows::note_prompt(std::span<const int32_t> tokens,
     while (i > 0U) {
         --i;
         const int32_t t = tokens[i];
-        if (t < 0 || static_cast<uint32_t>(t) >= vocab_size_) {
+        if (t < 0 || std::cmp_greater_equal(t, vocab_size_)) {
             continue;
         }
         const auto idx = static_cast<size_t>(t);
@@ -554,7 +553,7 @@ uint32_t Dflash2CtxRows::note_prompt(std::span<const int32_t> tokens,
     uint32_t inserted = 0U;
     for (size_t j = from; j < tokens.size(); ++j) {
         const int32_t t = tokens[j];
-        if (t < 0 || static_cast<uint32_t>(t) >= vocab_size_) {
+        if (t < 0 || std::cmp_greater_equal(t, vocab_size_)) {
             continue;
         }
         const auto idx = static_cast<size_t>(t);
@@ -675,7 +674,7 @@ uint32_t Dflash2CtxRows::active_ctx_count() const noexcept {
 
 bool Dflash2CtxRows::is_active_ctx_token(int32_t token_id) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (!initialized_ || token_id < 0 || static_cast<uint32_t>(token_id) >= vocab_size_) {
+    if (!initialized_ || token_id < 0 || std::cmp_greater_equal(token_id, vocab_size_)) {
         return false;
     }
     return token_state_[static_cast<size_t>(token_id)] == kTokenInCtxRing;
@@ -683,7 +682,7 @@ bool Dflash2CtxRows::is_active_ctx_token(int32_t token_id) const noexcept {
 
 bool Dflash2CtxRows::is_listed_token(int32_t token_id) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (!initialized_ || token_id < 0 || static_cast<uint32_t>(token_id) >= vocab_size_) {
+    if (!initialized_ || token_id < 0 || std::cmp_greater_equal(token_id, vocab_size_)) {
         return false;
     }
     return token_state_[static_cast<size_t>(token_id)] == kTokenListed;

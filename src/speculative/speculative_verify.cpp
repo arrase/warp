@@ -227,7 +227,7 @@ validate_sparse_topk_verify_inputs(const SparseTopKVerifyParams& params) noexcep
     bool any_sparse_row = false;
     for (size_t j = 0U; j < draft_len; ++j) {
         if (params.draft_tokens[j] < 0 || params.draft_tokens[j] >= params.vocab_size ||
-            static_cast<int>(params.row_topk_counts[j]) > params.max_top_k) {
+            std::cmp_greater(params.row_topk_counts[j], params.max_top_k)) {
             return false;
         }
         if (params.row_topk_counts[j] > 0U) {
@@ -238,8 +238,7 @@ validate_sparse_topk_verify_inputs(const SparseTopKVerifyParams& params) noexcep
     const size_t expected_sparse = draft_len * max_k_u;
     const bool sparse_sizes_match = params.draft_topk_ids.size() == expected_sparse &&
                                     params.draft_topk_probs.size() == expected_sparse;
-    const bool sparse_both_empty =
-        params.draft_topk_ids.empty() && params.draft_topk_probs.empty();
+    const bool sparse_both_empty = params.draft_topk_ids.empty() && params.draft_topk_probs.empty();
     if (any_sparse_row ? !sparse_sizes_match : !(sparse_sizes_match || sparse_both_empty)) {
         return false;
     }
@@ -625,8 +624,7 @@ warp_status_t verify_stochastic_prefix(const StochasticVerifyParams& params,
     return WARP_OK;
 }
 
-VerifyDecision
-verify_stochastic_sparse_topk_prefix(const SparseTopKVerifyParams& params) noexcept {
+VerifyDecision verify_stochastic_sparse_topk_prefix(const SparseTopKVerifyParams& params) noexcept {
     VerifyDecision out{};
     if (!validate_sparse_topk_verify_inputs(params)) {
         return out;
@@ -675,8 +673,10 @@ verify_stochastic_sparse_topk_prefix(const SparseTopKVerifyParams& params) noexc
         }
 
         const bool use_point_mass = (row_k == 0U) || (q_d <= 0.0);
-        const double accept_prob =
-            (p_d <= 0.0) ? 0.0 : (use_point_mass ? std::min(1.0, p_d) : std::min(1.0, p_d / q_d));
+        double accept_prob = 0.0;
+        if (p_d > 0.0) {
+            accept_prob = use_point_mass ? std::min(1.0, p_d) : std::min(1.0, p_d / q_d);
+        }
         float u_acc = 0.0F;
         float u_res = 0.0F;
         philox_uniform_pair_f32(params.seed, params.step_idx + static_cast<uint64_t>(j),
@@ -697,8 +697,8 @@ verify_stochastic_sparse_topk_prefix(const SparseTopKVerifyParams& params) noexc
 
     const float u_bonus =
         philox_uniform_f32(params.seed, params.step_idx + static_cast<uint64_t>(draft_len));
-    if (const int32_t bonus = sample_categorical(
-            params.target_probs.subspan(draft_len * vocab_u, vocab_u), u_bonus);
+    if (const int32_t bonus =
+            sample_categorical(params.target_probs.subspan(draft_len * vocab_u, vocab_u), u_bonus);
         bonus >= 0) {
         finalize_decision(params.draft_tokens, static_cast<int>(draft_len), bonus, out);
     }

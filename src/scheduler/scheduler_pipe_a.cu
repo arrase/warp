@@ -1196,8 +1196,7 @@ void SchedulerPipeA::sync_speculative_state_after_reconfigure() {
         release_spec_resources();
     } else if (spec_device_buf_.data != nullptr &&
                (spec_alloc_max_batch_ != config_.max_batch ||
-                spec_alloc_max_rows_ != max_bucket_rows_ ||
-                spec_alloc_has_xnorm_ != need_xnorm)) {
+                spec_alloc_max_rows_ != max_bucket_rows_ || spec_alloc_has_xnorm_ != need_xnorm)) {
         release_spec_resources();
     }
     suffix_drafter_ = std::make_unique<speculative::SuffixDrafter>(
@@ -3162,11 +3161,11 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             continue;
         }
 
-        const bool can_use_neural =
-            neural_ready &&
-            (!drafter->requires_target_x_norm() ||
-             (rt.has_last_x_norm && d_slot_last_x_norm_ != nullptr)) &&
-            slot.kv_len > 0 && slot.last_token_id >= 0 && slot.last_token_id < vocab_size;
+        const bool can_use_neural = neural_ready &&
+                                    (!drafter->requires_target_x_norm() ||
+                                     (rt.has_last_x_norm && d_slot_last_x_norm_ != nullptr)) &&
+                                    slot.kv_len > 0 && slot.last_token_id >= 0 &&
+                                    slot.last_token_id < vocab_size;
         const speculative::DraftPolicyRequest pol_req{
             .slot_idx = slot_idx,
             .max_draft_len = slot_max_k,
@@ -3587,10 +3586,9 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                                     : nullptr;
                 const bool use_full = (!use_sparse_topk) && (row_draft_logits != nullptr);
                 const sampling::SpecRejectMode reject_mode =
-                    use_sparse_topk
-                        ? sampling::SpecRejectMode::SparseTopK
-                        : (use_full ? sampling::SpecRejectMode::FullDistribution
-                                    : sampling::SpecRejectMode::PointMass);
+                    use_sparse_topk ? sampling::SpecRejectMode::SparseTopK
+                                    : (use_full ? sampling::SpecRejectMode::FullDistribution
+                                                : sampling::SpecRejectMode::PointMass);
 
                 h_spec_params[r] = sampling::SpecVerifyRowParams{
                     .sample_params =

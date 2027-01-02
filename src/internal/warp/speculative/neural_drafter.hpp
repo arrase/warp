@@ -39,8 +39,8 @@ struct NeuralDraftRequest {
 struct NeuralDraftResult {
     DraftProposal proposal{};
     const float* d_draft_logits = nullptr;
-    const int32_t* d_draft_topk_ids = nullptr;   // [draft_len, draft_topk_k] when draft_topk_k > 0
-    const float* d_draft_topk_probs = nullptr;   // [draft_len, draft_topk_k] when draft_topk_k > 0
+    const int32_t* d_draft_topk_ids = nullptr; // [draft_len, draft_topk_k] when draft_topk_k > 0
+    const float* d_draft_topk_probs = nullptr; // [draft_len, draft_topk_k] when draft_topk_k > 0
     uint8_t draft_topk_k = 0U;
     uint64_t drafter_time_us = 0ULL;
     bool used_cuda_graph = false;

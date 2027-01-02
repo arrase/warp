@@ -424,9 +424,9 @@ TEST(Dflash2HostTest, ParseVocabSectionValidAndTamperControls) {
 
     // Tamper / negative controls.
     Dflash2VocabTable bad_out{};
-    EXPECT_EQ(parse_dflash2_vocab_section(std::span<const uint8_t>(valid_blob).subspan(0U, 16U),
-                                          bad_out),
-              WARP_ERR_FORMAT);
+    EXPECT_EQ(
+        parse_dflash2_vocab_section(std::span<const uint8_t>(valid_blob).subspan(0U, 16U), bad_out),
+        WARP_ERR_FORMAT);
 
     {
         std::vector<uint8_t> bad = valid_blob;

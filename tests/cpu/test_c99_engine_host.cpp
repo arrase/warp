@@ -7376,9 +7376,8 @@ TEST(C99EngineHostTest, Dflash2PinnedRamNoDoubleCountAndParkUnparkReconfig) {
               WARP_OK);
     EXPECT_EQ(query_by_id("dflash-pinned-only").pinned_ram_bytes, 0ULL);
 
-    ASSERT_EQ(
-        warp_model_set_residency(eng.get(), "dflash-pinned-only", WARP_RESIDENCY_VRAM_ACTIVE),
-        WARP_OK);
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "dflash-pinned-only", WARP_RESIDENCY_VRAM_ACTIVE),
+              WARP_OK);
     EXPECT_EQ(query_by_id("dflash-pinned-only").pinned_ram_bytes, kDrafterPinnedBytes);
 
     // 3. Reconfigure ENABLED -> DISABLED drops pure-drafter pinned_ram_bytes cleanly to 0;

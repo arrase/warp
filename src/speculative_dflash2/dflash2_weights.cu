@@ -125,20 +125,17 @@ resolve_body_linear(const WarpTensorIndex& idx, std::string_view name, const std
         return Result<Dflash2LinearWeight>::failure(
             std::format("missing DFlash 2 linear '{}'", name));
     }
-    const WarpCodec expected_codec = (body_codec == Dflash2BodyCodec::Nvfp4Planes)
-                                         ? WarpCodec::NVFP4_PLANES
-                                         : WarpCodec::FP8;
+    const WarpCodec expected_codec =
+        (body_codec == Dflash2BodyCodec::Nvfp4Planes) ? WarpCodec::NVFP4_PLANES : WarpCodec::FP8;
     if (desc->section != kSectionDrafterDflash2 || desc->codec != expected_codec) {
-        return Result<Dflash2LinearWeight>::failure(
-            std::format("DFlash 2 linear '{}' expected {}/{} (got {}/{})", name,
-                        kSectionDrafterDflash2, warp_codec_name(expected_codec), desc->section,
-                        warp_codec_name(desc->codec)));
+        return Result<Dflash2LinearWeight>::failure(std::format(
+            "DFlash 2 linear '{}' expected {}/{} (got {}/{})", name, kSectionDrafterDflash2,
+            warp_codec_name(expected_codec), desc->section, warp_codec_name(desc->codec)));
     }
     if (desc->shape.size() != 2U || desc->shape[0] != static_cast<uint64_t>(expected_n) ||
         desc->shape[1] != static_cast<uint64_t>(expected_k)) {
-        return Result<Dflash2LinearWeight>::failure(
-            std::format("DFlash 2 linear '{}' expected shape [{}, {}]", name, expected_n,
-                        expected_k));
+        return Result<Dflash2LinearWeight>::failure(std::format(
+            "DFlash 2 linear '{}' expected shape [{}, {}]", name, expected_n, expected_k));
     }
     if (!std::isfinite(desc->global_scale) || desc->global_scale <= 0.0F) {
         return Result<Dflash2LinearWeight>::failure(
@@ -158,12 +155,10 @@ resolve_body_linear(const WarpTensorIndex& idx, std::string_view name, const std
 
     const std::byte* scales_ptr = nullptr;
     if (body_codec == Dflash2BodyCodec::Nvfp4Planes) {
-        const uint64_t exp_codes =
-            warp_nvfp4_codes_bytes(static_cast<uint64_t>(expected_n),
-                                   static_cast<uint64_t>(expected_k));
-        const uint64_t exp_scales =
-            warp_nvfp4_scale_bytes(static_cast<uint64_t>(expected_n),
-                                   static_cast<uint64_t>(expected_k));
+        const uint64_t exp_codes = warp_nvfp4_codes_bytes(static_cast<uint64_t>(expected_n),
+                                                          static_cast<uint64_t>(expected_k));
+        const uint64_t exp_scales = warp_nvfp4_scale_bytes(static_cast<uint64_t>(expected_n),
+                                                           static_cast<uint64_t>(expected_k));
         uint64_t scales_end = 0ULL;
         if (exp_codes == 0ULL || exp_scales == 0ULL || desc->data_size != exp_codes ||
             desc->scales_size != exp_scales ||
@@ -362,12 +357,11 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
     }
 
     Dflash2Footprint footprint{};
-    if (const warp_status_t st =
-            compute_dflash2_footprint(cfg, max_batch, footprint, kDflash2DefaultTapPrefillCap,
-                                      kDflash2DefaultTapDecodeCap);
+    if (const warp_status_t st = compute_dflash2_footprint(
+            cfg, max_batch, footprint, kDflash2DefaultTapPrefillCap, kDflash2DefaultTapDecodeCap);
         st != WARP_OK) {
-        return Result<std::unique_ptr<DFlash2Weights>>::failure(std::format(
-            "failed to compute DFlash 2 footprint (status={})", static_cast<int>(st)));
+        return Result<std::unique_ptr<DFlash2Weights>>::failure(
+            std::format("failed to compute DFlash 2 footprint (status={})", static_cast<int>(st)));
     }
 
     hc::LayerTapConfig tap_cfg{};
@@ -456,8 +450,7 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
         static_cast<uint64_t>(cfg.num_heads) * static_cast<uint64_t>(cfg.head_dim);
     const auto kv_dim_u64 =
         static_cast<uint64_t>(cfg.num_kv_heads) * static_cast<uint64_t>(cfg.head_dim);
-    const auto conv_proj_rows =
-        4ULL * static_cast<uint64_t>(cfg.hidden_size / cfg.conv_group_size);
+    const auto conv_proj_rows = 4ULL * static_cast<uint64_t>(cfg.hidden_size / cfg.conv_group_size);
     const auto fc_in_cols =
         static_cast<int64_t>(cfg.num_target_layers) * static_cast<int64_t>(cfg.hidden_size);
 
@@ -492,9 +485,9 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
     }
     out->final_norm_w_ = *fnorm_res.value;
 
-    auto sproj_res = resolve_bf16_body_tensor(
-        idx, "drafter.dflash2.candidate_selector.hidden_projection.weight", fixed_base, body_bytes,
-        sel_proj_2d, true);
+    auto sproj_res =
+        resolve_bf16_body_tensor(idx, "drafter.dflash2.candidate_selector.hidden_projection.weight",
+                                 fixed_base, body_bytes, sel_proj_2d, true);
     if (!sproj_res.ok()) {
         return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(sproj_res.error));
     }
@@ -547,27 +540,24 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
                                         static_cast<int64_t>(kv_dim_u64), lw.kv_proj_slice,
                                         lw.has_sliced_kv_proj);
         } else {
-            if (auto r = resolve_body_linear(idx, pfx + "self_attn.q_proj.weight", fixed_base,
-                                             body_bytes, cfg.body_codec,
-                                             static_cast<int64_t>(q_dim_u64),
-                                             static_cast<int64_t>(h_u64), out->fp8_host_scales_,
-                                             fp8_pending, lw.q_proj);
+            if (auto r = resolve_body_linear(
+                    idx, pfx + "self_attn.q_proj.weight", fixed_base, body_bytes, cfg.body_codec,
+                    static_cast<int64_t>(q_dim_u64), static_cast<int64_t>(h_u64),
+                    out->fp8_host_scales_, fp8_pending, lw.q_proj);
                 !r.ok()) {
                 return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(r.error));
             }
-            if (auto r = resolve_body_linear(idx, pfx + "self_attn.k_proj.weight", fixed_base,
-                                             body_bytes, cfg.body_codec,
-                                             static_cast<int64_t>(kv_dim_u64),
-                                             static_cast<int64_t>(h_u64), out->fp8_host_scales_,
-                                             fp8_pending, lw.k_proj);
+            if (auto r = resolve_body_linear(
+                    idx, pfx + "self_attn.k_proj.weight", fixed_base, body_bytes, cfg.body_codec,
+                    static_cast<int64_t>(kv_dim_u64), static_cast<int64_t>(h_u64),
+                    out->fp8_host_scales_, fp8_pending, lw.k_proj);
                 !r.ok()) {
                 return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(r.error));
             }
-            if (auto r = resolve_body_linear(idx, pfx + "self_attn.v_proj.weight", fixed_base,
-                                             body_bytes, cfg.body_codec,
-                                             static_cast<int64_t>(kv_dim_u64),
-                                             static_cast<int64_t>(h_u64), out->fp8_host_scales_,
-                                             fp8_pending, lw.v_proj);
+            if (auto r = resolve_body_linear(
+                    idx, pfx + "self_attn.v_proj.weight", fixed_base, body_bytes, cfg.body_codec,
+                    static_cast<int64_t>(kv_dim_u64), static_cast<int64_t>(h_u64),
+                    out->fp8_host_scales_, fp8_pending, lw.v_proj);
                 !r.ok()) {
                 return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(r.error));
             }
@@ -582,28 +572,25 @@ DFlash2Weights::create(const WarpFile& warp_file, PhysicalPageReservoir& reservo
         }
 
         if (cfg.fused_gate_up) {
-            if (auto r = resolve_body_linear(idx, pfx + "mlp.gate_up_proj.weight", fixed_base,
-                                             body_bytes, cfg.body_codec,
-                                             static_cast<int64_t>(inter_u64 * 2ULL),
-                                             static_cast<int64_t>(h_u64), out->fp8_host_scales_,
-                                             fp8_pending, lw.gate_up_proj);
+            if (auto r = resolve_body_linear(
+                    idx, pfx + "mlp.gate_up_proj.weight", fixed_base, body_bytes, cfg.body_codec,
+                    static_cast<int64_t>(inter_u64 * 2ULL), static_cast<int64_t>(h_u64),
+                    out->fp8_host_scales_, fp8_pending, lw.gate_up_proj);
                 !r.ok()) {
                 return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(r.error));
             }
         } else {
-            if (auto r = resolve_body_linear(idx, pfx + "mlp.gate_proj.weight", fixed_base,
-                                             body_bytes, cfg.body_codec,
-                                             static_cast<int64_t>(inter_u64),
-                                             static_cast<int64_t>(h_u64), out->fp8_host_scales_,
-                                             fp8_pending, lw.gate_proj);
+            if (auto r = resolve_body_linear(
+                    idx, pfx + "mlp.gate_proj.weight", fixed_base, body_bytes, cfg.body_codec,
+                    static_cast<int64_t>(inter_u64), static_cast<int64_t>(h_u64),
+                    out->fp8_host_scales_, fp8_pending, lw.gate_proj);
                 !r.ok()) {
                 return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(r.error));
             }
-            if (auto r = resolve_body_linear(idx, pfx + "mlp.up_proj.weight", fixed_base,
-                                             body_bytes, cfg.body_codec,
-                                             static_cast<int64_t>(inter_u64),
-                                             static_cast<int64_t>(h_u64), out->fp8_host_scales_,
-                                             fp8_pending, lw.up_proj);
+            if (auto r = resolve_body_linear(
+                    idx, pfx + "mlp.up_proj.weight", fixed_base, body_bytes, cfg.body_codec,
+                    static_cast<int64_t>(inter_u64), static_cast<int64_t>(h_u64),
+                    out->fp8_host_scales_, fp8_pending, lw.up_proj);
                 !r.ok()) {
                 return Result<std::unique_ptr<DFlash2Weights>>::failure(std::move(r.error));
             }
@@ -777,8 +764,8 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
         PinnedLoadOptions pin_opts{};
         pin_opts.register_mode = HostRegisterMode::PortableMapped;
         pin_opts.register_order = RegisterOrder::PostRead;
-        auto pin_res = PinnedWarpLoader::load_range(
-            wf, section_offset_ + config_.vram_body_bytes, config_.pinned_codebook_bytes, pin_opts);
+        auto pin_res = PinnedWarpLoader::load_range(wf, section_offset_ + config_.vram_body_bytes,
+                                                    config_.pinned_codebook_bytes, pin_opts);
         if (!pin_res.ok()) {
             unmap_all_rollback();
             return WARP_ERR_OUT_OF_MEMORY;
@@ -791,10 +778,8 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
 
         const auto* full_host = pinned_codebooks_.data();
         const auto* full_dev = static_cast<const std::byte*>(pinned_codebooks_.device_ptr());
-        d_full_pred_cb_ =
-            reinterpret_cast<const __nv_bfloat16*>(full_dev + pred_cb_rel_offset_);
-        d_full_succ_cb_ =
-            reinterpret_cast<const __nv_bfloat16*>(full_dev + succ_cb_rel_offset_);
+        d_full_pred_cb_ = reinterpret_cast<const __nv_bfloat16*>(full_dev + pred_cb_rel_offset_);
+        d_full_succ_cb_ = reinterpret_cast<const __nv_bfloat16*>(full_dev + succ_cb_rel_offset_);
 
         // 3. Gather 24,000-row VRAM base codebooks on CPU and upload H2D (0 numerical drift).
         const size_t row_bytes = static_cast<size_t>(config_.selector_rank) * sizeof(__nv_bfloat16);
@@ -849,9 +834,8 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
             unmap_all_rollback();
             return cuda_to_warp(err);
         }
-        if (const cudaError_t err =
-                cudaMemset(reinterpret_cast<void*>(slots_arena_.base_va()), 0,
-                           slot_pages * kVmmPageBytes);
+        if (const cudaError_t err = cudaMemset(reinterpret_cast<void*>(slots_arena_.base_va()), 0,
+                                               slot_pages * kVmmPageBytes);
             err != cudaSuccess) {
             unmap_all_rollback();
             return cuda_to_warp(err);
@@ -889,10 +873,9 @@ warp_status_t DFlash2Weights::map_and_load_from_file(const WarpFile& wf) noexcep
 
         // 8. Allocate tiny pinned host staging + event for async dynamic ctx_rows updates.
         void* raw_ctx_stage = nullptr;
-        if (const cudaError_t err =
-                cudaHostAlloc(&raw_ctx_stage, static_cast<size_t>(config_.ctx_ring_rows) *
-                                                  sizeof(int32_t),
-                              cudaHostAllocPortable);
+        if (const cudaError_t err = cudaHostAlloc(
+                &raw_ctx_stage, static_cast<size_t>(config_.ctx_ring_rows) * sizeof(int32_t),
+                cudaHostAllocPortable);
             err != cudaSuccess) {
             unmap_all_rollback();
             return cuda_to_warp(err);
@@ -1028,8 +1011,7 @@ warp_status_t DFlash2Weights::resize_slots(size_t new_max_batch) noexcept {
     const size_t old_pages = slots_arena_.mapped_pages();
     if (new_pages <= slots_arena_.usable_pages()) {
         if (new_pages > old_pages) {
-            if (const warp_status_t st =
-                    slots_arena_.map_range(old_pages, new_pages - old_pages);
+            if (const warp_status_t st = slots_arena_.map_range(old_pages, new_pages - old_pages);
                 st != WARP_OK) {
                 return st;
             }
@@ -1044,8 +1026,7 @@ warp_status_t DFlash2Weights::resize_slots(size_t new_max_batch) noexcept {
                 return cuda_to_warp(err);
             }
         } else if (new_pages < old_pages) {
-            if (const warp_status_t st =
-                    slots_arena_.unmap_range(new_pages, old_pages - new_pages);
+            if (const warp_status_t st = slots_arena_.unmap_range(new_pages, old_pages - new_pages);
                 st != WARP_OK) {
                 return st;
             }
@@ -1075,9 +1056,8 @@ warp_status_t DFlash2Weights::resize_slots(size_t new_max_batch) noexcept {
         if (const warp_status_t st = next_arena.map_range(0U, new_pages); st != WARP_OK) {
             return st;
         }
-        if (const cudaError_t err =
-                cudaMemset(reinterpret_cast<void*>(next_arena.base_va()), 0,
-                           new_pages * kVmmPageBytes);
+        if (const cudaError_t err = cudaMemset(reinterpret_cast<void*>(next_arena.base_va()), 0,
+                                               new_pages * kVmmPageBytes);
             err != cudaSuccess) {
             (void)next_arena.unmap_range(0U, new_pages);
             return cuda_to_warp(err);
@@ -1092,10 +1072,10 @@ warp_status_t DFlash2Weights::resize_slots(size_t new_max_batch) noexcept {
                 (void)next_arena.unmap_range(0U, new_pages);
                 return q_st;
             }
-            if (const cudaError_t err = cudaMemcpy(
-                    reinterpret_cast<void*>(next_arena.base_va()),
-                    reinterpret_cast<const void*>(slots_arena_.base_va()), copy_bytes,
-                    cudaMemcpyDeviceToDevice);
+            if (const cudaError_t err =
+                    cudaMemcpy(reinterpret_cast<void*>(next_arena.base_va()),
+                               reinterpret_cast<const void*>(slots_arena_.base_va()), copy_bytes,
+                               cudaMemcpyDeviceToDevice);
                 err != cudaSuccess) {
                 (void)next_arena.unmap_range(0U, new_pages);
                 return cuda_to_warp(err);

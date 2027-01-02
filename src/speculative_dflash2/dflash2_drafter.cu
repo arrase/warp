@@ -322,9 +322,9 @@ warp_status_t DFlash2Drafter::alloc_runtime_resources() noexcept {
             kMaxSupportedSlots * static_cast<size_t>(kDflash2DraftTokens) * sizeof(int32_t);
         const size_t topk_id_bytes = kMaxSupportedSlots * static_cast<size_t>(kDflash2DraftTokens) *
                                      static_cast<size_t>(kDflash2SelectorTopK) * sizeof(int32_t);
-        const size_t topk_prob_bytes =
-            kMaxSupportedSlots * static_cast<size_t>(kDflash2DraftTokens) *
-            static_cast<size_t>(kDflash2SelectorTopK) * sizeof(float);
+        const size_t topk_prob_bytes = kMaxSupportedSlots *
+                                       static_cast<size_t>(kDflash2DraftTokens) *
+                                       static_cast<size_t>(kDflash2SelectorTopK) * sizeof(float);
         const size_t conf_bytes =
             kMaxSupportedSlots * static_cast<size_t>(kDflash2DraftTokens) * sizeof(float);
 
@@ -472,40 +472,38 @@ void DFlash2Drafter::append_base_cublaslt_specs(std::vector<CublasLtPrepareSpec>
     const uint32_t sm_target = active_cublaslt_pipeline_->sm_count_target();
     const uint64_t conv_proj_n =
         4ULL * static_cast<uint64_t>(cfg.hidden_size / cfg.conv_group_size);
-    append_unique_spec(
-        specs,
-        CublasLtPrepareSpec{
-            .key =
-                CublasLtAlgoKey{
-                    .precision = CublasLtPrecision::BF16,
-                    .n = conv_proj_n,
-                    .k = static_cast<uint64_t>(cfg.hidden_size),
-                    .regime = CublasLtRegime::Decode,
-                    .output_dtype = CublasLtOutputDtype::FP32,
-                    .output_layout = CublasLtOutputLayout::RowMajor,
-                    .pointer_mode = CublasLtPointerMode::Host,
-                    .sm_count_target = sm_target,
-                },
-            .weight_sample = reinterpret_cast<const std::byte*>(l0.attn_conv_proj_w),
-            .weight_scale_sample = nullptr,
-        });
-    append_unique_spec(
-        specs,
-        CublasLtPrepareSpec{
-            .key =
-                CublasLtAlgoKey{
-                    .precision = CublasLtPrecision::BF16,
-                    .n = static_cast<uint64_t>(cfg.selector_rank),
-                    .k = static_cast<uint64_t>(cfg.hidden_size),
-                    .regime = CublasLtRegime::Decode,
-                    .output_dtype = CublasLtOutputDtype::FP32,
-                    .output_layout = CublasLtOutputLayout::RowMajor,
-                    .pointer_mode = CublasLtPointerMode::Host,
-                    .sm_count_target = sm_target,
-                },
-            .weight_sample = reinterpret_cast<const std::byte*>(weights_->selector_hidden_proj_w()),
-            .weight_scale_sample = nullptr,
-        });
+    append_unique_spec(specs,
+                       CublasLtPrepareSpec{
+                           .key =
+                               CublasLtAlgoKey{
+                                   .precision = CublasLtPrecision::BF16,
+                                   .n = conv_proj_n,
+                                   .k = static_cast<uint64_t>(cfg.hidden_size),
+                                   .regime = CublasLtRegime::Decode,
+                                   .output_dtype = CublasLtOutputDtype::FP32,
+                                   .output_layout = CublasLtOutputLayout::RowMajor,
+                                   .pointer_mode = CublasLtPointerMode::Host,
+                                   .sm_count_target = sm_target,
+                               },
+                           .weight_sample = reinterpret_cast<const std::byte*>(l0.attn_conv_proj_w),
+                           .weight_scale_sample = nullptr,
+                       });
+    append_unique_spec(specs, CublasLtPrepareSpec{
+                                  .key =
+                                      CublasLtAlgoKey{
+                                          .precision = CublasLtPrecision::BF16,
+                                          .n = static_cast<uint64_t>(cfg.selector_rank),
+                                          .k = static_cast<uint64_t>(cfg.hidden_size),
+                                          .regime = CublasLtRegime::Decode,
+                                          .output_dtype = CublasLtOutputDtype::FP32,
+                                          .output_layout = CublasLtOutputLayout::RowMajor,
+                                          .pointer_mode = CublasLtPointerMode::Host,
+                                          .sm_count_target = sm_target,
+                                      },
+                                  .weight_sample = reinterpret_cast<const std::byte*>(
+                                      weights_->selector_hidden_proj_w()),
+                                  .weight_scale_sample = nullptr,
+                              });
 }
 
 warp_status_t DFlash2Drafter::ensure_kernels_prepared(bool need_prefill_cublaslt,
@@ -556,23 +554,22 @@ warp_status_t DFlash2Drafter::ensure_kernels_prepared(bool need_prefill_cublaslt
                                                     : CublasLtPointerMode::Host;
 
             auto add_prefill_linear = [&](const Dflash2LinearWeight& w) {
-                append_unique_spec(
-                    specs,
-                    CublasLtPrepareSpec{
-                        .key =
-                            CublasLtAlgoKey{
-                                .precision = body_prec,
-                                .n = static_cast<uint64_t>(w.n),
-                                .k = static_cast<uint64_t>(w.k),
-                                .regime = CublasLtRegime::Prefill,
-                                .output_dtype = CublasLtOutputDtype::BF16,
-                                .output_layout = CublasLtOutputLayout::RowMajor,
-                                .pointer_mode = body_pm,
-                                .sm_count_target = sm_target,
-                            },
-                        .weight_sample = w.codes,
-                        .weight_scale_sample = w.scales,
-                    });
+                append_unique_spec(specs,
+                                   CublasLtPrepareSpec{
+                                       .key =
+                                           CublasLtAlgoKey{
+                                               .precision = body_prec,
+                                               .n = static_cast<uint64_t>(w.n),
+                                               .k = static_cast<uint64_t>(w.k),
+                                               .regime = CublasLtRegime::Prefill,
+                                               .output_dtype = CublasLtOutputDtype::BF16,
+                                               .output_layout = CublasLtOutputLayout::RowMajor,
+                                               .pointer_mode = body_pm,
+                                               .sm_count_target = sm_target,
+                                           },
+                                       .weight_sample = w.codes,
+                                       .weight_scale_sample = w.scales,
+                                   });
             };
 
             add_prefill_linear(weights_->fc());
@@ -766,9 +763,9 @@ bool DFlash2Drafter::build_transient_plan(size_t batch_size, TransientPlan& out)
         return false;
     }
 
-    const uint32_t rec_splits = dflash2_ring_attn_num_splits(
-        cfg.sliding_window, cfg.block_size, static_cast<uint32_t>(batch_size), cfg.num_kv_heads,
-        sm_count_);
+    const uint32_t rec_splits = dflash2_ring_attn_num_splits(cfg.sliding_window, cfg.block_size,
+                                                             static_cast<uint32_t>(batch_size),
+                                                             cfg.num_kv_heads, sm_count_);
     const size_t per_split_bytes = dflash2_ring_attn_scratch_bytes(
         static_cast<uint32_t>(batch_size), cfg.block_size, cfg.num_heads, cfg.head_dim, 1U);
     if (rec_splits == 0U || per_split_bytes == 0U) {
@@ -809,13 +806,13 @@ bool DFlash2Drafter::build_transient_plan(size_t batch_size, TransientPlan& out)
     size_t off_h_proj = 0U;
     size_t off_head_scratch = 0U;
     size_t off_pairs_scratch = 0U;
-    const size_t topk_logits_bytes = static_cast<size_t>(draft_cols) *
-                                     static_cast<size_t>(cfg.selector_top_k) * sizeof(float);
+    const size_t topk_logits_bytes =
+        static_cast<size_t>(draft_cols) * static_cast<size_t>(cfg.selector_top_k) * sizeof(float);
     const size_t h_proj_bytes =
         static_cast<size_t>(draft_cols) * static_cast<size_t>(cfg.selector_rank) * sizeof(float);
-    const size_t head_scratch_bytes = dflash2_head_topk_scratch_bytes(
-        static_cast<int32_t>(cfg.padded_head_rows), draft_cols,
-        static_cast<int32_t>(cfg.selector_top_k));
+    const size_t head_scratch_bytes =
+        dflash2_head_topk_scratch_bytes(static_cast<int32_t>(cfg.padded_head_rows), draft_cols,
+                                        static_cast<int32_t>(cfg.selector_top_k));
     const size_t pairs_scratch_bytes =
         (batch_size == 1U)
             ? dflash2_selector_pairs_scratch_bytes(1U, kDflash2DraftTokens, cfg.selector_top_k)
@@ -878,9 +875,9 @@ bool DFlash2Drafter::build_transient_plan(size_t batch_size, TransientPlan& out)
     out.d_h_proj = reinterpret_cast<float*>(d_overlay_base_ + off_h_proj);
     out.d_head_topk_scratch = static_cast<void*>(d_overlay_base_ + off_head_scratch);
     out.head_topk_scratch_bytes = head_scratch_bytes;
-    out.d_pairs_scratch =
-        (pairs_scratch_bytes > 0U) ? reinterpret_cast<float*>(d_overlay_base_ + off_pairs_scratch)
-                                   : nullptr;
+    out.d_pairs_scratch = (pairs_scratch_bytes > 0U)
+                              ? reinterpret_cast<float*>(d_overlay_base_ + off_pairs_scratch)
+                              : nullptr;
 
     return true;
 }
@@ -919,8 +916,8 @@ size_t DFlash2Drafter::max_prefill_sub_rows(size_t cap_rows) const noexcept {
                     push_aligned(cur, hidden_bytes, unused);
         if (fits) {
             if (cfg.fused_qkv) {
-                fits = push_aligned(cur, l0.has_sliced_kv_proj ? (2U * kv_bytes) : qkv_bytes,
-                                    unused);
+                fits =
+                    push_aligned(cur, l0.has_sliced_kv_proj ? (2U * kv_bytes) : qkv_bytes, unused);
             } else {
                 fits = push_aligned(cur, kv_bytes, unused) && push_aligned(cur, kv_bytes, unused);
             }
@@ -939,10 +936,12 @@ size_t DFlash2Drafter::max_prefill_sub_rows(size_t cap_rows) const noexcept {
     return 0U;
 }
 
-warp_status_t DFlash2Drafter::run_body_linear_bf16(
-    const __nv_bfloat16* x, const Dflash2LinearWeight& w, __nv_bfloat16* out, int64_t m,
-    bool allow_window_gemm, std::byte* gemm_scratch, size_t gemm_scratch_bytes,
-    cudaStream_t stream) const noexcept {
+warp_status_t DFlash2Drafter::run_body_linear_bf16(const __nv_bfloat16* x,
+                                                   const Dflash2LinearWeight& w, __nv_bfloat16* out,
+                                                   int64_t m, bool allow_window_gemm,
+                                                   std::byte* gemm_scratch,
+                                                   size_t gemm_scratch_bytes,
+                                                   cudaStream_t stream) const noexcept {
     const int sm_i = static_cast<int>(sm_count_);
 
     if (w.codec == Dflash2BodyCodec::Nvfp4Planes) {
@@ -1092,8 +1091,7 @@ warp_status_t DFlash2Drafter::run_commit_slots_body(size_t batch_size,
     const hc::LayerTapConfig& tap_cfg = weights_->layer_tap_config();
     const auto m = static_cast<int64_t>(batch_size * static_cast<size_t>(cfg.block_size));
     const auto q_dim = static_cast<int64_t>(cfg.num_heads) * static_cast<int64_t>(cfg.head_dim);
-    const auto kv_dim =
-        static_cast<int64_t>(cfg.num_kv_heads) * static_cast<int64_t>(cfg.head_dim);
+    const auto kv_dim = static_cast<int64_t>(cfg.num_kv_heads) * static_cast<int64_t>(cfg.head_dim);
 
     if (const warp_status_t st = dflash2_pack_tap_slots_bf16(
             weights_->d_decode_tap_lane(), d_meta, plan.d_packed_tap, cfg.num_target_layers,
@@ -1126,10 +1124,10 @@ warp_status_t DFlash2Drafter::run_commit_slots_body(size_t batch_size,
 
         if (cfg.fused_qkv) {
             if (lw.has_sliced_kv_proj) {
-                if (const warp_status_t st = run_body_linear_bf16(
-                        plan.d_fc_norm, lw.kv_proj_slice, plan.d_ctx_qkv, m,
-                        /*allow_window_gemm=*/true, plan.d_commit_gemm_scratch,
-                        plan.commit_gemm_scratch_bytes, stream);
+                if (const warp_status_t st =
+                        run_body_linear_bf16(plan.d_fc_norm, lw.kv_proj_slice, plan.d_ctx_qkv, m,
+                                             /*allow_window_gemm=*/true, plan.d_commit_gemm_scratch,
+                                             plan.commit_gemm_scratch_bytes, stream);
                     st != WARP_OK) {
                     return st;
                 }
@@ -1207,8 +1205,7 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         static_cast<int64_t>(batch_size * static_cast<size_t>(kDflash2DraftTokens));
     const auto h_i64 = static_cast<int64_t>(cfg.hidden_size);
     const auto q_dim = static_cast<int64_t>(cfg.num_heads) * static_cast<int64_t>(cfg.head_dim);
-    const auto kv_dim =
-        static_cast<int64_t>(cfg.num_kv_heads) * static_cast<int64_t>(cfg.head_dim);
+    const auto kv_dim = static_cast<int64_t>(cfg.num_kv_heads) * static_cast<int64_t>(cfg.head_dim);
     const auto dyn_n = static_cast<int64_t>(4U * (cfg.hidden_size / cfg.conv_group_size));
     const float attn_scale = 1.0F / std::sqrt(static_cast<float>(cfg.head_dim));
 
@@ -1226,8 +1223,8 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         const Dflash2LayerWeights& lw = layers[l];
 
         // 2a. Attention dynamic conv kernel projection (BF16 -> FP32 cuBLASLt, Gate A3 winner).
-        if (const warp_status_t st = run_bf16_to_f32_proj(
-                plan.d_xn, lw.attn_conv_proj_w, plan.d_dyn, m, dyn_n, h_i64, stream);
+        if (const warp_status_t st = run_bf16_to_f32_proj(plan.d_xn, lw.attn_conv_proj_w,
+                                                          plan.d_dyn, m, dyn_n, h_i64, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1352,8 +1349,8 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
         }
 
         // 2f. MLP dynamic conv kernel projection (BF16 -> FP32 cuBLASLt, Gate A3 winner).
-        if (const warp_status_t st = run_bf16_to_f32_proj(
-                plan.d_xn, lw.mlp_conv_proj_w, plan.d_dyn, m, dyn_n, h_i64, stream);
+        if (const warp_status_t st = run_bf16_to_f32_proj(plan.d_xn, lw.mlp_conv_proj_w, plan.d_dyn,
+                                                          m, dyn_n, h_i64, stream);
             st != WARP_OK) {
             return st;
         }
@@ -1372,9 +1369,9 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
                 st != WARP_OK) {
                 return st;
             }
-            if (const warp_status_t st = kernels::swiglu_bf16(
-                    plan.d_gate_up, plan.d_swiglu, m, static_cast<int>(cfg.intermediate_size),
-                    stream);
+            if (const warp_status_t st =
+                    kernels::swiglu_bf16(plan.d_gate_up, plan.d_swiglu, m,
+                                         static_cast<int>(cfg.intermediate_size), stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -1391,9 +1388,9 @@ warp_status_t DFlash2Drafter::run_draft_body(size_t batch_size, const Dflash2Gpu
                 st != WARP_OK) {
                 return st;
             }
-            if (const warp_status_t st = kernels::swiglu_bf16(
-                    plan.d_gate, plan.d_up, plan.d_swiglu, m,
-                    static_cast<int>(cfg.intermediate_size), stream);
+            if (const warp_status_t st =
+                    kernels::swiglu_bf16(plan.d_gate, plan.d_up, plan.d_swiglu, m,
+                                         static_cast<int>(cfg.intermediate_size), stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -1506,9 +1503,8 @@ warp_status_t DFlash2Drafter::stage_control_block(const StepControlBlock& host_b
     }
 
     std::memcpy(&h_ctrl_ring_[idx], &host_blk, sizeof(StepControlBlock));
-    if (const cudaError_t err = cudaMemcpyAsync(d_ctrl_, &h_ctrl_ring_[idx],
-                                                sizeof(StepControlBlock), cudaMemcpyHostToDevice,
-                                                stream);
+    if (const cudaError_t err = cudaMemcpyAsync(
+            d_ctrl_, &h_ctrl_ring_[idx], sizeof(StepControlBlock), cudaMemcpyHostToDevice, stream);
         err != cudaSuccess) {
         return cuda_to_warp(err);
     }
@@ -1792,9 +1788,9 @@ warp_status_t DFlash2Drafter::commit_prefill_taps(int slot_idx, int prompt_len, 
     int64_t tail_start = 0LL;
     int32_t tail_len = 0;
     int32_t plan_min_pos = 0;
-    if (const warp_status_t st = compute_dflash2_prefill_tail_plan(
-            static_cast<int64_t>(prompt_len), cfg.sliding_window, tail_start, tail_len,
-            plan_min_pos);
+    if (const warp_status_t st =
+            compute_dflash2_prefill_tail_plan(static_cast<int64_t>(prompt_len), cfg.sliding_window,
+                                              tail_start, tail_len, plan_min_pos);
         st != WARP_OK) {
         return st;
     }
@@ -1956,15 +1952,13 @@ warp_status_t DFlash2Drafter::commit_prefill_taps(int slot_idx, int prompt_len, 
                     kv_stride = static_cast<int64_t>(q_dim + (2U * kv_dim));
                 }
             } else {
-                if (const warp_status_t st = run_body_linear_bf16(d_fc_norm, lw.k_proj, d_ctx_k,
-                                                                  sub_i64, allow_win, d_gs, gs,
-                                                                  stream);
+                if (const warp_status_t st = run_body_linear_bf16(
+                        d_fc_norm, lw.k_proj, d_ctx_k, sub_i64, allow_win, d_gs, gs, stream);
                     st != WARP_OK) {
                     return st;
                 }
-                if (const warp_status_t st = run_body_linear_bf16(d_fc_norm, lw.v_proj, d_ctx_v,
-                                                                  sub_i64, allow_win, d_gs, gs,
-                                                                  stream);
+                if (const warp_status_t st = run_body_linear_bf16(
+                        d_fc_norm, lw.v_proj, d_ctx_v, sub_i64, allow_win, d_gs, gs, stream);
                     st != WARP_OK) {
                     return st;
                 }
@@ -2022,9 +2016,8 @@ DFlash2Drafter::on_slots_committed_taps(std::span<const speculative::NeuralCommi
     bool taps_missing = !decode_tap_valid_;
     for (const speculative::NeuralCommitTapDesc& c : commits) {
         if (c.slot_idx < 0 || static_cast<size_t>(c.slot_idx) >= max_batch_ ||
-            seen[static_cast<size_t>(c.slot_idx)] || c.decode_row_offset < 0 ||
-            c.commit_pos0 < 0 || c.committed_tokens <= 0 ||
-            c.committed_tokens > static_cast<int>(cfg.block_size) ||
+            seen[static_cast<size_t>(c.slot_idx)] || c.decode_row_offset < 0 || c.commit_pos0 < 0 ||
+            c.committed_tokens <= 0 || c.committed_tokens > static_cast<int>(cfg.block_size) ||
             (static_cast<int64_t>(c.commit_pos0) + static_cast<int64_t>(c.committed_tokens)) >
                 static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
             return WARP_ERR_INVALID_ARG;
@@ -2239,9 +2232,9 @@ warp_status_t DFlash2Drafter::draft_batch(std::span<const speculative::NeuralDra
         const speculative::NeuralDraftRequest& req = requests[i];
         if (req.d_anchor_token_id != nullptr) {
             const size_t lane = use_batched ? static_cast<size_t>(req.slot_idx) : i;
-            if (const cudaError_t err = cudaMemcpyAsync(
-                    &d_ctrl_->meta[lane].anchor_token_id, req.d_anchor_token_id, sizeof(int32_t),
-                    cudaMemcpyDeviceToDevice, stream);
+            if (const cudaError_t err =
+                    cudaMemcpyAsync(&d_ctrl_->meta[lane].anchor_token_id, req.d_anchor_token_id,
+                                    sizeof(int32_t), cudaMemcpyDeviceToDevice, stream);
                 err != cudaSuccess) {
                 return cuda_to_warp(err);
             }
@@ -2320,15 +2313,15 @@ warp_status_t DFlash2Drafter::draft_batch(std::span<const speculative::NeuralDra
     }
 
     const size_t total_tok_elems = b * static_cast<size_t>(kDflash2DraftTokens);
-    if (const cudaError_t err = cudaMemcpyAsync(h_draft_tokens_, d_draft_tokens_out_,
-                                                total_tok_elems * sizeof(int32_t),
-                                                cudaMemcpyDeviceToHost, stream);
+    if (const cudaError_t err =
+            cudaMemcpyAsync(h_draft_tokens_, d_draft_tokens_out_, total_tok_elems * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, stream);
         err != cudaSuccess) {
         return cuda_to_warp(err);
     }
-    if (const cudaError_t err = cudaMemcpyAsync(h_draft_conf_, d_draft_conf_out_,
-                                                total_tok_elems * sizeof(float),
-                                                cudaMemcpyDeviceToHost, stream);
+    if (const cudaError_t err =
+            cudaMemcpyAsync(h_draft_conf_, d_draft_conf_out_, total_tok_elems * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream);
         err != cudaSuccess) {
         return cuda_to_warp(err);
     }
@@ -2371,9 +2364,10 @@ warp_status_t DFlash2Drafter::draft_batch(std::span<const speculative::NeuralDra
     return WARP_OK;
 }
 
-warp_status_t DFlash2Drafter::run_commit_and_draft_step(
-    std::span<const Dflash2GpuSlotMeta> host_meta, float temperature, uint64_t seed, bool use_graph,
-    cudaStream_t stream) noexcept {
+warp_status_t
+DFlash2Drafter::run_commit_and_draft_step(std::span<const Dflash2GpuSlotMeta> host_meta,
+                                          float temperature, uint64_t seed, bool use_graph,
+                                          cudaStream_t stream) noexcept {
     if (!is_ready()) {
         return WARP_ERR_BUSY;
     }
@@ -2390,10 +2384,9 @@ warp_status_t DFlash2Drafter::run_commit_and_draft_step(
             static_cast<uint32_t>(m.anchor_token_id) >= cfg.vocab_size) {
             return WARP_ERR_INVALID_ARG;
         }
-        if (m.keep > 0 &&
-            (m.commit_pos0 < 0 || m.commit_src_row < 0 ||
-             (static_cast<int64_t>(m.commit_src_row) + static_cast<int64_t>(m.keep)) >
-                 static_cast<int64_t>(tap_cfg.decode_lane_capacity))) {
+        if (m.keep > 0 && (m.commit_pos0 < 0 || m.commit_src_row < 0 ||
+                           (static_cast<int64_t>(m.commit_src_row) + static_cast<int64_t>(m.keep)) >
+                               static_cast<int64_t>(tap_cfg.decode_lane_capacity))) {
             return WARP_ERR_INVALID_ARG;
         }
     }

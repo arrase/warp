@@ -300,8 +300,7 @@ __global__ void __launch_bounds__(kBlockThreads)
     const float scale = s_warp_max[0];
     for (int64_t c = tid; c < cols; c += kBlockThreads) {
         const float v = __fdiv_rn(__bfloat162float(x_row[c]), scale);
-        q_row[c] =
-            static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+        q_row[c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
     }
 
     warp::kernels::pdl_launch_dependents();
@@ -469,8 +468,8 @@ warp_status_t qwen4_scale_logits_rows_f32(float* d_logits, const float* d_row_sc
         row_stride < cols) {
         return WARP_ERR_INVALID_ARG;
     }
-    const bool vec_ok = ((cols & 3LL) == 0LL) && ((row_stride & 3LL) == 0LL) &&
-                        is_aligned_ptr(d_logits, 16U);
+    const bool vec_ok =
+        ((cols & 3LL) == 0LL) && ((row_stride & 3LL) == 0LL) && is_aligned_ptr(d_logits, 16U);
     const int64_t work = vec_ok ? (cols >> 2) : cols;
     const auto x_blocks = static_cast<uint32_t>(
         std::min<int64_t>(256LL, (work + kBlockThreads - 1LL) / kBlockThreads));

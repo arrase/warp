@@ -56,8 +56,7 @@ std::vector<SyntheticTensor> build_tiny_qwen4_tensors() {
 
     const std::string pfx = "model.language_model.";
     std::vector<SyntheticTensor> tensors;
-    tensors.push_back(
-        make_bf16_tensor(pfx + "embed_tokens.weight", {kTinyVocab, kTinyHidden}, 1U));
+    tensors.push_back(make_bf16_tensor(pfx + "embed_tokens.weight", {kTinyVocab, kTinyHidden}, 1U));
 
     for (uint32_t l = 0U; l < kTinyQwenLayers; ++l) {
         const std::string lp = std::format("{}layers.{}.", pfx, l);
@@ -111,16 +110,16 @@ std::vector<SyntheticTensor> build_tiny_qwen4_tensors() {
             tensors.push_back(make_bf16_tensor(lp + "linear_attn.out_proj.weight",
                                                {kTinyHidden, 128ULL}, s + 28U));
         } else {
-            tensors.push_back(make_bf16_tensor(lp + "self_attn.q_proj.weight",
-                                               {512ULL, kTinyHidden}, s + 20U));
-            tensors.push_back(make_bf16_tensor(lp + "self_attn.k_proj.weight",
-                                               {64ULL, kTinyHidden}, s + 21U));
-            tensors.push_back(make_bf16_tensor(lp + "self_attn.v_proj.weight",
-                                               {64ULL, kTinyHidden}, s + 22U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.q_proj.weight", {512ULL, kTinyHidden}, s + 20U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.k_proj.weight", {64ULL, kTinyHidden}, s + 21U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.v_proj.weight", {64ULL, kTinyHidden}, s + 22U));
             tensors.push_back(make_bf16_tensor(lp + "self_attn.q_norm.weight", {64ULL}, s + 23U));
             tensors.push_back(make_bf16_tensor(lp + "self_attn.k_norm.weight", {64ULL}, s + 24U));
-            tensors.push_back(make_bf16_tensor(lp + "self_attn.o_proj.weight",
-                                               {kTinyHidden, 256ULL}, s + 25U));
+            tensors.push_back(
+                make_bf16_tensor(lp + "self_attn.o_proj.weight", {kTinyHidden, 256ULL}, s + 25U));
             tensors.push_back(make_bf16_tensor(lp + "self_attn.indexer.index_qk_proj.weight",
                                                {160ULL, kTinyHidden}, s + 26U));
             tensors.push_back(
@@ -279,9 +278,9 @@ nlohmann::json make_tiny_dflash2_config(bool is_causal = true, bool nested_rope_
         {"num_key_value_heads", kTinyDflashKvHeads},
         {"head_dim", kTinyDflashHeadDim},
         {"sliding_window", kTinyDflashWindow},
-        {"layer_types", nlohmann::json::array({"sliding_attention", "sliding_attention",
-                                               "sliding_attention", "sliding_attention",
-                                               "sliding_attention"})},
+        {"layer_types",
+         nlohmann::json::array({"sliding_attention", "sliding_attention", "sliding_attention",
+                                "sliding_attention", "sliding_attention"})},
         {"hidden_act", "silu"},
         {"rms_norm_eps", 1.0e-6},
         {"use_gemma_norm", false},
@@ -379,10 +378,9 @@ void rewrite_warp_replacing_section(const std::filesystem::path& src_path,
 
 TEST(Dflash2FormatTest, CliParsesDflash2FlagsAndRejectsInvalidCodec) {
     const std::array<std::string_view, 11> args{
-        "--input",         "/tmp/qwen4",       "--output",
-        "/tmp/qwen4.warp", "--drafter-dir",    "/tmp/dflash2",
-        "--drafter-vocab", "/tmp/short.txt",   "--dflash2-codec",
-        "fp8",             "--dflash2-fuse-qkv",
+        "--input",         "/tmp/qwen4",   "--output",           "/tmp/qwen4.warp",
+        "--drafter-dir",   "/tmp/dflash2", "--drafter-vocab",    "/tmp/short.txt",
+        "--dflash2-codec", "fp8",          "--dflash2-fuse-qkv",
     };
     const ConvertCliParseResult res = parse_convert_cli_args(args);
     ASSERT_TRUE(res.ok()) << res.error;
@@ -393,7 +391,12 @@ TEST(Dflash2FormatTest, CliParsesDflash2FlagsAndRejectsInvalidCodec) {
     EXPECT_NE(convert_cli_usage().find("--dflash2-codec"), std::string_view::npos);
 
     const std::array<std::string_view, 7> default_args{
-        "--input", "/tmp/qwen4", "--output", "/tmp/qwen4.warp", "--dflash2-codec", "nvfp4",
+        "--input",
+        "/tmp/qwen4",
+        "--output",
+        "/tmp/qwen4.warp",
+        "--dflash2-codec",
+        "nvfp4",
         "--no-dflash2-fuse-qkv",
     };
     const ConvertCliParseResult def_res = parse_convert_cli_args(default_args);
@@ -415,8 +418,8 @@ TEST(Dflash2FormatTest, EndToEndNvfp4AndFp8ConversionAndVerification) {
     const auto qwen_dir = tmp.path / "tiny_qwen4";
     write_tiny_qwen4_checkpoint(qwen_dir);
 
-    const auto dflash_dir = tmp.path / "models--RadixArk--Qwen4-35B-A3B-Dflash2" / "snapshots" /
-                            "162f0a55c9d0649a";
+    const auto dflash_dir =
+        tmp.path / "models--RadixArk--Qwen4-35B-A3B-Dflash2" / "snapshots" / "162f0a55c9d0649a";
     const std::vector<SyntheticTensor> dflash_tensors = build_tiny_dflash2_tensors();
     ASSERT_EQ(dflash_tensors.size(), 81U);
     write_tiny_dflash2_checkpoint(dflash_dir, make_tiny_dflash2_config(true, false),
@@ -531,8 +534,7 @@ TEST(Dflash2FormatTest, EndToEndNvfp4AndFp8ConversionAndVerification) {
         EXPECT_EQ(dr.at("drafter_repo").get<std::string>(), "RadixArk/Qwen4-35B-A3B-Dflash2");
         EXPECT_EQ(dr.at("drafter_revision").get<std::string>(), "162f0a55c9d0649a");
 
-        const uint64_t expected_pinned =
-            2ULL * kTinyVocab * kTinySelectorRank * sizeof(uint16_t);
+        const uint64_t expected_pinned = 2ULL * kTinyVocab * kTinySelectorRank * sizeof(uint16_t);
         const uint64_t expected_base = 2ULL * 24ULL * kTinySelectorRank * sizeof(uint16_t);
         const uint64_t expected_ring = static_cast<uint64_t>(kTinyDflashLayers) * 2ULL *
                                        (kTinyDflashWindow + kDflash2RingSlack) *

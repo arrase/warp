@@ -75,12 +75,10 @@ __device__ __forceinline__ uint4 norm_scale_direct_u4(float4 lo, float4 hi, floa
     float4 w_lo{};
     float4 w_hi{};
     unpack_bf16_u4(w_raw, w_lo, w_hi);
-    const float4 out_lo =
-        make_float4((lo.x * inv_rms) * w_lo.x, (lo.y * inv_rms) * w_lo.y,
-                    (lo.z * inv_rms) * w_lo.z, (lo.w * inv_rms) * w_lo.w);
-    const float4 out_hi =
-        make_float4((hi.x * inv_rms) * w_hi.x, (hi.y * inv_rms) * w_hi.y,
-                    (hi.z * inv_rms) * w_hi.z, (hi.w * inv_rms) * w_hi.w);
+    const float4 out_lo = make_float4((lo.x * inv_rms) * w_lo.x, (lo.y * inv_rms) * w_lo.y,
+                                      (lo.z * inv_rms) * w_lo.z, (lo.w * inv_rms) * w_lo.w);
+    const float4 out_hi = make_float4((hi.x * inv_rms) * w_hi.x, (hi.y * inv_rms) * w_hi.y,
+                                      (hi.z * inv_rms) * w_hi.z, (hi.w * inv_rms) * w_hi.w);
     return pack_f4x2_to_bf16_u4(out_lo, out_hi);
 }
 
@@ -244,9 +242,8 @@ __global__ void __launch_bounds__(kBlockThreads)
 
     const uint32_t t = blockIdx.x;
     const uint32_t slot = blockIdx.y;
-    const size_t dst_base =
-        ((static_cast<size_t>(slot) * static_cast<size_t>(block_size)) + t) *
-        static_cast<size_t>(hidden_size);
+    const size_t dst_base = ((static_cast<size_t>(slot) * static_cast<size_t>(block_size)) + t) *
+                            static_cast<size_t>(hidden_size);
 
     const __nv_bfloat16* src = mask_embed;
     bool write_zero = false;
@@ -309,8 +306,8 @@ __global__ void __launch_bounds__(kBlockThreads)
             const auto* nw = reinterpret_cast<const uint4*>(input_norm_w);
             auto* dst_xn = reinterpret_cast<uint4*>(xn_out + dst_base);
             for (uint32_t v = threadIdx.x; v < n_vecs; v += static_cast<uint32_t>(kBlockThreads)) {
-                dst_xn[v] = norm_scale_direct_u4(dst_f4[v * 2U], dst_f4[(v * 2U) + 1U], inv_rms,
-                                                 nw[v]);
+                dst_xn[v] =
+                    norm_scale_direct_u4(dst_f4[v * 2U], dst_f4[(v * 2U) + 1U], inv_rms, nw[v]);
             }
         }
     } else {
@@ -329,8 +326,8 @@ __global__ void __launch_bounds__(kBlockThreads)
             __nv_bfloat16* dst_xn = xn_out + dst_base;
             for (uint32_t c = threadIdx.x; c < hidden_size;
                  c += static_cast<uint32_t>(kBlockThreads)) {
-                dst_xn[c] = __float2bfloat16_rn((dst_f[c] * inv_rms) *
-                                                __bfloat162float(input_norm_w[c]));
+                dst_xn[c] =
+                    __float2bfloat16_rn((dst_f[c] * inv_rms) * __bfloat162float(input_norm_w[c]));
             }
         }
     }
@@ -498,8 +495,8 @@ __global__ void __launch_bounds__(kBlockThreads)
 
         for (uint32_t c = threadIdx.x; c < hidden_size; c += static_cast<uint32_t>(kBlockThreads)) {
             const uint32_t g = c / conv_group_size;
-            float acc = fmaf(__bfloat162float(b2[c]) + dyn_post[g], load_sub_scalar(s_cur, c),
-                             xr[c]);
+            float acc =
+                fmaf(__bfloat162float(b2[c]) + dyn_post[g], load_sub_scalar(s_cur, c), xr[c]);
             if (t > 0U) {
                 acc = fmaf(__bfloat162float(b3[c]) + dyn_post[num_groups + g],
                            load_sub_scalar(s_prev, c), acc);
@@ -510,14 +507,10 @@ __global__ void __launch_bounds__(kBlockThreads)
 }
 
 template <typename SubT, bool kCachedSingleVec, bool kVec, bool kSkipAnchor>
-__global__ void __launch_bounds__(kBlockThreads)
-    dflash2_dyn_conv2_post_add_rmsnorm_f32_kernel(float* x_res, const SubT* sublayer_out,
-                                                  const __nv_bfloat16* base_kernel,
-                                                  const float* dyn,
-                                                  const __nv_bfloat16* next_norm_w,
-                                                  __nv_bfloat16* xn_next, uint32_t block_size,
-                                                  uint32_t hidden_size, uint32_t conv_group_size,
-                                                  float eps) {
+__global__ void __launch_bounds__(kBlockThreads) dflash2_dyn_conv2_post_add_rmsnorm_f32_kernel(
+    float* x_res, const SubT* sublayer_out, const __nv_bfloat16* base_kernel, const float* dyn,
+    const __nv_bfloat16* next_norm_w, __nv_bfloat16* xn_next, uint32_t block_size,
+    uint32_t hidden_size, uint32_t conv_group_size, float eps) {
     warp::kernels::pdl_wait();
     warp::kernels::pdl_launch_dependents();
 
@@ -616,8 +609,8 @@ __global__ void __launch_bounds__(kBlockThreads)
         float ss = 0.0F;
         for (uint32_t c = threadIdx.x; c < hidden_size; c += static_cast<uint32_t>(kBlockThreads)) {
             const uint32_t g = c / conv_group_size;
-            float acc = fmaf(__bfloat162float(b2[c]) + dyn_post[g], load_sub_scalar(s_cur, c),
-                             xr[c]);
+            float acc =
+                fmaf(__bfloat162float(b2[c]) + dyn_post[g], load_sub_scalar(s_cur, c), xr[c]);
             if (t > 0U) {
                 acc = fmaf(__bfloat162float(b3[c]) + dyn_post[num_groups + g],
                            load_sub_scalar(s_prev, c), acc);
@@ -641,15 +634,13 @@ __global__ void __launch_bounds__(kBlockThreads)
 
 // ---- 4. QKV / Context KV norm + 1D NeoX RoPE + circular ring write ------------------------------
 
-__global__ void __launch_bounds__(kDflash2AttnHeadDim)
-    dflash2_qkv_norm_rope_ring_write_bf16_kernel(
-        const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
-        const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
-        const Dflash2GpuSlotMeta* d_meta, __nv_bfloat16* q_out, __nv_bfloat16* ring_k,
-        __nv_bfloat16* ring_v, int64_t q_row_stride, int64_t kv_row_stride,
-        int64_t ring_slot_stride_elems, uint32_t block_size, uint32_t num_heads,
-        uint32_t num_kv_heads, uint32_t ring_cap, float eps,
-        const __grid_constant__ Dflash2RopeFreq128 rope) {
+__global__ void __launch_bounds__(kDflash2AttnHeadDim) dflash2_qkv_norm_rope_ring_write_bf16_kernel(
+    const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w, const Dflash2GpuSlotMeta* d_meta,
+    __nv_bfloat16* q_out, __nv_bfloat16* ring_k, __nv_bfloat16* ring_v, int64_t q_row_stride,
+    int64_t kv_row_stride, int64_t ring_slot_stride_elems, uint32_t block_size, uint32_t num_heads,
+    uint32_t num_kv_heads, uint32_t ring_cap, float eps,
+    const __grid_constant__ Dflash2RopeFreq128 rope) {
     warp::kernels::pdl_wait();
     warp::kernels::pdl_launch_dependents();
 
@@ -668,12 +659,10 @@ __global__ void __launch_bounds__(kDflash2AttnHeadDim)
     const uint32_t head = is_q ? h : (h - num_heads);
 
     const float xv =
-        is_q ? __bfloat162float(
-                   q_in[(static_cast<int64_t>(r) * q_row_stride) +
-                        (static_cast<int64_t>(head) * kDflash2AttnHeadDim) + d])
-             : __bfloat162float(
-                   k_in[(static_cast<int64_t>(r) * kv_row_stride) +
-                        (static_cast<int64_t>(head) * kDflash2AttnHeadDim) + d]);
+        is_q ? __bfloat162float(q_in[(static_cast<int64_t>(r) * q_row_stride) +
+                                     (static_cast<int64_t>(head) * kDflash2AttnHeadDim) + d])
+             : __bfloat162float(k_in[(static_cast<int64_t>(r) * kv_row_stride) +
+                                     (static_cast<int64_t>(head) * kDflash2AttnHeadDim) + d]);
 
     const float ws = warp_sum(xv * xv);
     if (lane == 0U) {
@@ -705,10 +694,9 @@ __global__ void __launch_bounds__(kDflash2AttnHeadDim)
     const float rot = (d < kRopePairs128) ? y0 : y1;
 
     if (is_q) {
-        const size_t q_off =
-            (((static_cast<size_t>(r) * static_cast<size_t>(num_heads)) + head) *
-             static_cast<size_t>(kDflash2AttnHeadDim)) +
-            d;
+        const size_t q_off = (((static_cast<size_t>(r) * static_cast<size_t>(num_heads)) + head) *
+                              static_cast<size_t>(kDflash2AttnHeadDim)) +
+                             d;
         q_out[q_off] = __float2bfloat16_rn(rot);
         return;
     }
@@ -817,10 +805,11 @@ __global__ void __launch_bounds__(kDflash2AttnHeadDim)
 }
 
 template <typename SubT>
-[[nodiscard]] warp_status_t launch_dyn_conv2_post_add(
-    float* x_res, const SubT* sublayer_out, const __nv_bfloat16* base_kernel, const float* dyn,
-    uint32_t num_slots, uint32_t block_size, uint32_t hidden_size, uint32_t conv_group_size,
-    cudaStream_t stream) noexcept {
+[[nodiscard]] warp_status_t
+launch_dyn_conv2_post_add(float* x_res, const SubT* sublayer_out, const __nv_bfloat16* base_kernel,
+                          const float* dyn, uint32_t num_slots, uint32_t block_size,
+                          uint32_t hidden_size, uint32_t conv_group_size,
+                          cudaStream_t stream) noexcept {
     uint32_t total_rows = 0U;
     if (x_res == nullptr || sublayer_out == nullptr || base_kernel == nullptr || dyn == nullptr ||
         static_cast<const void*>(x_res) == static_cast<const void*>(sublayer_out) ||
@@ -913,13 +902,13 @@ warp_status_t dflash2_pack_tap_bf16(const __nv_bfloat16* tap_lane, __nv_bfloat16
                                     uint32_t hidden_size, uint32_t row_offset, uint32_t rows,
                                     cudaStream_t stream) noexcept {
     if (tap_lane == nullptr || packed_out == nullptr || tap_lane == packed_out ||
-        num_tap_layers == 0U || num_tap_layers > kMaxGridY || lane_cap == 0U ||
-        hidden_size == 0U || rows == 0U) {
+        num_tap_layers == 0U || num_tap_layers > kMaxGridY || lane_cap == 0U || hidden_size == 0U ||
+        rows == 0U) {
         return WARP_ERR_INVALID_ARG;
     }
 
-    const bool vec_ok = ((hidden_size % 8U) == 0U) && is_aligned_16(tap_lane) &&
-                        is_aligned_16(packed_out);
+    const bool vec_ok =
+        ((hidden_size % 8U) == 0U) && is_aligned_16(tap_lane) && is_aligned_16(packed_out);
     const dim3 grid(rows, num_tap_layers);
     const dim3 block(static_cast<uint32_t>(kBlockThreads));
 
@@ -951,8 +940,8 @@ warp_status_t dflash2_pack_tap_slots_bf16(const __nv_bfloat16* tap_lane,
         return WARP_ERR_INVALID_ARG;
     }
 
-    const bool vec_ok = ((hidden_size % 8U) == 0U) && is_aligned_16(tap_lane) &&
-                        is_aligned_16(packed_out);
+    const bool vec_ok =
+        ((hidden_size % 8U) == 0U) && is_aligned_16(tap_lane) && is_aligned_16(packed_out);
     const dim3 grid(static_cast<uint32_t>(total_rows), num_tap_layers);
     const dim3 block(static_cast<uint32_t>(kBlockThreads));
 
@@ -966,11 +955,12 @@ warp_status_t dflash2_pack_tap_slots_bf16(const __nv_bfloat16* tap_lane,
                                      hidden_size, rows_per_slot);
 }
 
-warp_status_t dflash2_build_draft_inputs_f32(
-    const __nv_bfloat16* embed_tokens, const __nv_bfloat16* mask_embed,
-    const Dflash2GpuSlotMeta* d_meta, float* x_res_out, const __nv_bfloat16* input_norm_w,
-    __nv_bfloat16* xn_out, uint32_t num_slots, uint32_t block_size, uint32_t hidden_size,
-    uint32_t vocab_size, float eps, cudaStream_t stream) noexcept {
+warp_status_t
+dflash2_build_draft_inputs_f32(const __nv_bfloat16* embed_tokens, const __nv_bfloat16* mask_embed,
+                               const Dflash2GpuSlotMeta* d_meta, float* x_res_out,
+                               const __nv_bfloat16* input_norm_w, __nv_bfloat16* xn_out,
+                               uint32_t num_slots, uint32_t block_size, uint32_t hidden_size,
+                               uint32_t vocab_size, float eps, cudaStream_t stream) noexcept {
     const bool fuse_norm = (input_norm_w != nullptr) || (xn_out != nullptr);
     if (embed_tokens == nullptr || mask_embed == nullptr || d_meta == nullptr ||
         x_res_out == nullptr || (fuse_norm && (input_norm_w == nullptr || xn_out == nullptr)) ||
@@ -1001,28 +991,28 @@ warp_status_t dflash2_build_draft_inputs_f32(
                 embed_tokens, mask_embed, d_meta, x_res_out, input_norm_w, xn_out, block_size,
                 hidden_size, vocab_size, eps);
         }
-        return warp::kernels::launch_pdl(
-            dflash2_build_draft_inputs_f32_kernel<false, false, true>, grid, block, 0U, stream,
-            embed_tokens, mask_embed, d_meta, x_res_out, input_norm_w, xn_out, block_size,
-            hidden_size, vocab_size, eps);
+        return warp::kernels::launch_pdl(dflash2_build_draft_inputs_f32_kernel<false, false, true>,
+                                         grid, block, 0U, stream, embed_tokens, mask_embed, d_meta,
+                                         x_res_out, input_norm_w, xn_out, block_size, hidden_size,
+                                         vocab_size, eps);
     }
 
     if (single_vec) {
-        return warp::kernels::launch_pdl(
-            dflash2_build_draft_inputs_f32_kernel<true, true, false>, grid, block, 0U, stream,
-            embed_tokens, mask_embed, d_meta, x_res_out, nullptr, nullptr, block_size, hidden_size,
-            vocab_size, eps);
+        return warp::kernels::launch_pdl(dflash2_build_draft_inputs_f32_kernel<true, true, false>,
+                                         grid, block, 0U, stream, embed_tokens, mask_embed, d_meta,
+                                         x_res_out, nullptr, nullptr, block_size, hidden_size,
+                                         vocab_size, eps);
     }
     if (vec_ok) {
-        return warp::kernels::launch_pdl(
-            dflash2_build_draft_inputs_f32_kernel<false, true, false>, grid, block, 0U, stream,
-            embed_tokens, mask_embed, d_meta, x_res_out, nullptr, nullptr, block_size, hidden_size,
-            vocab_size, eps);
+        return warp::kernels::launch_pdl(dflash2_build_draft_inputs_f32_kernel<false, true, false>,
+                                         grid, block, 0U, stream, embed_tokens, mask_embed, d_meta,
+                                         x_res_out, nullptr, nullptr, block_size, hidden_size,
+                                         vocab_size, eps);
     }
-    return warp::kernels::launch_pdl(
-        dflash2_build_draft_inputs_f32_kernel<false, false, false>, grid, block, 0U, stream,
-        embed_tokens, mask_embed, d_meta, x_res_out, nullptr, nullptr, block_size, hidden_size,
-        vocab_size, eps);
+    return warp::kernels::launch_pdl(dflash2_build_draft_inputs_f32_kernel<false, false, false>,
+                                     grid, block, 0U, stream, embed_tokens, mask_embed, d_meta,
+                                     x_res_out, nullptr, nullptr, block_size, hidden_size,
+                                     vocab_size, eps);
 }
 
 warp_status_t dflash2_dyn_conv2_pre_bf16(const __nv_bfloat16* xn, const __nv_bfloat16* base_kernel,
@@ -1074,10 +1064,9 @@ warp_status_t dflash2_dyn_conv2_post_add_rmsnorm_f32(
     const __nv_bfloat16* next_norm_w, __nv_bfloat16* xn_next, uint32_t num_slots,
     uint32_t block_size, uint32_t hidden_size, uint32_t conv_group_size, float eps,
     bool skip_anchor_row_for_norm, cudaStream_t stream) noexcept {
-    return launch_dyn_conv2_post_add_rmsnorm(x_res, sublayer_out, base_kernel, dyn, next_norm_w,
-                                             xn_next, num_slots, block_size, hidden_size,
-                                             conv_group_size, eps, skip_anchor_row_for_norm,
-                                             stream);
+    return launch_dyn_conv2_post_add_rmsnorm(
+        x_res, sublayer_out, base_kernel, dyn, next_norm_w, xn_next, num_slots, block_size,
+        hidden_size, conv_group_size, eps, skip_anchor_row_for_norm, stream);
 }
 
 warp_status_t dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16(
@@ -1085,10 +1074,9 @@ warp_status_t dflash2_dyn_conv2_post_add_rmsnorm_f32_bf16(
     const float* dyn, const __nv_bfloat16* next_norm_w, __nv_bfloat16* xn_next, uint32_t num_slots,
     uint32_t block_size, uint32_t hidden_size, uint32_t conv_group_size, float eps,
     bool skip_anchor_row_for_norm, cudaStream_t stream) noexcept {
-    return launch_dyn_conv2_post_add_rmsnorm(x_res, sublayer_out, base_kernel, dyn, next_norm_w,
-                                             xn_next, num_slots, block_size, hidden_size,
-                                             conv_group_size, eps, skip_anchor_row_for_norm,
-                                             stream);
+    return launch_dyn_conv2_post_add_rmsnorm(
+        x_res, sublayer_out, base_kernel, dyn, next_norm_w, xn_next, num_slots, block_size,
+        hidden_size, conv_group_size, eps, skip_anchor_row_for_norm, stream);
 }
 
 warp_status_t dflash2_qkv_norm_rope_ring_write_bf16(const Dflash2QkvPrepParams& params,
@@ -1166,11 +1154,11 @@ warp_status_t dflash2_ctx_kv_norm_rope_ring_write_bf16(const Dflash2CtxKvWritePa
         return WARP_ERR_INVALID_ARG;
     }
 
-    const uint64_t total_rows =
-        use_meta ? (static_cast<uint64_t>(params.num_slots) *
-                    static_cast<uint64_t>(params.rows_per_slot))
-                 : static_cast<uint64_t>(params.rows_per_slot);
-    if (total_rows == 0ULL || total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    const uint64_t total_rows = use_meta ? (static_cast<uint64_t>(params.num_slots) *
+                                            static_cast<uint64_t>(params.rows_per_slot))
+                                         : static_cast<uint64_t>(params.rows_per_slot);
+    if (total_rows == 0ULL ||
+        total_rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
         return WARP_ERR_INVALID_ARG;
     }
 

@@ -332,8 +332,7 @@ __global__ void __launch_bounds__(kSlicedThreads, 3)
                         for (int tm = 0; tm < kTokenMmas; ++tm) {
                             const int act_row = (tm * 8) + gid;
                             const int chk_s = chk ^ (act_row & 2);
-                            const int act_off =
-                                (act_row * kSlicedTileK) + (chk_s * 8) + half_off;
+                            const int act_off = (act_row * kSlicedTileK) + (chk_s * 8) + half_off;
                             const uint2 xv = *reinterpret_cast<const uint2*>(
                                 &shared.staging.activations[warp][act_off]);
                             mma_m16n8k16_bf16(acc[m][tm], a0, a1, a2, a3, xv.x, xv.y);
@@ -434,9 +433,8 @@ __global__ void __launch_bounds__(kSlicedThreads, 3)
                     const int local_r = (16 * m) + lane;
                     const int32_t tok_id = tile_row_ids[local_r];
                     if (tok_id >= 0 && tok_id < vocab_size) {
-                        key[0] =
-                            pack_order_key(shared.reduction.scores[(local_r * Capacity) + col],
-                                           tok_id);
+                        key[0] = pack_order_key(shared.reduction.scores[(local_r * Capacity) + col],
+                                                tok_id);
                     }
                 } else {
                     key[0] = top_keys[col][lane - kInternalTopK];
@@ -458,11 +456,10 @@ __global__ void __launch_bounds__(kSlicedThreads, 3)
     for (int p = tid; p < cols * kInternalTopK; p += kSlicedThreads) {
         const int col = p / kInternalTopK;
         const int rank = p - (col * kInternalTopK);
-        const size_t out_idx =
-            (((static_cast<size_t>(col) * static_cast<size_t>(producer_groups)) +
-              static_cast<size_t>(producer)) *
-             static_cast<size_t>(kInternalTopK)) +
-            static_cast<size_t>(rank);
+        const size_t out_idx = (((static_cast<size_t>(col) * static_cast<size_t>(producer_groups)) +
+                                 static_cast<size_t>(producer)) *
+                                static_cast<size_t>(kInternalTopK)) +
+                               static_cast<size_t>(rank);
         partial_keys[out_idx] = top_keys[col][rank];
     }
 }
@@ -476,8 +473,7 @@ __global__ void __launch_bounds__(kMmaThreads, 2)
                                      const float* __restrict__ d_lm_head_scale_inv,
                                      const int32_t* __restrict__ d_row_ids, int32_t hidden_size,
                                      int32_t vocab_size, int32_t cols,
-                                     uint64_t* __restrict__ partial_keys,
-                                     int32_t producer_groups) {
+                                     uint64_t* __restrict__ partial_keys, int32_t producer_groups) {
     warp::kernels::pdl_wait();
 
     constexpr int kColWarps = 2;
@@ -585,10 +581,10 @@ __global__ void __launch_bounds__(kMmaThreads, 2)
             for (int k_step = 0; k_step < (kMmaBlockK / 16); ++k_step) {
                 const int swiz_chunk = k_step ^ ((gid >> 1) & 3);
                 const int code_off = (swiz_chunk * 16) + (lid * 4);
-                const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
-                    &shared.mainloop.codes[cur][r0][code_off]);
-                const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
-                    &shared.mainloop.codes[cur][r1][code_off]);
+                const uint32_t w0 =
+                    *reinterpret_cast<const uint32_t*>(&shared.mainloop.codes[cur][r0][code_off]);
+                const uint32_t w1 =
+                    *reinterpret_cast<const uint32_t*>(&shared.mainloop.codes[cur][r1][code_off]);
                 uint32_t a0 = 0U;
                 uint32_t a2 = 0U;
                 uint32_t a1 = 0U;
@@ -675,11 +671,10 @@ __global__ void __launch_bounds__(kMergeThreads, 2)
         const int32_t rank = p - (local_partial * kInternalTopK);
         const int32_t input_group = (output_group * kMergeFanIn) + local_partial;
         if (input_group < input_groups) {
-            const size_t idx =
-                (((static_cast<size_t>(col) * static_cast<size_t>(input_groups)) +
-                  static_cast<size_t>(input_group)) *
-                 static_cast<size_t>(kInternalTopK)) +
-                static_cast<size_t>(rank);
+            const size_t idx = (((static_cast<size_t>(col) * static_cast<size_t>(input_groups)) +
+                                 static_cast<size_t>(input_group)) *
+                                static_cast<size_t>(kInternalTopK)) +
+                               static_cast<size_t>(rank);
             keys[item] = input_keys[idx];
         } else {
             keys[item] = kEmptyKey;
@@ -767,8 +762,7 @@ __global__ void __launch_bounds__(kMergeThreads, 2)
         !is_aligned(params.d_scratch, alignof(uint64_t))) {
         return WARP_ERR_INVALID_ARG;
     }
-    const size_t req_scratch =
-        compute_scratch_bytes(params.padded_rows, params.cols, params.top_k);
+    const size_t req_scratch = compute_scratch_bytes(params.padded_rows, params.cols, params.top_k);
     if (req_scratch == 0U || params.scratch_bytes < req_scratch) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -807,10 +801,10 @@ __global__ void __launch_bounds__(kMergeThreads, 2)
             params.d_lm_head_fp8, params.d_lm_head_scale_inv, params.d_row_ids, params.hidden_size,
             params.vocab_size, chunk_cols, d_partial, plan.producer_groups);
     }
-    return warp::kernels::launch_pdl(
-        dflash2_head_topk_mma_fp8_kernel<64>, grid, block, 0U, stream, d_x_chunk,
-        params.d_lm_head_fp8, params.d_lm_head_scale_inv, params.d_row_ids, params.hidden_size,
-        params.vocab_size, chunk_cols, d_partial, plan.producer_groups);
+    return warp::kernels::launch_pdl(dflash2_head_topk_mma_fp8_kernel<64>, grid, block, 0U, stream,
+                                     d_x_chunk, params.d_lm_head_fp8, params.d_lm_head_scale_inv,
+                                     params.d_row_ids, params.hidden_size, params.vocab_size,
+                                     chunk_cols, d_partial, plan.producer_groups);
 }
 
 } // namespace
@@ -849,9 +843,8 @@ warp_status_t dflash2_head_topk_fp8_sm120(const Dflash2HeadTopKParams& params,
         const __nv_bfloat16* const d_x_chunk =
             params.d_x_bf16 +
             (static_cast<size_t>(col_offset) * static_cast<size_t>(params.hidden_size));
-        int32_t* const d_ids_chunk =
-            params.d_topk_ids_out +
-            (static_cast<size_t>(col_offset) * static_cast<size_t>(params.top_k));
+        int32_t* const d_ids_chunk = params.d_topk_ids_out + (static_cast<size_t>(col_offset) *
+                                                              static_cast<size_t>(params.top_k));
         float* const d_logits_chunk =
             params.d_topk_logits_out +
             (static_cast<size_t>(col_offset) * static_cast<size_t>(params.top_k));

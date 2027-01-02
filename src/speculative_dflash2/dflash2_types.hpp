@@ -55,8 +55,9 @@ struct Dflash2Config {
     float rope_theta = 1.0e7F;
     float partial_rotary_factor = 1.0F;
     Dflash2BodyCodec body_codec = Dflash2BodyCodec::Nvfp4Planes;
-    std::array<uint32_t, kDflash2MaxTargetLayers> target_layer_ids = {19U, 23U, 27U, 31U,
-                                                                      35U, 0U,  0U,  0U};
+    std::array<uint32_t, kDflash2MaxTargetLayers> target_layer_ids = {
+        19U, 23U, 27U, 31U, 35U, 0U, 0U, 0U,
+    };
     uint32_t num_target_layers = 5U;
     uint64_t vram_body_bytes = 0ULL;
     uint64_t pinned_codebook_bytes = 0ULL;
@@ -133,8 +134,7 @@ class Dflash2CtxRows {
 
     // Captures a snapshot of the dynamic ring into `dst_ctx_rows` (exact size ctx_ring_rows())
     // and the internal staging buffer if dirty and idle.
-    [[nodiscard]] std::optional<uint64_t>
-    try_begin_stage(std::span<int32_t> dst_ctx_rows) noexcept;
+    [[nodiscard]] std::optional<uint64_t> try_begin_stage(std::span<int32_t> dst_ctx_rows) noexcept;
 
     // Marks the in-flight stage `gen` complete, advancing committed_generation() and releasing
     // staging.
@@ -172,8 +172,8 @@ class Dflash2CtxRows {
     static constexpr uint8_t kTokenPromptMark = 3U;
 
     bool note_token_locked(int32_t token_id) noexcept;
-    [[nodiscard]] std::optional<uint64_t>
-    try_begin_stage_impl(std::span<int32_t> external_dst, bool has_external_dst) noexcept;
+    [[nodiscard]] std::optional<uint64_t> try_begin_stage_impl(std::span<int32_t> external_dst,
+                                                               bool has_external_dst) noexcept;
 
     mutable std::mutex mu_;
     bool initialized_ = false;

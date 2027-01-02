@@ -271,12 +271,11 @@ void compute_target_probs_from_logits(const float* raw_logits, int rows, int voc
             }
             row_buf[static_cast<size_t>(v)] = x;
         }
-        const std::span<float> dst(
-            probs_out.data() + (static_cast<size_t>(r) * static_cast<size_t>(vocab_size)),
-            static_cast<size_t>(vocab_size));
-        ASSERT_EQ(
-            speculative::compute_masked_softmax_probs(row_buf, temperature, mask_span, dst),
-            WARP_OK);
+        const std::span<float> dst(probs_out.data() +
+                                       (static_cast<size_t>(r) * static_cast<size_t>(vocab_size)),
+                                   static_cast<size_t>(vocab_size));
+        ASSERT_EQ(speculative::compute_masked_softmax_probs(row_buf, temperature, mask_span, dst),
+                  WARP_OK);
     }
 }
 
@@ -375,18 +374,17 @@ reconstruct_prefix_decision(std::span<const int32_t> draft_tokens,
 
         float u_acc = 0.0F;
         float u_res = 0.0F;
-        speculative::philox_uniform_pair_f32(
-            params.seed, params.step_idx + static_cast<uint64_t>(j),
-            speculative::kSpecVerifyPhiloxSalt, u_acc, u_res);
+        speculative::philox_uniform_pair_f32(params.seed,
+                                             params.step_idx + static_cast<uint64_t>(j),
+                                             speculative::kSpecVerifyPhiloxSalt, u_acc, u_res);
         if (std::abs(static_cast<double>(u_acc) - accept_prob) < kBoundaryEps) {
             return true;
         }
         if (static_cast<double>(u_acc) >= accept_prob) {
             for (size_t v = 0U; v < vocab_u; ++v) {
                 if (use_pm) {
-                    weights[v] = (static_cast<int32_t>(v) == draft_id)
-                                     ? 0.0
-                                     : static_cast<double>(p_row[v]);
+                    weights[v] =
+                        (static_cast<int32_t>(v) == draft_id) ? 0.0 : static_cast<double>(p_row[v]);
                 } else {
                     weights[v] = std::max(0.0, static_cast<double>(p_row[v]) - q_norm[v]);
                 }
@@ -640,9 +638,9 @@ TEST(SpecSparseTopkGpuTest, CpuParityFullSupportTruncatedDuplicatesAndFallback) 
 
         // Verify exact top_logprobs & sampled_logprob on trial 0 against independent FP64 oracle.
         for (int r = 0; r < kRowsPerTrial; ++r) {
-            const OracleRow ref = compute_fp64_oracle(
-                base_logits.data() + static_cast<size_t>(r * kVocab), kVocab, 0.0F, {}, nullptr,
-                kTopLp);
+            const OracleRow ref =
+                compute_fp64_oracle(base_logits.data() + static_cast<size_t>(r * kVocab), kVocab,
+                                    0.0F, {}, nullptr, kTopLp);
             const auto& res = h_out[static_cast<size_t>(r)].token_result;
             ASSERT_EQ(res.top_count, kTopLp);
             for (uint32_t k = 0U; k < kTopLp; ++k) {
@@ -650,8 +648,7 @@ TEST(SpecSparseTopkGpuTest, CpuParityFullSupportTruncatedDuplicatesAndFallback) 
                 EXPECT_NEAR(res.top_entries[k].logprob,
                             static_cast<float>(ref.top_entries[k].second), kLogprobTol);
             }
-            const double ref_lp =
-                ref.transformed[static_cast<size_t>(res.sampled_id)] - ref.lse;
+            const double ref_lp = ref.transformed[static_cast<size_t>(res.sampled_id)] - ref.lse;
             EXPECT_NEAR(res.sampled_logprob, static_cast<float>(ref_lp), kLogprobTol);
         }
     }
@@ -664,8 +661,7 @@ TEST(SpecSparseTopkGpuTest, CpuParityFullSupportTruncatedDuplicatesAndFallback) 
 
         std::vector<float> single_logits(kVocab, 0.0F);
         for (int v = 0; v < kVocab; ++v) {
-            single_logits[static_cast<size_t>(v)] =
-                std::log(static_cast<float>(1 + ((v * 5) % 9)));
+            single_logits[static_cast<size_t>(v)] = std::log(static_cast<float>(1 + ((v * 5) % 9)));
         }
         std::vector<float> two_row_logits(static_cast<size_t>(2 * kVocab));
         std::copy(single_logits.begin(), single_logits.end(), two_row_logits.begin());
@@ -916,8 +912,8 @@ TEST(SpecSparseTopkGpuTest, Wave1CounterexampleAndTruncatedTop16StatisticalLossl
                 rp.sample_params.top_p = 1.0F;
                 rp.sample_params.seed = 2027ULL;
                 rp.sample_params.step_idx = trial;
-                rp.draft_token_id = sample_ref_categorical(
-                    q_full, speculative::philox_uniform_f32(9001ULL, trial));
+                rp.draft_token_id =
+                    sample_ref_categorical(q_full, speculative::philox_uniform_f32(9001ULL, trial));
                 rp.reject_mode = static_cast<uint8_t>(SpecRejectMode::SparseTopK);
                 rp.d_draft_topk_ids = d_top1_ids.ptr;
                 rp.d_draft_topk_probs = d_top1_probs.ptr;
@@ -1014,8 +1010,8 @@ TEST(SpecSparseTopkGpuTest, Wave1CounterexampleAndTruncatedTop16StatisticalLossl
                 rp.sample_params.top_p = 1.0F;
                 rp.sample_params.seed = 7777ULL;
                 rp.sample_params.step_idx = trial;
-                rp.draft_token_id = sample_ref_categorical(
-                    q_full, speculative::philox_uniform_f32(5555ULL, trial));
+                rp.draft_token_id =
+                    sample_ref_categorical(q_full, speculative::philox_uniform_f32(5555ULL, trial));
                 rp.reject_mode = static_cast<uint8_t>(SpecRejectMode::SparseTopK);
                 rp.d_draft_topk_ids = d_top16_ids.ptr;
                 rp.d_draft_topk_probs = d_top16_probs.ptr;
@@ -1184,10 +1180,10 @@ TEST(SpecSparseTopkGpuTest, DisarmedRowPointMassBitExactAndGrammarBitmaskZeroLea
 
         d_out_disarmed.fill_sentinel(kSentinelByte, stream.handle);
         d_scratch.fill_sentinel(kSentinelByte, stream.handle);
-        ASSERT_EQ(speculative_verify_and_resample_f32(
-                      d_logits_disarmed.ptr, d_disarmed.ptr, nullptr, d_out_disarmed.ptr,
-                      d_scratch.ptr, d_scratch.bytes(), kRows, kVocab, kTopLp, 30.0F,
-                      stream.handle),
+        ASSERT_EQ(speculative_verify_and_resample_f32(d_logits_disarmed.ptr, d_disarmed.ptr,
+                                                      nullptr, d_out_disarmed.ptr, d_scratch.ptr,
+                                                      d_scratch.bytes(), kRows, kVocab, kTopLp,
+                                                      30.0F, stream.handle),
                   WARP_OK);
 
         d_out_pm.fill_sentinel(kSentinelByte, stream.handle);
@@ -1413,8 +1409,8 @@ TEST(SpecSparseTopkGpuTest, ForcedModesGreedySoftcapAndVocab248kStress) {
         const std::array<int32_t, kRows> peaks = {17, 1025, 2048, 3071, 4098, 5, 1999, 3333};
         for (int r = 0; r < kRows; ++r) {
             h_logits[static_cast<size_t>((r * kVocab) + peaks[static_cast<size_t>(r)])] = 85.0F;
-            h_logits[static_cast<size_t>((r * kVocab) + ((peaks[static_cast<size_t>(r)] + 1) %
-                                                         kVocab))] = 60.0F;
+            h_logits[static_cast<size_t>((r * kVocab) +
+                                         ((peaks[static_cast<size_t>(r)] + 1) % kVocab))] = 60.0F;
         }
 
         // Draft tokens match rows 0, 1, 2, 5 and mismatch rows 3, 4, 6.
@@ -1426,8 +1422,8 @@ TEST(SpecSparseTopkGpuTest, ForcedModesGreedySoftcapAndVocab248kStress) {
 
         for (int j = 0; j < kDraftLen; ++j) {
             for (int m = 0; m < kMaxK; ++m) {
-                const int32_t id = (m == 0) ? draft[static_cast<size_t>(j)]
-                                            : ((j * 97 + m * 31) % kVocab);
+                const int32_t id =
+                    (m == 0) ? draft[static_cast<size_t>(j)] : ((j * 97 + m * 31) % kVocab);
                 h_sparse_ids[static_cast<size_t>((j * kMaxK) + m)] = id;
                 h_sparse_probs[static_cast<size_t>((j * kMaxK) + m)] =
                     1.0F / static_cast<float>(kMaxK);
@@ -1466,9 +1462,9 @@ TEST(SpecSparseTopkGpuTest, ForcedModesGreedySoftcapAndVocab248kStress) {
             const auto out = d_out.download(stream.handle);
 
             for (int r = 0; r < kRows; ++r) {
-                const OracleRow ref = compute_fp64_oracle(
-                    h_logits.data() + static_cast<size_t>(r * kVocab), kVocab, kSoftcap, {},
-                    nullptr, kTopLp);
+                const OracleRow ref =
+                    compute_fp64_oracle(h_logits.data() + static_cast<size_t>(r * kVocab), kVocab,
+                                        kSoftcap, {}, nullptr, kTopLp);
                 const auto& got = out[static_cast<size_t>(r)];
                 EXPECT_EQ(got.token_result.sampled_id, ref.argmax_id);
                 const uint8_t exp_acc =
@@ -1486,9 +1482,9 @@ TEST(SpecSparseTopkGpuTest, ForcedModesGreedySoftcapAndVocab248kStress) {
 
             // Greedy mode must not overwrite d_logits.
             const auto logits_after = d_logits.download(stream.handle);
-            EXPECT_EQ(std::memcmp(h_logits.data(), logits_after.data(),
-                                  h_logits.size() * sizeof(float)),
-                      0);
+            EXPECT_EQ(
+                std::memcmp(h_logits.data(), logits_after.data(), h_logits.size() * sizeof(float)),
+                0);
         }
 
         // 4A-ii) ForceZeroAccept & ForceFullAccept with T = 0.85F, softcap = 30.0F, SparseTopK.
@@ -1550,9 +1546,9 @@ TEST(SpecSparseTopkGpuTest, ForcedModesGreedySoftcapAndVocab248kStress) {
                 EXPECT_EQ(out[0].token_result.sampled_id, cpu_dec.bonus_or_recovery_token);
             } else {
                 for (int j = 0; j < kDraftLen; ++j) {
-                    const OracleRow ref = compute_fp64_oracle(
-                        h_logits.data() + static_cast<size_t>(j * kVocab), kVocab, kSoftcap, {},
-                        nullptr, kTopLp);
+                    const OracleRow ref =
+                        compute_fp64_oracle(h_logits.data() + static_cast<size_t>(j * kVocab),
+                                            kVocab, kSoftcap, {}, nullptr, kTopLp);
                     EXPECT_EQ(out[static_cast<size_t>(j)].accepted, 1U);
                     EXPECT_EQ(out[static_cast<size_t>(j)].token_result.sampled_id,
                               draft[static_cast<size_t>(j)]);
@@ -1666,9 +1662,9 @@ TEST(SpecSparseTopkGpuTest, ForcedModesGreedySoftcapAndVocab248kStress) {
 
             // Verify every row's logprobs & top-20 against independent FP64 oracle.
             for (int r = 0; r < kRows; ++r) {
-                const OracleRow ref = compute_fp64_oracle(
-                    h_logits.data() + static_cast<size_t>(r * kVocab), kVocab, softcap, {}, nullptr,
-                    kTopLp);
+                const OracleRow ref =
+                    compute_fp64_oracle(h_logits.data() + static_cast<size_t>(r * kVocab), kVocab,
+                                        softcap, {}, nullptr, kTopLp);
                 const auto& got = out_eager[static_cast<size_t>(r)];
                 ASSERT_GE(got.token_result.sampled_id, 0);
                 ASSERT_LT(got.token_result.sampled_id, kVocab);

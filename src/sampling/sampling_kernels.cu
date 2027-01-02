@@ -1415,10 +1415,9 @@ __device__ __forceinline__ int32_t sample_residual_dist(
         }
 
         const uint64_t r_q32 =
-            keep ? eval_residual_weight_q32(v, id, global_max, inv_t, inv_final_mass,
-                                            use_sparse_topk, d_draft_logits, inv_q_t_f64,
-                                            draft_lse_f64, smem_sparse_id, smem_sparse_prob,
-                                            sparse_count)
+            keep ? eval_residual_weight_q32(
+                       v, id, global_max, inv_t, inv_final_mass, use_sparse_topk, d_draft_logits,
+                       inv_q_t_f64, draft_lse_f64, smem_sparse_id, smem_sparse_prob, sparse_count)
                  : 0ULL;
 
         const uint64_t warp_inc = warp_inclusive_scan_u64(r_q32);
@@ -2372,10 +2371,9 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                     if (use_sparse != 0) {
                         accept_prob = fmin(1.0, p_d / sparse_q_d);
                     } else if (use_full_dist) {
-                        const double q_d =
-                            eval_full_draft_prob(spec_params.d_draft_logits, draft_id,
-                                                 static_cast<double>(inv_q_t),
-                                                 static_cast<double>(draft_lse));
+                        const double q_d = eval_full_draft_prob(
+                            spec_params.d_draft_logits, draft_id, static_cast<double>(inv_q_t),
+                            static_cast<double>(draft_lse));
                         accept_prob = fmin(1.0, p_d / fmax(q_d, 1.0e-30));
                     } else {
                         accept_prob = fmin(1.0, p_d);

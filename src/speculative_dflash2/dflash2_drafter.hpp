@@ -83,8 +83,8 @@ class DFlash2Drafter final : public warp::speculative::NeuralDrafter {
 
     [[nodiscard]] warp_status_t note_prompt(int slot_idx,
                                             std::span<const int32_t> tokens) noexcept override;
-    [[nodiscard]] warp_status_t commit_prefill_taps(int slot_idx, int prompt_len,
-                                                    int chunk_offset, int chunk_len,
+    [[nodiscard]] warp_status_t commit_prefill_taps(int slot_idx, int prompt_len, int chunk_offset,
+                                                    int chunk_len,
                                                     cudaStream_t stream) noexcept override;
     [[nodiscard]] warp_status_t on_prefix_hit_restore(int slot_idx, int hit_tokens,
                                                       cudaStream_t stream) noexcept override;
@@ -105,9 +105,9 @@ class DFlash2Drafter final : public warp::speculative::NeuralDrafter {
     void set_cuda_graphs_enabled(bool enabled) noexcept;
     void note_decode_tap_valid(bool valid) noexcept { decode_tap_valid_ = valid; }
     // Direct test/benchmark hook for L1 dflash2 suite:
-    [[nodiscard]] warp_status_t run_commit_and_draft_step(
-        std::span<const Dflash2GpuSlotMeta> host_meta, float temperature, uint64_t seed,
-        bool use_graph, cudaStream_t stream) noexcept;
+    [[nodiscard]] warp_status_t
+    run_commit_and_draft_step(std::span<const Dflash2GpuSlotMeta> host_meta, float temperature,
+                              uint64_t seed, bool use_graph, cudaStream_t stream) noexcept;
 
     // Read-only device output & weight accessors for GPU parity tests and L1 benchmarks:
     [[nodiscard]] const int32_t* d_draft_tokens_out() const noexcept { return d_draft_tokens_out_; }
@@ -207,17 +207,13 @@ class DFlash2Drafter final : public warp::speculative::NeuralDrafter {
     [[nodiscard]] bool build_transient_plan(size_t batch_size, TransientPlan& out) const noexcept;
     [[nodiscard]] size_t max_prefill_sub_rows(size_t cap_rows) const noexcept;
 
-    [[nodiscard]] warp_status_t run_body_linear_bf16(const __nv_bfloat16* x,
-                                                     const Dflash2LinearWeight& w,
-                                                     __nv_bfloat16* out, int64_t m,
-                                                     bool allow_window_gemm,
-                                                     std::byte* gemm_scratch,
-                                                     size_t gemm_scratch_bytes,
-                                                     cudaStream_t stream) const noexcept;
+    [[nodiscard]] warp_status_t
+    run_body_linear_bf16(const __nv_bfloat16* x, const Dflash2LinearWeight& w, __nv_bfloat16* out,
+                         int64_t m, bool allow_window_gemm, std::byte* gemm_scratch,
+                         size_t gemm_scratch_bytes, cudaStream_t stream) const noexcept;
 
-    [[nodiscard]] warp_status_t run_bf16_to_f32_proj(const __nv_bfloat16* x,
-                                                     const __nv_bfloat16* w, float* out, int64_t m,
-                                                     int64_t n, int64_t k,
+    [[nodiscard]] warp_status_t run_bf16_to_f32_proj(const __nv_bfloat16* x, const __nv_bfloat16* w,
+                                                     float* out, int64_t m, int64_t n, int64_t k,
                                                      cudaStream_t stream) const noexcept;
 
     [[nodiscard]] warp_status_t run_commit_slots_body(size_t batch_size,

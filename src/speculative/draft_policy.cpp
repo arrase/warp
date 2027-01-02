@@ -120,7 +120,7 @@ int DraftPolicy::compute_optimal_neural_k_unlocked(float tau_neural, int max_k,
             1.0 + (static_cast<double>(max_k) * static_cast<double>(tau_neural));
         const double drafter_ms =
             static_cast<double>(neural_drafter_ms_per_step_ewma_) * batch_scale;
-        const double verify_ms = static_cast<double>(verify_step_ms_ewma_);
+        const auto verify_ms = static_cast<double>(verify_step_ms_ewma_);
         const double net_gain = (expected_tokens * verify_ms) / (drafter_ms + verify_ms);
         return (net_gain >= kFixedBlockMinGain) ? max_k : 0;
     }
@@ -183,9 +183,9 @@ DraftDecision DraftPolicy::select_suffix_decision_unlocked(SlotPolicyState& slot
     if (!suffix_tau_ok && !suffix_probe) {
         return {};
     }
-    const bool block_override_active =
-        config_.neural_cost_model == DraftCostModel::FixedBlock &&
-        config_.suffix_override_min_len > 0 && neural_allowed && neural_k > 0;
+    const bool block_override_active = config_.neural_cost_model == DraftCostModel::FixedBlock &&
+                                       config_.suffix_override_min_len > 0 && neural_allowed &&
+                                       neural_k > 0;
     const bool prefer_suffix =
         block_override_active
             ? (suffix_prop.draft_len >= std::min(config_.suffix_override_min_len, neural_k))

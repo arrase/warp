@@ -555,7 +555,7 @@ void verify_meta_drafter_scalars_and_codecs(const nlohmann::json& dr,
     }
 }
 
-const nlohmann::json* find_meta_hf_text_cfg(const nlohmann::json& doc) noexcept {
+const nlohmann::json* find_meta_hf_text_cfg(const nlohmann::json& doc) {
     const auto hf_it = doc.find("hf_config");
     if (hf_it == doc.end() || !hf_it->is_object()) {
         return nullptr;
@@ -629,9 +629,8 @@ bool verify_meta_dflash2_ints_and_flags(const nlohmann::json& dr, const nlohmann
                 return true;
             }
         }
-        errors.push_back(
-            std::format("meta section missing positive integer drafter.{} / hf_config.{}", key,
-                        key));
+        errors.push_back(std::format(
+            "meta section missing positive integer drafter.{} / hf_config.{}", key, key));
         return false;
     };
 
@@ -686,8 +685,8 @@ bool verify_meta_dflash2_ints_and_flags(const nlohmann::json& dr, const nlohmann
     }
 
     for (const std::string_view key : {"drafter_repo", "drafter_revision"}) {
-        if (const auto it = dr.find(key); it == dr.end() || !it->is_string() ||
-                                          it->get_ref<const std::string&>().empty()) {
+        if (const auto it = dr.find(key);
+            it == dr.end() || !it->is_string() || it->get_ref<const std::string&>().empty()) {
             errors.push_back(
                 std::format("meta section drafter.{} must be a non-empty string", key));
             ok = false;
@@ -775,9 +774,8 @@ void verify_meta_drafter_dflash2(const nlohmann::json& doc, const SectionEntry& 
         return;
     }
     const nlohmann::json& dr = *drafter_it;
-    if (const auto type_it = dr.find("type");
-        type_it == dr.end() || !type_it->is_string() ||
-        type_it->get_ref<const std::string&>() != "dflash2") {
+    if (const auto type_it = dr.find("type"); type_it == dr.end() || !type_it->is_string() ||
+                                              type_it->get_ref<const std::string&>() != "dflash2") {
         errors.emplace_back("meta section drafter.type must be 'dflash2'");
         return;
     }
@@ -863,9 +861,9 @@ void verify_meta_drafter_dflash2(const nlohmann::json& doc, const SectionEntry& 
         !checked_round_up_u64(head_sum, kDflash2HeadRowAlign, expected_padded) ||
         (parsed.padded_head_rows % kDflash2HeadRowAlign) != 0ULL ||
         parsed.padded_head_rows != expected_padded) {
-        errors.push_back(std::format(
-            "meta section drafter.padded_head_rows ({}) does not match expected {}",
-            parsed.padded_head_rows, expected_padded));
+        errors.push_back(
+            std::format("meta section drafter.padded_head_rows ({}) does not match expected {}",
+                        parsed.padded_head_rows, expected_padded));
         geom_ok = false;
     }
 
@@ -2843,8 +2841,7 @@ void verify_drafter_vocab_payload(int fd, const SectionEntry& vocab_sec,
         }
     }
     if (vocab_sec.size < sizeof(Dflash2VocabHeader) || vocab_sec.size > kMaxWarpTextSectionBytes) {
-        errors.push_back(
-            std::format("drafter/vocab section size ({}) is invalid", vocab_sec.size));
+        errors.push_back(std::format("drafter/vocab section size ({}) is invalid", vocab_sec.size));
         return;
     }
 
@@ -2873,8 +2870,8 @@ void verify_drafter_vocab_payload(int fd, const SectionEntry& vocab_sec,
     if (hdr.reserved != 0U) {
         errors.emplace_back("drafter/vocab header reserved field must be 0");
     }
-    if (hdr.vocab_size == 0U || hdr.shortlist_count == 0U ||
-        hdr.shortlist_count > hdr.vocab_size || hdr.ctx_ring_rows == 0U) {
+    if (hdr.vocab_size == 0U || hdr.shortlist_count == 0U || hdr.shortlist_count > hdr.vocab_size ||
+        hdr.ctx_ring_rows == 0U) {
         errors.emplace_back("drafter/vocab header contains invalid vocab/shortlist/ring counts");
         return;
     }
@@ -2883,9 +2880,9 @@ void verify_drafter_vocab_payload(int fd, const SectionEntry& vocab_sec,
     if (!checked_add_u64(hdr.shortlist_count, hdr.ctx_ring_rows, row_sum) ||
         !checked_round_up_u64(row_sum, kDflash2HeadRowAlign, expected_padded) ||
         (hdr.padded_rows % kDflash2HeadRowAlign) != 0U || hdr.padded_rows != expected_padded) {
-        errors.push_back(std::format(
-            "drafter/vocab header padded_rows ({}) does not match expected {}", hdr.padded_rows,
-            expected_padded));
+        errors.push_back(
+            std::format("drafter/vocab header padded_rows ({}) does not match expected {}",
+                        hdr.padded_rows, expected_padded));
         return;
     }
     uint64_t expected_bytes = 0ULL;
@@ -2901,13 +2898,12 @@ void verify_drafter_vocab_payload(int fd, const SectionEntry& vocab_sec,
     uint32_t prev_id = 0U;
     for (uint32_t i = 0U; i < hdr.shortlist_count; ++i) {
         uint32_t id = 0U;
-        const size_t off =
-            sizeof(Dflash2VocabHeader) + (static_cast<size_t>(i) * sizeof(uint32_t));
+        const size_t off = sizeof(Dflash2VocabHeader) + (static_cast<size_t>(i) * sizeof(uint32_t));
         std::memcpy(&id, raw.data() + off, sizeof(id));
         if (id >= hdr.vocab_size) {
-            errors.push_back(std::format(
-                "drafter/vocab token ID {} at index {} is out of bounds [0, {})", id, i,
-                hdr.vocab_size));
+            errors.push_back(
+                std::format("drafter/vocab token ID {} at index {} is out of bounds [0, {})", id, i,
+                            hdr.vocab_size));
             break;
         }
         if (i > 0U && id <= prev_id) {
@@ -2932,10 +2928,9 @@ void verify_drafter_vocab_payload(int fd, const SectionEntry& vocab_sec,
                 hdr.shortlist_count, dflash2_meta->selector_top_k));
         }
         if (hdr.shortlist_count != dflash2_meta->vocab_shortlist_size) {
-            errors.push_back(std::format(
-                "drafter/vocab shortlist_count ({}) does not match "
-                "meta.drafter.vocab_shortlist_size ({})",
-                hdr.shortlist_count, dflash2_meta->vocab_shortlist_size));
+            errors.push_back(std::format("drafter/vocab shortlist_count ({}) does not match "
+                                         "meta.drafter.vocab_shortlist_size ({})",
+                                         hdr.shortlist_count, dflash2_meta->vocab_shortlist_size));
         }
         if (hdr.ctx_ring_rows != dflash2_meta->ctx_ring_rows) {
             errors.push_back(std::format(
@@ -2986,9 +2981,8 @@ void verify_dflash2_checked_tensor(const WarpTensorIndex& index, std::string_vie
                 "drafter/dflash2 body tensor '{}' data [{}, {}) exceeds vram_body_bytes ({})", name,
                 desc->data_offset, desc->data_offset + desc->data_size, body_limit));
         }
-        if (desc->scales_size > 0ULL &&
-            (desc->scales_offset > body_limit ||
-             desc->scales_size > body_limit - desc->scales_offset)) {
+        if (desc->scales_size > 0ULL && (desc->scales_offset > body_limit ||
+                                         desc->scales_size > body_limit - desc->scales_offset)) {
             errors.push_back(std::format(
                 "drafter/dflash2 body tensor '{}' scales [{}, {}) exceeds vram_body_bytes ({})",
                 name, desc->scales_offset, desc->scales_offset + desc->scales_size, body_limit));
@@ -3043,8 +3037,9 @@ void verify_dflash2_required_tensors(const WarpTensorIndex& index, const Section
                                   hidden_1d, body_limit, true, 0U, errors);
     verify_dflash2_checked_tensor(index, "drafter.dflash2.norm.weight", WarpCodec::BF16, hidden_1d,
                                   body_limit, true, 0U, errors);
-    verify_dflash2_checked_tensor(index, "drafter.dflash2.candidate_selector.hidden_projection."
-                                         "weight",
+    verify_dflash2_checked_tensor(index,
+                                  "drafter.dflash2.candidate_selector.hidden_projection."
+                                  "weight",
                                   WarpCodec::BF16, sel_proj_2d, body_limit, true, 0U, errors);
     verify_dflash2_checked_tensor(index, "drafter.dflash2.candidate_selector.predecessor_codebook",
                                   WarpCodec::BF16, codebook_2d, body_limit, false, 0U, errors);

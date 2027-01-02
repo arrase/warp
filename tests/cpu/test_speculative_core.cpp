@@ -1349,8 +1349,8 @@ TEST(SpeculativeCoreTest, DraftPolicyFixedBlockCostModelAndSuffixCascade) {
     // because the 3rd token splits 4 ways (prob 0.25 < 0.40).
     ASSERT_EQ(suffix.reset_slot(0U), WARP_OK);
     const std::vector<int32_t> short_strong_match = {
-        10, 11, 12, 13, 14, 15, 801, 901, 10, 11, 12, 13, 14, 15, 802, 902, 10, 11,
-        12, 13, 14, 15, 803, 903, 10, 11, 12, 13, 14, 15, 804, 904, 10, 11, 12, 13,
+        10, 11, 12, 13, 14,  15,  801, 901, 10, 11, 12, 13, 14,  15,  802, 902, 10, 11,
+        12, 13, 14, 15, 803, 903, 10,  11,  12, 13, 14, 15, 804, 904, 10,  11,  12, 13,
     };
     ASSERT_EQ(suffix.ingest_tokens(0U, short_strong_match), WARP_OK);
     DraftProposal check_short{};
@@ -1398,18 +1398,18 @@ TEST(SpeculativeCoreTest, DraftPolicyFixedBlockCostModelAndSuffixCascade) {
 
         // When request max_draft_len < suffix_override_min_len, a free suffix matching the capped
         // neural_k is preferred over paid block drafting, while a strictly shorter suffix defers.
-        const DraftDecision capped_equal = policy.choose_draft(
-            DraftPolicyRequest{.slot_idx = 0U, .max_draft_len = 2}, &suffix);
+        const DraftDecision capped_equal =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U, .max_draft_len = 2}, &suffix);
         EXPECT_EQ(capped_equal.source, DraftSource::Suffix);
         EXPECT_EQ(capped_equal.target_k, 2);
 
-        const DraftDecision capped_shorter = policy.choose_draft(
-            DraftPolicyRequest{.slot_idx = 0U, .max_draft_len = 3}, &suffix);
+        const DraftDecision capped_shorter =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U, .max_draft_len = 3}, &suffix);
         EXPECT_EQ(capped_shorter.source, DraftSource::Neural);
         EXPECT_EQ(capped_shorter.target_k, 3);
 
-        const DraftDecision capped_clamped_suffix = policy.choose_draft(
-            DraftPolicyRequest{.slot_idx = 1U, .max_draft_len = 3}, &suffix);
+        const DraftDecision capped_clamped_suffix =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 1U, .max_draft_len = 3}, &suffix);
         EXPECT_EQ(capped_clamped_suffix.source, DraftSource::Suffix);
         EXPECT_EQ(capped_clamped_suffix.target_k, 3);
     }
@@ -1628,8 +1628,8 @@ TEST(SpeculativeCoreTest, VerifyStochasticSparseTopKLosslessParityAndPointMass) 
             std::array<int32_t, kDraftLen> draft{};
             std::array<float, kDraftLen> u_acc{};
             for (int j = 0; j < kDraftLen; ++j) {
-                const std::span<const float> q_row(
-                    dense_q.data() + static_cast<size_t>(j * kVocab), static_cast<size_t>(kVocab));
+                const std::span<const float> q_row(dense_q.data() + static_cast<size_t>(j * kVocab),
+                                                   static_cast<size_t>(kVocab));
                 draft[static_cast<size_t>(j)] = sample_ref_categorical(
                     q_row, philox_uniform_f32(12345ULL, (step * 4ULL) + static_cast<uint64_t>(j)));
                 float unused_res = 0.0F;

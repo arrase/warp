@@ -2811,10 +2811,10 @@ TEST(FeasibilityQwen4Phase22FixesTest,
 }
 
 [[nodiscard]] ModelFootprintSpec make_qwen4_dflash2_spec() noexcept {
-    constexpr uint64_t kVramBodyBytes = 166723584ULL;         // 159.0 MiB (NVFP4_PLANES + BF16)
-    constexpr uint64_t kVramBaseCodebookBytes = 24576000ULL;  // 23.4375 MiB (24k * 256 * 2 * 2)
-    constexpr uint64_t kPinnedCodebookBytes = 254279680ULL;   // 242.50 MiB (248320 * 256 * 2 * 2)
-    constexpr uint64_t kVramSlotRingBytes = 10813440ULL;      // 10.3125 MiB/slot (5L * 2112 * 1024)
+    constexpr uint64_t kVramBodyBytes = 166723584ULL;        // 159.0 MiB (NVFP4_PLANES + BF16)
+    constexpr uint64_t kVramBaseCodebookBytes = 24576000ULL; // 23.4375 MiB (24k * 256 * 2 * 2)
+    constexpr uint64_t kPinnedCodebookBytes = 254279680ULL;  // 242.50 MiB (248320 * 256 * 2 * 2)
+    constexpr uint64_t kVramSlotRingBytes = 10813440ULL;     // 10.3125 MiB/slot (5L * 2112 * 1024)
     constexpr uint64_t kColOfBytes = 248320ULL * sizeof(int32_t);
     constexpr uint64_t kTapStagingBytes = 5ULL * (512ULL + 16ULL) * 2048ULL * sizeof(uint16_t);
     constexpr uint64_t kWorkingScratchBytes = 4ULL * kMiB;
@@ -2823,10 +2823,10 @@ TEST(FeasibilityQwen4Phase22FixesTest,
     s.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
     s.weights.vram_bytes = align_up_u64(mib(2238ULL), kVmmPageBytes); // ~2.185 GiB dense
     s.weights.pinned_embed_bytes = align_up_u64(248320ULL * 2048ULL * 2ULL, kPageAlign4K);
-    s.weights.vram_drafter_bytes = round_up_u64(kVramBodyBytes + kVramBaseCodebookBytes +
-                                                    kColOfBytes + kTapStagingBytes +
-                                                    kWorkingScratchBytes,
-                                                kVmmPageBytes); // 198 MiB
+    s.weights.vram_drafter_bytes =
+        round_up_u64(kVramBodyBytes + kVramBaseCodebookBytes + kColOfBytes + kTapStagingBytes +
+                         kWorkingScratchBytes,
+                     kVmmPageBytes); // 198 MiB
     s.weights.pinned_drafter_bytes = kPinnedCodebookBytes;
     s.weights.vram_drafter_slot_bytes = kVramSlotRingBytes;
     s.vision.bytes = round_up_u64(893145088ULL, kVmmPageBytes); // 0.832 GiB QwenViT
@@ -2939,9 +2939,9 @@ TEST(FeasibilityDflash2Test, InspectsWarpAndMetaJsonRoundTripsCAbiAndRejectsMalf
         ASSERT_TRUE(w.write_section(kSectionDrafterVocab, kWarpAlign4K,
                                     std::vector<std::byte>(4096U, std::byte{0x12}))
                         .ok());
-        ASSERT_TRUE(w.write_section("dense", kWarpAlign2M,
-                                    std::vector<std::byte>(4096U, std::byte{0x34}))
-                        .ok());
+        ASSERT_TRUE(
+            w.write_section("dense", kWarpAlign2M, std::vector<std::byte>(4096U, std::byte{0x34}))
+                .ok());
         ASSERT_TRUE(w.write_section(kSectionDrafterDflash2, kWarpAlign2M,
                                     std::vector<std::byte>(4096U, std::byte{0x56}))
                         .ok());
@@ -3070,11 +3070,10 @@ TEST(FeasibilityDflash2Test, ZeroDriftActiveDisabledSuffixParkedAndGraphPoolAcco
               pinned_driver_ram_overhead_bytes(f_on.pinned_ram_bytes));
     EXPECT_EQ(f_on.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(f_on.pinned_ram_bytes));
     EXPECT_EQ(f_on.vram_runtime_overhead_bytes, b32.vram_reserved_runtime_overhead_bytes);
-    EXPECT_EQ(f_on.vram_total_required_bytes, f_on.vram_weights_bytes + f_on.vram_moe_budget_bytes +
-                                                  f_on.vram_vision_bytes + f_on.vram_audio_bytes +
-                                                  f_on.vram_kv_budget_bytes + f_on.vram_gdn_bytes +
-                                                  f_on.vram_runtime_overhead_bytes +
-                                                  f_on.vram_mmu_overhead_bytes);
+    EXPECT_EQ(f_on.vram_total_required_bytes,
+              f_on.vram_weights_bytes + f_on.vram_moe_budget_bytes + f_on.vram_vision_bytes +
+                  f_on.vram_audio_bytes + f_on.vram_kv_budget_bytes + f_on.vram_gdn_bytes +
+                  f_on.vram_runtime_overhead_bytes + f_on.vram_mmu_overhead_bytes);
     EXPECT_EQ(f_on.max_achievable_context_tokens,
               binary_search_reference_solver(q4, b32, cfg, f_on.recommended_kv_codec));
 
@@ -3120,8 +3119,7 @@ TEST(FeasibilityDflash2Test, ZeroDriftActiveDisabledSuffixParkedAndGraphPoolAcco
         const warp_feasibility_t f_ov_moe =
             MemoryGovernorCore::evaluate_feasibility(overflow_moe, b32, &cfg);
         EXPECT_EQ(f_ov_moe.feasible, 0U);
-        EXPECT_EQ(f_ov_moe.infeasible_reason,
-                  static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+        EXPECT_EQ(f_ov_moe.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
         EXPECT_GT(f_ov_moe.vram_deficit_bytes, 0ULL);
         EXPECT_EQ(f_ov_moe.max_achievable_context_tokens, 0U);
 
@@ -3130,8 +3128,7 @@ TEST(FeasibilityDflash2Test, ZeroDriftActiveDisabledSuffixParkedAndGraphPoolAcco
         const warp_feasibility_t f_ov_dense =
             MemoryGovernorCore::evaluate_feasibility(overflow_dense, b32, &cfg);
         EXPECT_EQ(f_ov_dense.feasible, 0U);
-        EXPECT_EQ(f_ov_dense.infeasible_reason,
-                  static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+        EXPECT_EQ(f_ov_dense.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
         EXPECT_GT(f_ov_dense.vram_deficit_bytes, 0ULL);
         EXPECT_EQ(f_ov_dense.max_achievable_context_tokens, 0U);
     }
@@ -3163,9 +3160,9 @@ TEST(FeasibilityDflash2Test, ZeroDriftActiveDisabledSuffixParkedAndGraphPoolAcco
         MemoryGovernorCore::evaluate_feasibility(q4, b_small_graph, &cfg);
     EXPECT_EQ(f_small_g.vram_runtime_overhead_bytes,
               b_small_graph.vram_reserved_runtime_overhead_bytes + mib(6ULL));
-    EXPECT_EQ(f_small_g.max_achievable_context_tokens,
-              binary_search_reference_solver(q4, b_small_graph, cfg,
-                                             f_small_g.recommended_kv_codec));
+    EXPECT_EQ(
+        f_small_g.max_achievable_context_tokens,
+        binary_search_reference_solver(q4, b_small_graph, cfg, f_small_g.recommended_kv_codec));
 
     warp_model_config_t no_graph_cfg = cfg;
     no_graph_cfg.flags |= WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;

@@ -264,15 +264,12 @@ __device__ __forceinline__ int dflash2_step_pick_warp(const int32_t* s_id, const
 // Fast SMEM-staged pairs kernel (top_k <= 16, rank <= 256): fetches each pred and succ codebook
 // row at most ONCE per (p, slot) via coalesced 128-bit uint4 loads (eliminating 16x repeated
 // PortableMapped PCIe reads on unlisted tokens) while preserving bit-exact lane reduction order.
-__global__ void __launch_bounds__(kSelectorThreads)
-    dflash2_candidate_pairs_smem_kernel(const int32_t* topk_ids, const float* h_proj,
-                                        const __nv_bfloat16* pred_base_cb,
-                                        const __nv_bfloat16* pred_full_cb,
-                                        const __nv_bfloat16* succ_base_cb,
-                                        const __nv_bfloat16* succ_full_cb, const int32_t* col_of,
-                                        const Dflash2GpuSlotMeta* d_meta, float* pairs_scratch,
-                                        uint32_t num_drafts, uint32_t top_k, uint32_t selector_rank,
-                                        uint32_t vocab_size) {
+__global__ void __launch_bounds__(kSelectorThreads) dflash2_candidate_pairs_smem_kernel(
+    const int32_t* topk_ids, const float* h_proj, const __nv_bfloat16* pred_base_cb,
+    const __nv_bfloat16* pred_full_cb, const __nv_bfloat16* succ_base_cb,
+    const __nv_bfloat16* succ_full_cb, const int32_t* col_of, const Dflash2GpuSlotMeta* d_meta,
+    float* pairs_scratch, uint32_t num_drafts, uint32_t top_k, uint32_t selector_rank,
+    uint32_t vocab_size) {
     warp::kernels::pdl_wait();
     warp::kernels::pdl_launch_dependents();
 
@@ -302,9 +299,9 @@ __global__ void __launch_bounds__(kSelectorThreads)
     const uint32_t num_prev = (p == 0U) ? 1U : top_k;
     const int32_t* const prev_ids =
         (p == 0U) ? nullptr
-                  : (topk_ids + (((static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) +
-                                  (p - 1U)) *
-                                 static_cast<size_t>(top_k)));
+                  : (topk_ids +
+                     (((static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) + (p - 1U)) *
+                      static_cast<size_t>(top_k)));
 
     // Stage each pred_row * h_row ONCE across the entire (p, slot) block.
     for (uint32_t kp = static_cast<uint32_t>(warp); kp < num_prev;
@@ -360,15 +357,12 @@ __global__ void __launch_bounds__(kSelectorThreads)
     }
 }
 
-__global__ void __launch_bounds__(kSelectorThreads)
-    dflash2_candidate_pairs_kernel(const int32_t* topk_ids, const float* h_proj,
-                                   const __nv_bfloat16* pred_base_cb,
-                                   const __nv_bfloat16* pred_full_cb,
-                                   const __nv_bfloat16* succ_base_cb,
-                                   const __nv_bfloat16* succ_full_cb, const int32_t* col_of,
-                                   const Dflash2GpuSlotMeta* d_meta, float* pairs_scratch,
-                                   uint32_t num_drafts, uint32_t top_k, uint32_t selector_rank,
-                                   uint32_t vocab_size) {
+__global__ void __launch_bounds__(kSelectorThreads) dflash2_candidate_pairs_kernel(
+    const int32_t* topk_ids, const float* h_proj, const __nv_bfloat16* pred_base_cb,
+    const __nv_bfloat16* pred_full_cb, const __nv_bfloat16* succ_base_cb,
+    const __nv_bfloat16* succ_full_cb, const int32_t* col_of, const Dflash2GpuSlotMeta* d_meta,
+    float* pairs_scratch, uint32_t num_drafts, uint32_t top_k, uint32_t selector_rank,
+    uint32_t vocab_size) {
     warp::kernels::pdl_wait();
     warp::kernels::pdl_launch_dependents();
 
@@ -384,11 +378,11 @@ __global__ void __launch_bounds__(kSelectorThreads)
     const int lane = tid & 31;
 
     const int32_t prev_id =
-        (p == 0U) ? d_meta[slot].anchor_token_id
-                  : topk_ids[(((static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) +
-                               (p - 1U)) *
-                              static_cast<size_t>(top_k)) +
-                             kp];
+        (p == 0U)
+            ? d_meta[slot].anchor_token_id
+            : topk_ids[(((static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) + (p - 1U)) *
+                        static_cast<size_t>(top_k)) +
+                       kp];
     if (prev_id < 0 || static_cast<uint32_t>(prev_id) >= vocab_size) {
         return;
     }
@@ -397,8 +391,8 @@ __global__ void __launch_bounds__(kSelectorThreads)
         (static_cast<size_t>(slot) * static_cast<size_t>(num_drafts)) + static_cast<size_t>(p);
     const int32_t* const row_ids = topk_ids + (step_flat * static_cast<size_t>(top_k));
     const float* const h_row = h_proj + (step_flat * static_cast<size_t>(selector_rank));
-    float* const dst =
-        pairs_scratch + (((step_flat * static_cast<size_t>(top_k)) + kp) * static_cast<size_t>(top_k));
+    float* const dst = pairs_scratch + (((step_flat * static_cast<size_t>(top_k)) + kp) *
+                                        static_cast<size_t>(top_k));
 
     for (uint32_t k = static_cast<uint32_t>(warp); k < top_k;
          k += static_cast<uint32_t>(kSelectorWarps)) {
@@ -438,10 +432,10 @@ __global__ void __launch_bounds__(kWalkThreads)
     const float slot_temp = (d_temperatures != nullptr) ? d_temperatures[slot] : temp_scalar;
     const uint64_t pos0 = (meta.pos0 >= 0) ? static_cast<uint64_t>(meta.pos0) : 0ULL;
 
-    int prev_state = (meta.anchor_token_id >= 0 &&
-                      static_cast<uint32_t>(meta.anchor_token_id) < vocab_size)
-                         ? 0
-                         : static_cast<int>(top_k);
+    int prev_state =
+        (meta.anchor_token_id >= 0 && static_cast<uint32_t>(meta.anchor_token_id) < vocab_size)
+            ? 0
+            : static_cast<int>(top_k);
 
     for (uint32_t p = 0U; p < num_drafts; ++p) {
         const size_t step_flat =
@@ -455,13 +449,12 @@ __global__ void __launch_bounds__(kWalkThreads)
             float sc = -INFINITY;
             if (valid) {
                 const bool has_prev = prev_state < static_cast<int>(top_k);
-                const float dot =
-                    has_prev
-                        ? pairs_scratch[(((step_flat * static_cast<size_t>(top_k)) +
-                                          static_cast<size_t>(prev_state)) *
-                                         static_cast<size_t>(top_k)) +
-                                        lane]
-                        : 0.0F;
+                const float dot = has_prev
+                                      ? pairs_scratch[(((step_flat * static_cast<size_t>(top_k)) +
+                                                        static_cast<size_t>(prev_state)) *
+                                                       static_cast<size_t>(top_k)) +
+                                                      lane]
+                                      : 0.0F;
                 sc = topk_logits[row_off + lane] + dot;
             }
             s_score[lane] = sc;
@@ -495,16 +488,14 @@ __global__ void __launch_bounds__(kWalkThreads)
 
 // ---- Gate C1 Candidate 2: Single-CTA per-slot sequential bilinear selector ----------------------
 
-__global__ void __launch_bounds__(kSelectorThreads)
-    dflash2_candidate_path_slots_kernel(
-        const int32_t* topk_ids, const float* topk_logits, const float* h_proj,
-        const __nv_bfloat16* pred_base_cb, const __nv_bfloat16* pred_full_cb,
-        const __nv_bfloat16* succ_base_cb, const __nv_bfloat16* succ_full_cb,
-        const int32_t* col_of, const Dflash2GpuSlotMeta* d_meta, int32_t* draft_tokens_out,
-        int32_t* draft_topk_ids_out, float* draft_topk_probs_out, float* draft_conf_out,
-        const uint64_t* d_seeds, const float* d_temperatures, uint64_t seed_scalar,
-        float temp_scalar, uint32_t num_drafts, uint32_t top_k, uint32_t selector_rank,
-        uint32_t vocab_size) {
+__global__ void __launch_bounds__(kSelectorThreads) dflash2_candidate_path_slots_kernel(
+    const int32_t* topk_ids, const float* topk_logits, const float* h_proj,
+    const __nv_bfloat16* pred_base_cb, const __nv_bfloat16* pred_full_cb,
+    const __nv_bfloat16* succ_base_cb, const __nv_bfloat16* succ_full_cb, const int32_t* col_of,
+    const Dflash2GpuSlotMeta* d_meta, int32_t* draft_tokens_out, int32_t* draft_topk_ids_out,
+    float* draft_topk_probs_out, float* draft_conf_out, const uint64_t* d_seeds,
+    const float* d_temperatures, uint64_t seed_scalar, float temp_scalar, uint32_t num_drafts,
+    uint32_t top_k, uint32_t selector_rank, uint32_t vocab_size) {
     warp::kernels::pdl_wait();
     warp::kernels::pdl_launch_dependents();
 
@@ -551,8 +542,7 @@ __global__ void __launch_bounds__(kSelectorThreads)
         for (uint32_t k = static_cast<uint32_t>(warp); k < top_k;
              k += static_cast<uint32_t>(kSelectorWarps)) {
             const int32_t cand_id = topk_ids[row_off + k];
-            const bool cand_valid =
-                (cand_id >= 0) && (static_cast<uint32_t>(cand_id) < vocab_size);
+            const bool cand_valid = (cand_id >= 0) && (static_cast<uint32_t>(cand_id) < vocab_size);
             float dot = 0.0F;
             if (cand_valid && prev_valid) {
                 if (stage_ph) {
@@ -579,9 +569,9 @@ __global__ void __launch_bounds__(kSelectorThreads)
         if (warp == 0) {
             int32_t tok = 0;
             float conf = 0.0F;
-            const int pick = dflash2_step_pick_warp(
-                s_id, s_score, s_prob, top_k, vocab_size, slot_temp, slot_seed,
-                pos0 + static_cast<uint64_t>(p), tok, conf);
+            const int pick =
+                dflash2_step_pick_warp(s_id, s_score, s_prob, top_k, vocab_size, slot_temp,
+                                       slot_seed, pos0 + static_cast<uint64_t>(p), tok, conf);
 
             if (static_cast<uint32_t>(lane) < top_k) {
                 if (draft_topk_ids_out != nullptr && draft_topk_ids_out != topk_ids) {
@@ -606,11 +596,11 @@ __global__ void __launch_bounds__(kSelectorThreads)
 [[nodiscard]] bool validate_selector_common(const Dflash2SelectorParams& params) noexcept {
     if (params.topk_ids == nullptr || params.topk_logits == nullptr || params.h_proj == nullptr ||
         params.pred_base_cb == nullptr || params.succ_base_cb == nullptr ||
-        params.d_meta == nullptr || params.draft_tokens_out == nullptr ||
-        params.num_slots == 0U || params.num_slots > kMaxGridY || params.num_drafts == 0U ||
-        params.num_drafts > kMaxGridY || params.top_k == 0U || params.top_k > kMaxTopK ||
-        params.selector_rank == 0U || params.vocab_size == 0U ||
-        !std::isfinite(params.temperature) || params.temperature < 0.0F) {
+        params.d_meta == nullptr || params.draft_tokens_out == nullptr || params.num_slots == 0U ||
+        params.num_slots > kMaxGridY || params.num_drafts == 0U || params.num_drafts > kMaxGridY ||
+        params.top_k == 0U || params.top_k > kMaxTopK || params.selector_rank == 0U ||
+        params.vocab_size == 0U || !std::isfinite(params.temperature) ||
+        params.temperature < 0.0F) {
         return false;
     }
     if (params.col_of != nullptr &&

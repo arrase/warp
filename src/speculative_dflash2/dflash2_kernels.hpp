@@ -132,45 +132,44 @@ struct Dflash2SelectorParams {
 // Packs [num_tap_layers, lane_cap, hidden_size] for B slots using GPU-resident d_meta[s]
 // (commit_src_row, keep) into contiguous [num_slots * rows_per_slot, num_tap_layers * hidden_size]
 // BF16 (zeros tail rows r >= keep cleanly for fixed-shape CUDA Graph commit).
-[[nodiscard]] warp_status_t dflash2_pack_tap_slots_bf16(const __nv_bfloat16* tap_lane,
-                                                        const Dflash2GpuSlotMeta* d_meta,
-                                                        __nv_bfloat16* packed_out,
-                                                        uint32_t num_tap_layers, uint32_t lane_cap,
-                                                        uint32_t hidden_size, uint32_t num_slots,
-                                                        uint32_t rows_per_slot,
-                                                        cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+dflash2_pack_tap_slots_bf16(const __nv_bfloat16* tap_lane, const Dflash2GpuSlotMeta* d_meta,
+                            __nv_bfloat16* packed_out, uint32_t num_tap_layers, uint32_t lane_cap,
+                            uint32_t hidden_size, uint32_t num_slots, uint32_t rows_per_slot,
+                            cudaStream_t stream) noexcept;
 
 // Builds [num_slots * block_size, hidden_size] FP32 draft residual stream: row 0 gathers
 // embed_tokens[d_meta[s].anchor_token_id] (VRAM or UVA mapped pinned host), rows 1..block_size-1
 // copy mask_embed[0..hidden_size-1]. When input_norm_w and xn_out are both non-null, fuses Layer 0
 // direct * w RMSNorm(eps) into BF16 xn_out in the same launch (zero extra kernel).
-[[nodiscard]] warp_status_t dflash2_build_draft_inputs_f32(
-    const __nv_bfloat16* embed_tokens, const __nv_bfloat16* mask_embed,
-    const Dflash2GpuSlotMeta* d_meta, float* x_res_out, const __nv_bfloat16* input_norm_w,
-    __nv_bfloat16* xn_out, uint32_t num_slots, uint32_t block_size, uint32_t hidden_size,
-    uint32_t vocab_size, float eps, cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+dflash2_build_draft_inputs_f32(const __nv_bfloat16* embed_tokens, const __nv_bfloat16* mask_embed,
+                               const Dflash2GpuSlotMeta* d_meta, float* x_res_out,
+                               const __nv_bfloat16* input_norm_w, __nv_bfloat16* xn_out,
+                               uint32_t num_slots, uint32_t block_size, uint32_t hidden_size,
+                               uint32_t vocab_size, float eps, cudaStream_t stream) noexcept;
 
 // Pre-sublayer 2-tap grouped causal dynamic convolution (zero-padded at t == 0 per slot),
 // consuming FP32 dynamic kernel weights from kernel_projection.
-[[nodiscard]] warp_status_t dflash2_dyn_conv2_pre_bf16(const __nv_bfloat16* xn,
-                                                       const __nv_bfloat16* base_kernel,
-                                                       const float* dyn, __nv_bfloat16* out,
-                                                       uint32_t num_slots, uint32_t block_size,
-                                                       uint32_t hidden_size,
-                                                       uint32_t conv_group_size,
-                                                       cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+dflash2_dyn_conv2_pre_bf16(const __nv_bfloat16* xn, const __nv_bfloat16* base_kernel,
+                           const float* dyn, __nv_bfloat16* out, uint32_t num_slots,
+                           uint32_t block_size, uint32_t hidden_size, uint32_t conv_group_size,
+                           cudaStream_t stream) noexcept;
 
 // Post-sublayer 2-tap grouped causal dynamic convolution + in-place FP32 residual add
 // (sublayer_out in FP32 from cuBLASLt or BF16 from window_gemm).
-[[nodiscard]] warp_status_t dflash2_dyn_conv2_post_add_f32(
-    float* x_res, const float* sublayer_out, const __nv_bfloat16* base_kernel, const float* dyn,
-    uint32_t num_slots, uint32_t block_size, uint32_t hidden_size, uint32_t conv_group_size,
-    cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+dflash2_dyn_conv2_post_add_f32(float* x_res, const float* sublayer_out,
+                               const __nv_bfloat16* base_kernel, const float* dyn,
+                               uint32_t num_slots, uint32_t block_size, uint32_t hidden_size,
+                               uint32_t conv_group_size, cudaStream_t stream) noexcept;
 
-[[nodiscard]] warp_status_t dflash2_dyn_conv2_post_add_f32_bf16(
-    float* x_res, const __nv_bfloat16* sublayer_out, const __nv_bfloat16* base_kernel,
-    const float* dyn, uint32_t num_slots, uint32_t block_size, uint32_t hidden_size,
-    uint32_t conv_group_size, cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+dflash2_dyn_conv2_post_add_f32_bf16(float* x_res, const __nv_bfloat16* sublayer_out,
+                                    const __nv_bfloat16* base_kernel, const float* dyn,
+                                    uint32_t num_slots, uint32_t block_size, uint32_t hidden_size,
+                                    uint32_t conv_group_size, cudaStream_t stream) noexcept;
 
 // Gate B1 fused kernel: post-sublayer dyn_conv2 FP32 residual writeback + next-sublayer direct * w
 // RMSNorm(eps) -> BF16 xn_next in a single launch. When skip_anchor_row_for_norm is true, row
@@ -190,13 +189,15 @@ struct Dflash2SelectorParams {
 
 // Applies direct * w q_norm/k_norm + full-head 1D NeoX RoPE (pos = d_meta[s].pos0 + t), writing Q
 // to q_out and rotated K + V into each slot's circular ring at (pos % ring_cap).
-[[nodiscard]] warp_status_t dflash2_qkv_norm_rope_ring_write_bf16(
-    const Dflash2QkvPrepParams& params, cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+dflash2_qkv_norm_rope_ring_write_bf16(const Dflash2QkvPrepParams& params,
+                                      cudaStream_t stream) noexcept;
 
 // Applies direct * w k_norm + full-head 1D NeoX RoPE to context K and writes (K, V) into the
 // circular ring (supports both prefill scalar pos0 and GPU-resident d_meta commit).
-[[nodiscard]] warp_status_t dflash2_ctx_kv_norm_rope_ring_write_bf16(
-    const Dflash2CtxKvWriteParams& params, cudaStream_t stream) noexcept;
+[[nodiscard]] warp_status_t
+dflash2_ctx_kv_norm_rope_ring_write_bf16(const Dflash2CtxKvWriteParams& params,
+                                         cudaStream_t stream) noexcept;
 
 // Circular-ring sliding-window GQA (HD = 128) with deterministic split-KV and GPU-resident
 // pos0/min_pos (supports both is_causal = true and is_causal = false).

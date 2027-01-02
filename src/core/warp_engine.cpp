@@ -474,9 +474,9 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
                                mem.vram_drafter_slot_bytes,
                            kVmmPageBytes)
             : 0ULL;
-    spec.weights.vram_drafter_bytes =
-        (mem.vram_drafter_bytes >= cur_slot_vram) ? (mem.vram_drafter_bytes - cur_slot_vram)
-                                                  : mem.vram_drafter_bytes;
+    spec.weights.vram_drafter_bytes = (mem.vram_drafter_bytes >= cur_slot_vram)
+                                          ? (mem.vram_drafter_bytes - cur_slot_vram)
+                                          : mem.vram_drafter_bytes;
     spec.weights.pinned_drafter_bytes = mem.pinned_drafter_bytes;
     spec.weights.vram_drafter_slot_bytes = mem.vram_drafter_slot_bytes;
     const scheduler::MediaCapabilities media_caps = facade.media_capabilities();
@@ -2348,11 +2348,13 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
                                              : plan.planned_persistent_scratch_bytes;
     const uint64_t staging_pin = mem.pinned_staging_bytes;
     const uint64_t embed_pin = entry.spec.effective_pinned_embed_bytes(entry.active_config.flags);
-    const uint64_t drafter_pin =
-        active ? ((mem.pinned_drafter_bytes > 0ULL)
-                      ? mem.pinned_drafter_bytes
-                      : entry.spec.effective_pinned_drafter_bytes(entry.active_config.speculative))
-               : 0ULL;
+    uint64_t drafter_pin = 0ULL;
+    if (active) {
+        drafter_pin =
+            (mem.pinned_drafter_bytes > 0ULL)
+                ? mem.pinned_drafter_bytes
+                : entry.spec.effective_pinned_drafter_bytes(entry.active_config.speculative);
+    }
     sync_drafter_pinned_ram_delta(entry.mem.host, drafter_pin);
     if (const uint64_t moe_pin = compute_generate_pinned_moe_bytes(entry);
         staging_pin > 0ULL || embed_pin > 0ULL || moe_pin > 0ULL || drafter_pin > 0ULL ||

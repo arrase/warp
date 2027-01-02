@@ -20,11 +20,8 @@ from warp_golden.dflash2_oracle import (
     DFLASH2_EXPECTED_TENSOR_COUNT,
     DFLASH2_HF_CACHE_MODEL_DIR,
     DFLASH2_RING_SLACK,
-    DFLASH2_SHORTLIST_BASE_SIZE,
-    DFLASH2_SHORTLIST_PADDED_ROWS,
     QWEN4_DFLASH2_MASK_TOKEN_ID,
     QWEN4_DFLASH2_TARGET_LAYER_IDS,
-    QWEN4_DFLASH2_VOCAB_SIZE,
     _load_padded_shortlist_rows,
     _resolve_target_embed_and_lm_head,
     build_synthetic_dflash2_weights,
@@ -50,6 +47,9 @@ from warp_golden.dflash2_oracle import (
 )
 from warp_golden.dflash2_vocab_capture import (
     ASCII_BYTE_COUNT,
+    DFLASH2_SHORTLIST_BASE_SIZE,
+    DFLASH2_SHORTLIST_PADDED_ROWS,
+    QWEN4_DFLASH2_VOCAB_SIZE,
     QWEN4_SPECIAL_CONTROL_IDS,
     calibrate_dflash2_shortlist,
     export_dflash2_shortlist,

@@ -189,14 +189,13 @@ struct ModelFootprintSpec {
                         uint64_t drafter_section_bytes = 0ULL);
 
     [[nodiscard]] uint64_t effective_vram_weights_bytes(uint32_t model_flags) const noexcept;
-    [[nodiscard]] uint64_t
-    effective_vram_drafter_bytes(warp_speculative_mode_t resolved_spec,
-                                 uint32_t max_batch = 0U) const noexcept;
+    [[nodiscard]] uint64_t effective_vram_drafter_bytes(warp_speculative_mode_t resolved_spec,
+                                                        uint32_t max_batch = 0U) const noexcept;
     [[nodiscard]] uint64_t
     effective_pinned_drafter_bytes(warp_speculative_mode_t resolved_spec) const noexcept;
-    [[nodiscard]] uint64_t
-    effective_vram_weights_bytes(uint32_t model_flags, warp_speculative_mode_t resolved_spec,
-                                 uint32_t max_batch = 0U) const noexcept;
+    [[nodiscard]] uint64_t effective_vram_weights_bytes(uint32_t model_flags,
+                                                        warp_speculative_mode_t resolved_spec,
+                                                        uint32_t max_batch = 0U) const noexcept;
     [[nodiscard]] uint64_t effective_pinned_embed_bytes(uint32_t model_flags) const noexcept;
     [[nodiscard]] bool is_moe() const noexcept { return moe.vram_experts_bytes > 0ULL; }
     [[nodiscard]] bool has_kv_cache() const noexcept {

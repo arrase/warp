@@ -221,16 +221,14 @@ Result<bool> parse_dflash2_subconfig(const nlohmann::json& cfg, const Dflash2Tar
     }
     out.block_size = has_sub_bs ? sub_block_size : top_block_size;
     if (out.block_size != kDflash2BlockSize) {
-        return Result<bool>::failure(
-            std::format("DFlash 2 requires block_size == {} (got {})", kDflash2BlockSize,
-                        out.block_size));
+        return Result<bool>::failure(std::format("DFlash 2 requires block_size == {} (got {})",
+                                                 kDflash2BlockSize, out.block_size));
     }
 
     if (!read_pos_u32(df, "conv_kernel_size", out.conv_kernel_size) ||
         out.conv_kernel_size != kDflash2ConvKernelSize) {
-        return Result<bool>::failure(
-            std::format("DFlash 2 requires dflash_config.conv_kernel_size == {}",
-                        kDflash2ConvKernelSize));
+        return Result<bool>::failure(std::format(
+            "DFlash 2 requires dflash_config.conv_kernel_size == {}", kDflash2ConvKernelSize));
     }
     if (!read_pos_u32(df, "conv_group_size", out.conv_group_size) ||
         out.conv_group_size != kDflash2ConvGroupSize ||
@@ -246,14 +244,13 @@ Result<bool> parse_dflash2_subconfig(const nlohmann::json& cfg, const Dflash2Tar
     }
     if (!read_pos_u32(df, "selector_top_k", out.selector_top_k) ||
         out.selector_top_k != kDflash2SelectorTopK) {
-        return Result<bool>::failure(
-            std::format("DFlash 2 requires dflash_config.selector_top_k == {}",
-                        kDflash2SelectorTopK));
+        return Result<bool>::failure(std::format(
+            "DFlash 2 requires dflash_config.selector_top_k == {}", kDflash2SelectorTopK));
     }
     if (!read_non_neg_u32(df, "mask_token_id", out.mask_token_id) ||
         out.mask_token_id >= out.vocab_size) {
-        return Result<bool>::failure(std::format(
-            "DFlash 2 dflash_config.mask_token_id must be in [0, {})", out.vocab_size));
+        return Result<bool>::failure(
+            std::format("DFlash 2 dflash_config.mask_token_id must be in [0, {})", out.vocab_size));
     }
 
     if (const auto om_it = df.find("output_multiplier"); om_it != df.end() && !om_it->is_null()) {
@@ -264,11 +261,10 @@ Result<bool> parse_dflash2_subconfig(const nlohmann::json& cfg, const Dflash2Tar
         }
     }
     if (const auto sc_it = df.find("final_logit_softcapping");
-        sc_it != df.end() && !sc_it->is_null()) {
-        if (sc_it->is_boolean() || !sc_it->is_number() || sc_it->get<double>() != 0.0) {
-            return Result<bool>::failure(
-                "DFlash 2 requires dflash_config.final_logit_softcapping to be null or 0");
-        }
+        sc_it != df.end() && !sc_it->is_null() &&
+        (sc_it->is_boolean() || !sc_it->is_number() || sc_it->get<double>() != 0.0)) {
+        return Result<bool>::failure(
+            "DFlash 2 requires dflash_config.final_logit_softcapping to be null or 0");
     }
 
     return parse_dflash2_target_layer_ids(df, target.num_hidden_layers, out.target_layer_ids);
@@ -352,16 +348,15 @@ Result<Dflash2Config> parse_dflash2_config(const nlohmann::json& cfg,
         return Result<Dflash2Config>::failure("DFlash 2 has_embed_tokens=true is not supported");
     }
 
-    if (const auto act_it = cfg.find("hidden_act"); act_it != cfg.end() && !act_it->is_null()) {
-        if (!act_it->is_string() || act_it->get_ref<const std::string&>() != "silu") {
-            return Result<Dflash2Config>::failure(
-                "DFlash 2 config.json hidden_act must be 'silu'");
-        }
+    if (const auto act_it = cfg.find("hidden_act");
+        act_it != cfg.end() && !act_it->is_null() &&
+        (!act_it->is_string() || act_it->get_ref<const std::string&>() != "silu")) {
+        return Result<Dflash2Config>::failure("DFlash 2 config.json hidden_act must be 'silu'");
     }
 
-    if (const auto eps_it = cfg.find("rms_norm_eps"); eps_it != cfg.end() && !eps_it->is_null() &&
-                                                      !read_pos_f64(cfg, "rms_norm_eps",
-                                                                    out.rms_norm_eps)) {
+    if (const auto eps_it = cfg.find("rms_norm_eps");
+        eps_it != cfg.end() && !eps_it->is_null() &&
+        !read_pos_f64(cfg, "rms_norm_eps", out.rms_norm_eps)) {
         return Result<Dflash2Config>::failure(
             "DFlash 2 config.json rms_norm_eps must be a finite positive number");
     }
@@ -512,25 +507,22 @@ Result<std::vector<uint32_t>> load_dflash2_shortlist_ids(const ConvertOptions& o
                                 options.drafter_vocab_path));
             }
             if (raw_id >= vocab_size) {
-                return Result<std::vector<uint32_t>>::failure(
-                    std::format("drafter_vocab token ID {} out of bounds [0, {})", raw_id,
-                                vocab_size));
+                return Result<std::vector<uint32_t>>::failure(std::format(
+                    "drafter_vocab token ID {} out of bounds [0, {})", raw_id, vocab_size));
             }
             ids.push_back(static_cast<uint32_t>(raw_id));
         }
     }
 
     if (ids.empty()) {
-        return Result<std::vector<uint32_t>>::failure(
-            std::format("drafter_vocab file '{}' contains no token IDs",
-                        options.drafter_vocab_path));
+        return Result<std::vector<uint32_t>>::failure(std::format(
+            "drafter_vocab file '{}' contains no token IDs", options.drafter_vocab_path));
     }
 
     std::ranges::sort(ids);
     if (const auto dup = std::ranges::adjacent_find(ids); dup != ids.end()) {
-        return Result<std::vector<uint32_t>>::failure(
-            std::format("duplicate token ID {} in drafter_vocab file '{}'", *dup,
-                        options.drafter_vocab_path));
+        return Result<std::vector<uint32_t>>::failure(std::format(
+            "duplicate token ID {} in drafter_vocab file '{}'", *dup, options.drafter_vocab_path));
     }
     if (ids.size() < min_shortlist_count) {
         return Result<std::vector<uint32_t>>::failure(std::format(
@@ -592,9 +584,8 @@ Result<bool> append_dflash2_linear(const SafetensorsCheckpoint& ckpt, Dflash2Bod
                 std::format("missing required DFlash 2 tensor '{}'", slice.src_name));
         }
         if (info->dtype != DType::BF16) {
-            return Result<bool>::failure(std::format(
-                "DFlash 2 tensor '{}' must be BF16 (got '{}')", slice.src_name,
-                dtype_name(info->dtype)));
+            return Result<bool>::failure(std::format("DFlash 2 tensor '{}' must be BF16 (got '{}')",
+                                                     slice.src_name, dtype_name(info->dtype)));
         }
     }
 
@@ -712,9 +703,9 @@ Result<bool> plan_dflash2_layer(const ConvertOptions& options, const Safetensors
         !r.ok()) {
         return r;
     }
-    if (auto r = append_bf16_checked_tensor(ckpt, dst_p + "post_attention_layernorm.weight",
-                                            src_p + "post_attention_layernorm.weight", hidden_1d,
-                                            sink);
+    if (auto r =
+            append_bf16_checked_tensor(ckpt, dst_p + "post_attention_layernorm.weight",
+                                       src_p + "post_attention_layernorm.weight", hidden_1d, sink);
         !r.ok()) {
         return r;
     }
@@ -723,9 +714,9 @@ Result<bool> plan_dflash2_layer(const ConvertOptions& options, const Safetensors
         !r.ok()) {
         return r;
     }
-    if (auto r = append_bf16_checked_tensor(ckpt, dst_p + "mlp_conv.kernel_projection.weight",
-                                            src_p + "mlp_conv.kernel_projection.weight", kproj_2d,
-                                            sink);
+    if (auto r =
+            append_bf16_checked_tensor(ckpt, dst_p + "mlp_conv.kernel_projection.weight",
+                                       src_p + "mlp_conv.kernel_projection.weight", kproj_2d, sink);
         !r.ok()) {
         return r;
     }
@@ -944,10 +935,9 @@ Result<DrafterPlan> plan_drafter_dflash2(const ConvertOptions& options,
                          single_base_bytes) ||
         !checked_mul_u64(single_base_bytes, 2ULL, vram_base_codebook_bytes) ||
         !checked_add_u64(cfg.sliding_window, kDflash2RingSlack, ring_cap) ||
-        !checked_mul_u64(ring_cap,
-                         static_cast<uint64_t>(cfg.num_kv_heads) *
-                             static_cast<uint64_t>(cfg.head_dim),
-                         ring_kv_elems) ||
+        !checked_mul_u64(
+            ring_cap, static_cast<uint64_t>(cfg.num_kv_heads) * static_cast<uint64_t>(cfg.head_dim),
+            ring_kv_elems) ||
         !checked_mul_u64(ring_kv_elems, 4ULL, ring_per_layer_bytes) ||
         !checked_mul_u64(ring_per_layer_bytes, cfg.num_layers, vram_slot_ring_bytes)) {
         return Result<DrafterPlan>::failure("DFlash 2 footprint calculation overflow");
@@ -986,10 +976,10 @@ Result<DrafterPlan> plan_drafter_dflash2(const ConvertOptions& options,
     uint64_t expected_section_size = 0ULL;
     if (!checked_add_u64(vram_body_bytes, pinned_codebook_bytes, expected_section_size) ||
         drafter.section_size != expected_section_size) {
-        return Result<DrafterPlan>::failure(std::format(
-            "DFlash 2 section size ({}) does not equal vram_body_bytes ({}) + "
-            "pinned_codebook_bytes ({})",
-            drafter.section_size, vram_body_bytes, pinned_codebook_bytes));
+        return Result<DrafterPlan>::failure(
+            std::format("DFlash 2 section size ({}) does not equal vram_body_bytes ({}) + "
+                        "pinned_codebook_bytes ({})",
+                        drafter.section_size, vram_body_bytes, pinned_codebook_bytes));
     }
 
     drafter.meta_json = build_dflash2_meta(options, cfg,

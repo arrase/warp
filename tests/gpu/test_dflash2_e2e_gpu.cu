@@ -45,12 +45,12 @@
 namespace warp::speculative_dflash2 {
 namespace {
 
-using models::qwen4_35b::Qwen4ImageGrid;
-using models::qwen4_35b::Qwen4TargetViews;
-using models::qwen4_35b::Qwen4_35bBackend;
-using models::qwen4_35b::Qwen4_35bOptions;
 using models::qwen4_35b::compute_qwen4_mrope_delta;
 using models::qwen4_35b::make_qwen4_image_grid;
+using models::qwen4_35b::Qwen4_35bBackend;
+using models::qwen4_35b::Qwen4_35bOptions;
+using models::qwen4_35b::Qwen4ImageGrid;
+using models::qwen4_35b::Qwen4TargetViews;
 using scheduler::EngineMemorySnapshot;
 using scheduler::EngineMetrics;
 using scheduler::GenerationRequest;
@@ -82,8 +82,8 @@ resolve_dflash2_warp_path(std::string& skip_reason) {
         env_path != nullptr && env_path[0] != '\0') {
         candidate = std::filesystem::path(env_path);
         if (!std::filesystem::is_regular_file(candidate)) {
-            skip_reason = std::format("WARP_DFLASH2_TEST_WARP does not exist: {}",
-                                      candidate.string());
+            skip_reason =
+                std::format("WARP_DFLASH2_TEST_WARP does not exist: {}", candidate.string());
             return std::nullopt;
         }
     } else {
@@ -138,11 +138,10 @@ resolve_dflash2_warp_path(std::string& skip_reason) {
     return rt_res.ok() ? std::move(*rt_res.value) : nullptr;
 }
 
-[[nodiscard]] SchedulerConfig make_dflash2_scheduler_cfg(int max_batch = 1, int max_context = 2048,
-                                                         int max_chunk = 128,
-                                                         warp_speculative_mode_t spec =
-                                                             WARP_SPECULATIVE_ENABLED,
-                                                         bool enable_prefix_cache = false) {
+[[nodiscard]] SchedulerConfig
+make_dflash2_scheduler_cfg(int max_batch = 1, int max_context = 2048, int max_chunk = 128,
+                           warp_speculative_mode_t spec = WARP_SPECULATIVE_ENABLED,
+                           bool enable_prefix_cache = false) {
     SchedulerConfig cfg{};
     cfg.max_batch = max_batch;
     cfg.max_context_tokens = max_context;
@@ -299,8 +298,7 @@ void fill_slot_rings_det(DFlash2Drafter& drafter, size_t num_slots, uint32_t sal
                               static_cast<size_t>(cfg.head_dim);
     for (size_t s = 0U; s < num_slots; ++s) {
         for (uint32_t l = 0U; l < cfg.num_layers; ++l) {
-            const uint32_t layer_salt =
-                salt ^ (static_cast<uint32_t>(s) * 131U) ^ (l * 17U);
+            const uint32_t layer_salt = salt ^ (static_cast<uint32_t>(s) * 131U) ^ (l * 17U);
             fill_det_bf16(w->layer_ring_k(l, s), ring_elems, layer_salt + 1U, 0.10F, stream);
             fill_det_bf16(w->layer_ring_v(l, s), ring_elems, layer_salt + 2U, 0.10F, stream);
         }
@@ -1233,12 +1231,12 @@ TEST(DFlash2E2eGpuTest, PrefixCacheCoherenceAndStaleTapRedControl) {
     }
     prefix.resize(static_cast<size_t>(hit_cells));
 
-    const std::vector<int32_t> other_suffix = llg.encode(
-        "First, summarize the virtual addressing advantage in one concise sentence."
-        "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
-    const std::vector<int32_t> target_suffix = llg.encode(
-        "Now list three concrete engineering benefits described in the passage above."
-        "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
+    const std::vector<int32_t> other_suffix =
+        llg.encode("First, summarize the virtual addressing advantage in one concise sentence."
+                   "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
+    const std::vector<int32_t> target_suffix =
+        llg.encode("Now list three concrete engineering benefits described in the passage above."
+                   "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
     ASSERT_FALSE(other_suffix.empty());
     ASSERT_FALSE(target_suffix.empty());
     ASSERT_NE(other_suffix[0], target_suffix[0]);
@@ -1283,9 +1281,9 @@ TEST(DFlash2E2eGpuTest, PrefixCacheCoherenceAndStaleTapRedControl) {
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
 
     uint16_t check_nan = 0U;
-    ASSERT_EQ(cudaMemcpy(&check_nan, w->layer_ring_k(0U, 0U), sizeof(uint16_t),
-                         cudaMemcpyDeviceToHost),
-              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(&check_nan, w->layer_ring_k(0U, 0U), sizeof(uint16_t), cudaMemcpyDeviceToHost),
+        cudaSuccess);
     ASSERT_EQ(check_nan, kNanBf16Bits);
 
     // 5. Run prefix + target_suffix with DFlash 2 ON -> must hit prefix cache, stay finite, and
@@ -1311,9 +1309,9 @@ TEST(DFlash2E2eGpuTest, PrefixCacheCoherenceAndStaleTapRedControl) {
         EXPECT_TRUE(std::isfinite(c));
     }
     uint16_t after_nan = 0U;
-    ASSERT_EQ(cudaMemcpy(&after_nan, w->layer_ring_k(0U, 0U), sizeof(uint16_t),
-                         cudaMemcpyDeviceToHost),
-              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(&after_nan, w->layer_ring_k(0U, 0U), sizeof(uint16_t), cudaMemcpyDeviceToHost),
+        cudaSuccess);
     EXPECT_EQ(after_nan, kNanBf16Bits);
 }
 
@@ -1439,9 +1437,9 @@ TEST(DFlash2E2eGpuTest, MultimodalImagePadParity) {
         make_rgb8_media_span(rgb, img_offset, kImgTokens, kImgH, kImgW);
     auto grid_res = make_qwen4_image_grid(span_check, 16, 2);
     ASSERT_TRUE(grid_res.ok()) << grid_res.error;
-    auto delta_res = compute_qwen4_mrope_delta(static_cast<int32_t>(prompt_mm.size()),
-                                               std::span<const Qwen4ImageGrid>(&(*grid_res.value),
-                                                                               1U));
+    auto delta_res =
+        compute_qwen4_mrope_delta(static_cast<int32_t>(prompt_mm.size()),
+                                  std::span<const Qwen4ImageGrid>(&(*grid_res.value), 1U));
     ASSERT_TRUE(delta_res.ok()) << delta_res.error;
     ASSERT_NE(*delta_res.value, 0);
 
@@ -1543,10 +1541,10 @@ TEST(DFlash2E2eGpuTest, StochasticSparseTopKAndLlguidanceZeroLeak) {
         R"("count":{"type":"integer","minimum":0,"maximum":999})"
         R"(},"required":["name","count"],"additionalProperties":false})";
 
-    const std::vector<int32_t> json_prompt = llg.encode(
-        "\xFF<|im_start|>user\n"
-        "Return a JSON object with fields name set to \"warp\" and count set to 42."
-        "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
+    const std::vector<int32_t> json_prompt =
+        llg.encode("\xFF<|im_start|>user\n"
+                   "Return a JSON object with fields name set to \"warp\" and count set to 42."
+                   "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
 
     for (const float temp : {0.0F, 0.8F}) {
         const char* label = (temp == 0.0F) ? "llg-json-T0" : "llg-json-T08";
@@ -1661,8 +1659,8 @@ TEST(DFlash2E2eGpuTest, NegativeRedControlsAndReconfigureParkZeroLeak) {
         .commit_src_row = 0,
         .commit_pos0 = 12,
     };
-    EXPECT_EQ(bundle.drafter->run_commit_and_draft_step(
-                  std::span<const Dflash2GpuSlotMeta>{}, 0.0F, 0ULL, false, stream),
+    EXPECT_EQ(bundle.drafter->run_commit_and_draft_step(std::span<const Dflash2GpuSlotMeta>{}, 0.0F,
+                                                        0ULL, false, stream),
               WARP_ERR_INVALID_ARG);
     const std::array<Dflash2GpuSlotMeta, 2U> over_batch{valid_meta, valid_meta};
     EXPECT_EQ(bundle.drafter->run_commit_and_draft_step(over_batch, 0.0F, 0ULL, false, stream),
@@ -1772,10 +1770,10 @@ TEST(DFlash2E2eGpuTest, NegativeRedControlsAndReconfigureParkZeroLeak) {
     }
 
     // 5. Capture DFlash 2 OFF greedy baselines for max_tokens = 5 (granted_k < 7) and 32.
-    const std::vector<int32_t> prompt = llg.encode(
-        "\xFF<|im_start|>user\n"
-        "List the first five prime numbers and briefly explain what a prime number is."
-        "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
+    const std::vector<int32_t> prompt =
+        llg.encode("\xFF<|im_start|>user\n"
+                   "List the first five prime numbers and briefly explain what a prime number is."
+                   "\xFF<|im_end|>\n\xFF<|im_start|>assistant\n\xFF<think>\n\n\xFF</think>\n\n");
 
     const std::vector<StepEvent> ev_off_5 =
         run_single_req(*bundle.facade, make_greedy_req(201ULL, prompt, 5));
