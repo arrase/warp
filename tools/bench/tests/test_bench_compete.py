@@ -45,7 +45,7 @@ from warp_bench.bench_compete import (
 )
 from warp_bench.bench_serve import compute_decode_mbu_pct
 from warp_bench.nvml_helper import NullNvmlBackend, NvmlMonitor, NvmlSnapshot, wait_for_clean_vram
-from warp_bench.sse_client import KeepAliveHttpClient
+from warp_bench.sse_client import HttpStatusError, KeepAliveHttpClient
 
 _MOCK_OPENAI_ENGINE_SCRIPT = """#!/usr/bin/env python3
 import http.server
@@ -1621,3 +1621,553 @@ def test_bench_compete_empty_optional_str_and_full_endpoint_url_normalization() 
             await classify_srv.stop()
 
     assert asyncio.run(run_split_full_urls()) == (2, 2, 2)
+
+
+def test_qwen4_35b_footprint_matches_bench_serve_and_infer_family() -> None:
+    spec = MODEL_FOOTPRINT_SPECS["qwen4_35b"]
+    assert spec.active_weight_bytes_per_token == 2_912_043_008
+    assert spec.global_kv_bytes_per_token == 10_880
+    assert spec.indexer_k_bytes_per_token == 640
+    assert spec.indexer_k_window == 2048
+
+    # Short context (<= 2048): reads all tokens for QSA KV + Indexer K.
+    assert spec.kv_bytes_per_seq(512) == 512 * 10_880 + 512 * 640
+    # Deep context (> 2048): QSA KV read is capped at 2048 selected tokens, Indexer K scans full context.
+    assert spec.kv_bytes_per_seq(32_768) == 2048 * 10_880 + 32_768 * 640
+    # Stored KV footprint retains both QSA KV and Indexer K for all context tokens.
+    assert spec.kv_storage_bytes_per_seq(32_768) == 32_768 * (10_880 + 640)
+
+    assert infer_model_family("qwen4:35b-a3b") == "qwen4_35b"
+    assert infer_model_family("qwen4-dflash2-custom") == "qwen4_35b"
+
+
+def test_scenario_2_qwen4_35b_dflash2_vs_basalt(tmp_path: Path) -> None:
+    # Plan resolution uses scenario_2_moe_qwen4_35b when model_family or target model is qwen4/35b.
+    qwen_target = EngineTarget(name="warp_dflash2_on", model="qwen4:35b-a3b", url="http://127.0.0.1:8080")
+    plan_inferred = resolve_scenario_plan(CompeteConfig(engines=(qwen_target,), scenario="2"))
+    assert plan_inferred.scenario_id == "scenario_2_moe_qwen4_35b"
+    assert plan_inferred.default_model_family == "qwen4_35b"
+
+    opaque = EngineTarget(name="opaque", model="local-model", url="http://127.0.0.1:8080")
+    plan_explicit = resolve_scenario_plan(CompeteConfig(engines=(opaque,), scenario="2", model_family="qwen4_35b"))
+    assert plan_explicit.scenario_id == "scenario_2_moe_qwen4_35b"
+
+    script = _write_mock_spec_moe_script(tmp_path)
+    port_warp_on = _pick_free_port()
+    port_warp_off = _pick_free_port()
+    port_basalt = _pick_free_port()
+    cfg_path = tmp_path / "scenario2_qwen4.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "scenario": "2",
+                "baseline_engine": "basalt",
+                "prefill_lens": [64],
+                "decode_tokens": 6,
+                "batches": [1, 2],
+                "engines": [
+                    {
+                        "name": "warp_dflash2_on",
+                        "model": "qwen4:35b-a3b",
+                        "url": f"http://127.0.0.1:{port_warp_on}",
+                        "cmd": [
+                            sys.executable,
+                            str(script),
+                            str(port_warp_on),
+                            "1.5",
+                            "20",
+                            str(tmp_path / "w_on.jsonl"),
+                        ],
+                        "version_cmd": [sys.executable, "-c", "print('warp 1.0.0')"],
+                        "quant_label": "NVFP4+DFlash2",
+                        "scrape_warp_metrics": True,
+                    },
+                    {
+                        "name": "warp_dflash2_off",
+                        "model": "qwen4:35b-a3b",
+                        "url": f"http://127.0.0.1:{port_warp_off}",
+                        "cmd": [
+                            sys.executable,
+                            str(script),
+                            str(port_warp_off),
+                            "3.5",
+                            "0",
+                            str(tmp_path / "w_off.jsonl"),
+                        ],
+                        "version_cmd": [sys.executable, "-c", "print('warp 1.0.0')"],
+                        "quant_label": "NVFP4",
+                        "scrape_warp_metrics": True,
+                    },
+                    {
+                        "name": "basalt",
+                        "model": "qwen4:35b-a3b",
+                        "url": f"http://127.0.0.1:{port_basalt}",
+                        "cmd": [
+                            sys.executable,
+                            str(script),
+                            str(port_basalt),
+                            "4.5",
+                            "10",
+                            str(tmp_path / "basalt.jsonl"),
+                        ],
+                        "version_cmd": [sys.executable, "-c", "print('basalt 0.9.0')"],
+                        "quant_label": "Q4_0+DFlash2",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "s2_qwen4_out"
+    md_out = tmp_path / "s2_qwen4.md"
+    rc = bench_compete.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--warmup",
+            "0",
+            "--passes",
+            "1",
+            "--gddr7-bw-gbs",
+            "422.8",
+            "--no-nvml",
+            "--no-probe",
+            "--out-dir",
+            str(out_dir),
+            "--markdown-out",
+            str(md_out),
+            "--strict",
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["scenario"] == "scenario_2_moe_qwen4_35b"
+    assert [e["name"] for e in summary["engines"]] == ["warp_dflash2_on", "warp_dflash2_off", "basalt"]
+    assert all(e["model_family"] == "qwen4_35b" for e in summary["engines"])
+
+    warp_on_code = next(c for c in summary["engines"][0]["cases"] if c["id"] == "tg6_b1_code")
+    assert warp_on_code["mean_accepted_per_step"] == pytest.approx(5.0)
+    assert warp_on_code["drafter_ms_per_step"] == pytest.approx(2.0)
+    assert warp_on_code["moe_gpu_pct"] == pytest.approx(75.0)
+    assert warp_on_code["mbu_pct"] is not None
+
+    md = md_out.read_text(encoding="utf-8")
+    assert "## Competitive Comparison \u2014 Scenario 2 (MoE Qwen4 35B-A3B DFlash 2)" in md
+    assert "### Speedup Ratios (`warp_dflash2_on` vs `basalt`)" in md
+
+
+@dataclass
+class _MockPrefixCacheServer:
+    cold_ttft_s: float = 0.04
+    warm_ttft_s: float = 0.004
+    decode_delay_s: float = 0.002
+    refuse_over_words: int = 0
+    tokens_per_word: float = 1.0
+    max_context_tokens: int = 0
+    refuse_status_code: int = 503
+    refuse_message: str = "capacity exceeded: 128K KV exceeds 16GB VRAM"
+    expose_warp_metrics: bool = False
+    vram_kv_bytes: int = 377_487_360
+    prefix_hits: int = 0
+    prefix_misses: int = 0
+    prefix_hit_tokens: int = 0
+    seen_prefixes: set[str] = field(default_factory=set)
+    prompts_seen: list[str] = field(default_factory=list)
+    _server: asyncio.AbstractServer | None = None
+    port: int = 0
+
+    async def start(self) -> str:
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        self.port = int(self._server.sockets[0].getsockname()[1])
+        return f"http://127.0.0.1:{self.port}"
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _send_bytes(self, writer: asyncio.StreamWriter, status: int, ctype: str, body: bytes) -> None:
+        head = (
+            f"HTTP/1.1 {status} OK\r\n"
+            f"Content-Type: {ctype}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+    async def _handle_chat(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
+        content = str(payload["messages"][0]["content"])
+        self.prompts_seen.append(content)
+        words = content.split()
+        word_count = len(words)
+        prompt_tokens = round(word_count * self.tokens_per_word) + 10
+        if self.refuse_over_words > 0 and word_count > self.refuse_over_words:
+            err = json.dumps({"error": {"message": self.refuse_message}}).encode("utf-8")
+            await self._send_bytes(writer, self.refuse_status_code, "application/json", err)
+            return
+        if self.max_context_tokens > 0 and prompt_tokens > self.max_context_tokens:
+            err = json.dumps(
+                {"error": {"message": f"prompt tokens {prompt_tokens} exceed max_context {self.max_context_tokens}"}}
+            ).encode("utf-8")
+            await self._send_bytes(writer, 400, "application/json", err)
+            return
+
+        prefix_key = " ".join(words[: max(1, min(64, word_count - 16))])
+        is_hit = prefix_key in self.seen_prefixes
+        self.seen_prefixes.add(prefix_key)
+        if is_hit:
+            self.prefix_hits += 1
+            self.prefix_hit_tokens += max(0, word_count - 32)
+            await asyncio.sleep(self.warm_ttft_s)
+        else:
+            self.prefix_misses += 1
+            await asyncio.sleep(self.cold_ttft_s)
+
+        max_tokens = int(payload.get("max_tokens", 4))
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head)
+        await writer.drain()
+
+        async def write_chunk(raw: bytes) -> None:
+            writer.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+            await writer.drain()
+
+        await write_chunk(b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n')
+        for idx in range(max_tokens):
+            if idx > 0:
+                await asyncio.sleep(self.decode_delay_s)
+            frame = {"choices": [{"index": 0, "delta": {"content": f"w{idx} "}}]}
+            await write_chunk(f"data: {json.dumps(frame, separators=(',', ':'))}\n\n".encode())
+        await write_chunk(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n')
+        usage = {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": max_tokens,
+                "prompt_tokens_details": {"cached_tokens": max(0, word_count - 32) if is_hit else 0},
+            },
+        }
+        await write_chunk(f"data: {json.dumps(usage, separators=(',', ':'))}\n\n".encode())
+        await write_chunk(b"data: [DONE]\n\n")
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                req_line = await reader.readline()
+                if not req_line:
+                    break
+                method, path, _ = req_line.decode("latin-1").strip().split(" ", 2)
+                content_len = 0
+                while True:
+                    h_line = await reader.readline()
+                    if not h_line or h_line in (b"\r\n", b"\n"):
+                        break
+                    k, v = h_line.decode("latin-1").split(":", 1)
+                    if k.strip().lower() == "content-length":
+                        content_len = int(v.strip())
+                body = await reader.readexactly(content_len) if content_len > 0 else b""
+                if method == "GET" and path == "/health":
+                    await self._send_bytes(writer, 200, "application/json", b'{"status":"ok","loaded":true}')
+                elif method == "GET" and path == "/metrics" and self.expose_warp_metrics:
+                    prom = "\n".join(
+                        [
+                            f"warp_engine_prefix_cache_hits {self.prefix_hits}",
+                            f"warp_engine_prefix_cache_hit_tokens {self.prefix_hit_tokens}",
+                            f"warp_engine_prefix_cache_misses {self.prefix_misses}",
+                            f'warp_model_vram_kv_bytes{{model="qwen4:35b-a3b"}} {self.vram_kv_bytes}',
+                        ]
+                    )
+                    await self._send_bytes(writer, 200, "text/plain", (prom + "\n").encode("utf-8"))
+                elif method == "POST" and path == "/v1/chat/completions":
+                    await self._handle_chat(writer, json.loads(body.decode("utf-8")))
+                else:
+                    await self._send_bytes(writer, 404, "application/json", b'{"error":"not found"}')
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+def test_scenario_3_plan_resolution_and_cold_vs_warm_prompt_construction() -> None:
+    qwen_target = EngineTarget(name="warp", model="qwen4:35b-a3b", url="http://127.0.0.1:8080")
+    p3_qwen = resolve_scenario_plan(CompeteConfig(engines=(qwen_target,), scenario="3"))
+    assert p3_qwen.scenario_id == "scenario_3_long_context_prefix_cache"
+    assert p3_qwen.prefill_lens == (32768, 131072)
+    assert p3_qwen.batches == (1,)
+    assert p3_qwen.corpora == ("default",)
+    assert p3_qwen.default_model_family == "qwen4_35b"
+
+    g12_target = EngineTarget(name="warp", model="gemma4:12b-it-qat", url="http://127.0.0.1:8080")
+    p3_12b = resolve_scenario_plan(CompeteConfig(engines=(g12_target,), scenario="3"))
+    assert p3_12b.default_model_family == "gemma4_12b"
+
+    # CLI defaults decode_tokens to 64 for Scenario 3.
+    parsed = build_parser().parse_args(
+        [
+            "--scenario",
+            "3",
+            "--engine",
+            "name=warp,model=qwen4:35b-a3b,url=http://127.0.0.1:8080",
+            "--no-probe",
+            "--no-nvml",
+        ]
+    )
+    built = _build_compete_config_from_args(parsed)
+    assert built.decode_tokens == 64
+
+    # Cold prompts vary leading salt; warm prompts share identical >99% long prefix + unique short suffix.
+    cold_a = bench_compete._make_scenario_3_cold_prompt(32768, nonce=1, word_budget=32700)
+    cold_b = bench_compete._make_scenario_3_cold_prompt(32768, nonce=2, word_budget=32700)
+    assert cold_a[:40] != cold_b[:40]
+
+    shared = bench_compete._make_scenario_3_warm_prefix(32768, word_budget=32700)
+    warm_0 = bench_compete._make_scenario_3_warm_prompt(shared, turn_idx=0)
+    warm_1 = bench_compete._make_scenario_3_warm_prompt(shared, turn_idx=1)
+    assert warm_0.startswith(shared)
+    assert warm_1.startswith(shared)
+    assert warm_0 != warm_1
+    assert len(shared) / len(warm_0) > 0.99
+
+
+def _assert_scenario_3_results(reports: list[dict[str, Any]], md: str, summary: dict[str, Any]) -> None:
+    assert summary["schema_version"] == 1
+    assert summary["scenario"] == "scenario_3_long_context_prefix_cache"
+
+    warp_rep, basalt_rep, short_rep = reports
+    warp_by_id = {c["id"]: c for c in warp_rep["cases"]}
+    basalt_by_id = {c["id"]: c for c in basalt_rep["cases"]}
+    short_by_id = {c["id"]: c for c in short_rep["cases"]}
+
+    # Verify 32K cold + warm cases on Warp and Basalt.
+    w_cold = warp_by_id["pp32768_cold"]
+    w_warm = warp_by_id["pp32768_warm_prefix_hit"]
+    assert w_cold["status"] == "ok"
+    assert w_cold["ttft_p50_ms"] > 0.0
+    assert w_cold["prefill_tok_s_p50"] > 0.0
+    assert w_cold["tok_s_p50"] > 0.0
+    assert w_cold["itl_p50_ms"] > 0.0
+    assert w_cold["kv_vram_mib"] == pytest.approx(360.0)
+    assert w_cold["kv_bytes_estimated"] > 0
+    assert w_cold["warm_ttft_speedup"] is None
+    assert w_cold["prefix_cache_hit_token_rate"] == pytest.approx(0.0)
+
+    assert w_warm["status"] == "ok"
+    assert w_warm["ttft_p50_ms"] < w_cold["ttft_p50_ms"]
+    assert w_warm["warm_ttft_speedup"] > 2.0
+    assert w_warm["prefix_cache_hit_rate"] == pytest.approx(1.0)
+    assert 0.99 < w_warm["prefix_cache_hit_token_rate"] <= 1.0
+    assert w_warm["tok_s_p50"] > 0.0
+
+    b_warm = basalt_by_id["pp32768_warm_prefix_hit"]
+    assert b_warm["status"] == "ok"
+    assert b_warm["warm_ttft_speedup"] > 2.0
+    assert b_warm["prefix_cache_hit_rate"] is None
+    assert b_warm["prefix_cache_hit_token_rate"] is None
+    assert b_warm["kv_vram_mib"] is None
+
+    # Verify graceful refusal on 128K (HTTP 503 -> refused, HTTP 400 -> unsupported) without crash.
+    assert warp_by_id["pp131072_cold"]["status"] == "ok"
+    assert warp_by_id["pp131072_warm_prefix_hit"]["status"] == "ok"
+    assert basalt_by_id["pp131072_cold"]["status"] == "refused"
+    assert basalt_by_id["pp131072_warm_prefix_hit"]["status"] == "refused"
+    assert "HTTP 503" in basalt_by_id["pp131072_cold"]["reason"]
+    assert short_by_id["pp131072_cold"]["status"] == "unsupported"
+    assert "HTTP 400" in short_by_id["pp131072_cold"]["reason"]
+
+    # Verify Scenario 3 Markdown comparison table and headers.
+    assert "## Competitive Comparison \u2014 Scenario 3 (Long Context 32K / 128K & Prefix Cache)" in md
+    assert "### Long Context & Prefix Cache Metrics" in md
+    expected_hdr = (
+        "| Engine | Context | Cold TTFT (ms) | Warm TTFT (ms) | Cache Speedup | "
+        "Deep ITL p50/p95 (ms) | Deep tok/s | VRAM (MiB) | RAM (MiB) |"
+    )
+    assert expected_hdr in md
+    assert "| warp | 32K |" in md
+    assert "| warp | 128K |" in md
+    assert "| basalt | 128K | refused (HTTP 503" in md
+    assert "| short_ctx | 128K | unsupported (HTTP 400" in md
+    assert "### Speedup Ratios (`warp` vs `basalt`)" in md
+
+
+def test_bench_compete_scenario_3_long_context_prefix_cache_and_refusal(tmp_path: Path) -> None:
+    async def scenario() -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+        warp_srv = _MockPrefixCacheServer(
+            cold_ttft_s=0.04,
+            warm_ttft_s=0.004,
+            decode_delay_s=0.002,
+            expose_warp_metrics=True,
+            vram_kv_bytes=377_487_360,
+        )
+        basalt_srv = _MockPrefixCacheServer(
+            cold_ttft_s=0.06,
+            warm_ttft_s=0.01,
+            decode_delay_s=0.003,
+            refuse_over_words=65_536,
+            refuse_status_code=503,
+            refuse_message="capacity exceeded: 128K KV exceeds 16GB VRAM",
+        )
+        unsupported_srv = _MockPrefixCacheServer(
+            cold_ttft_s=0.05,
+            warm_ttft_s=0.01,
+            decode_delay_s=0.003,
+            refuse_over_words=65_536,
+            refuse_status_code=400,
+            refuse_message="context length 131072 exceeds model max 32768",
+        )
+        warp_url = await warp_srv.start()
+        basalt_url = await basalt_srv.start()
+        unsupported_url = await unsupported_srv.start()
+        try:
+            cfg_path = tmp_path / "scenario3.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "scenario": "3",
+                        "baseline_engine": "basalt",
+                        "prefill_lens": [32768, 131072],
+                        "decode_tokens": 4,
+                        "engines": [
+                            {
+                                "name": "warp",
+                                "model": "qwen4:35b-a3b",
+                                "url": warp_url,
+                                "scrape_warp_metrics": True,
+                            },
+                            {
+                                "name": "basalt",
+                                "model": "qwen4:35b-a3b",
+                                "url": basalt_url,
+                            },
+                            {
+                                "name": "short_ctx",
+                                "model": "qwen4:35b-a3b",
+                                "url": unsupported_url,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = tmp_path / "s3_out"
+            md_out = tmp_path / "s3.md"
+            parsed = build_parser().parse_args(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--warmup",
+                    "0",
+                    "--passes",
+                    "2",
+                    "--gddr7-bw-gbs",
+                    "422.8",
+                    "--no-nvml",
+                    "--no-probe",
+                    "--out-dir",
+                    str(out_dir),
+                    "--markdown-out",
+                    str(md_out),
+                ]
+            )
+            reports, md = await run_compete_async(_build_compete_config_from_args(parsed))
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            return reports, md, summary
+        finally:
+            await warp_srv.stop()
+            await basalt_srv.stop()
+            await unsupported_srv.stop()
+
+    reports, md, summary = asyncio.run(scenario())
+    _assert_scenario_3_results(reports, md, summary)
+
+
+def test_bench_compete_scenario_3_http_500_oom_refusal_vs_unrelated_error() -> None:
+    async def run_engine(status_code: int, message: str) -> list[dict[str, Any]]:
+        srv = _MockPrefixCacheServer(
+            cold_ttft_s=0.01,
+            warm_ttft_s=0.002,
+            decode_delay_s=0.001,
+            refuse_over_words=100,
+            refuse_status_code=status_code,
+            refuse_message=message,
+        )
+        url = await srv.start()
+        try:
+            cfg = CompeteConfig(
+                engines=(EngineTarget(name="oom_eng", model="qwen4:35b-a3b", url=url),),
+                scenario="3",
+                prefill_lens=(256,),
+                decode_tokens=4,
+                warmup=0,
+                passes=1,
+                no_nvml=True,
+            )
+            reports, _ = await run_compete_async(cfg)
+            return reports
+        finally:
+            await srv.stop()
+
+    # 1. HTTP 500 with OOM / capacity hint classifies cleanly as "refused".
+    oom_reports = asyncio.run(run_engine(500, "CUDA out of memory allocating 128K KV cache"))
+    oom_cases = {c["id"]: c for c in oom_reports[0]["cases"]}
+    assert oom_cases["pp256_cold"]["status"] == "refused"
+    assert oom_cases["pp256_warm_prefix_hit"]["status"] == "refused"
+    assert oom_cases["pp256_cold"]["prefix_cache_hit_token_rate"] is None
+    assert "HTTP 500" in oom_cases["pp256_cold"]["reason"]
+
+    # 2. Unrelated HTTP 500 without capacity hint propagates HttpStatusError loudly.
+    coro = run_engine(500, "internal null pointer dereference in JSON encoder")
+    with pytest.raises(HttpStatusError, match="HTTP 500"):
+        asyncio.run(coro)
+
+
+def test_bench_compete_scenario_3_128k_tiktoken_never_overshoots_max_context() -> None:
+    async def run_128k_tiktoken() -> tuple[list[dict[str, Any]], _MockPrefixCacheServer]:
+        srv = _MockPrefixCacheServer(
+            cold_ttft_s=0.005,
+            warm_ttft_s=0.001,
+            decode_delay_s=0.001,
+            tokens_per_word=1.25,
+            max_context_tokens=147_456,
+            expose_warp_metrics=True,
+        )
+        url = await srv.start()
+        try:
+            cfg = CompeteConfig(
+                engines=(
+                    EngineTarget(
+                        name="warp_qwen4",
+                        model="qwen4:35b-a3b",
+                        url=url,
+                        scrape_warp_metrics=True,
+                    ),
+                ),
+                scenario="3",
+                prefill_lens=(131_072,),
+                decode_tokens=4,
+                warmup=1,
+                passes=1,
+                no_nvml=True,
+            )
+            reports, _ = await run_compete_async(cfg)
+            return reports, srv
+        finally:
+            await srv.stop()
+
+    reports, srv = asyncio.run(run_128k_tiktoken())
+    cases = {c["id"]: c for c in reports[0]["cases"]}
+    cold = cases["pp131072_cold"]
+    warm = cases["pp131072_warm_prefix_hit"]
+    assert cold["status"] == "ok"
+    assert warm["status"] == "ok"
+    assert 130_000 <= cold["prompt_tokens_observed"] <= 132_000
+    assert 130_000 <= warm["prompt_tokens_observed"] <= 132_000
+    assert all(round(len(p.split()) * 1.25) + 10 <= 147_456 for p in srv.prompts_seen)

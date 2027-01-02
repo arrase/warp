@@ -11,11 +11,17 @@ namespace warp::speculative {
 inline constexpr int kMaxSpecDraftTokens = 7;
 inline constexpr int kMaxSpecVerifyTokens = kMaxSpecDraftTokens + 1;
 inline constexpr int kMaxSpecBatchRows = 16;
+inline constexpr int kMaxSpecSparseTopK = 16;
 
 enum class DraftSource : uint8_t {
     None = 0U,
     Suffix = 1U,
     Neural = 2U,
+};
+
+enum class DraftCostModel : uint8_t {
+    AutoregressiveLinear = 0U,
+    FixedBlock = 1U,
 };
 
 struct DraftProposal {
@@ -50,7 +56,14 @@ class SpeculativeDrafter {
     [[nodiscard]] virtual int max_draft_tokens() const noexcept = 0;
     [[nodiscard]] virtual bool is_ready() const noexcept = 0;
     [[nodiscard]] virtual bool provides_draft_distributions() const noexcept { return false; }
+    [[nodiscard]] virtual bool provides_sparse_topk_distributions() const noexcept { return false; }
+    [[nodiscard]] virtual DraftCostModel cost_model() const noexcept {
+        return DraftCostModel::AutoregressiveLinear;
+    }
+    [[nodiscard]] virtual bool requires_target_x_norm() const noexcept { return true; }
+    [[nodiscard]] virtual bool uses_layer_taps() const noexcept { return false; }
     [[nodiscard]] virtual uint64_t vram_bytes() const noexcept = 0;
+    [[nodiscard]] virtual uint64_t pinned_bytes() const noexcept { return 0ULL; }
     [[nodiscard]] virtual warp_status_t set_enabled(bool enabled) noexcept = 0;
     virtual void invalidate_graphs() noexcept {
         // Default no-op for drafters that do not capture CUDA graphs.

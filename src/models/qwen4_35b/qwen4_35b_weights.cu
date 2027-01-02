@@ -931,7 +931,7 @@ Result<std::unique_ptr<Qwen4_35bWeights>> Qwen4_35bWeights::load(const Qwen4_35b
     out->meta_.gdn_cfg = cfg.to_gdn_config();
     out->meta_.qsa_cfg = cfg.to_qsa_config(*kv_codec_res.value);
     out->meta_.hc_cfg = cfg.to_hc_config();
-    out->meta_.hc_cfg.small_m_max_tokens = qsa::kQsaMaxSpecWindow;
+    out->meta_.hc_cfg.small_m_max_tokens = static_cast<uint32_t>(kernels::kMoeMaxColdTokens);
     out->meta_.ple_cfg = cfg.to_ple_config();
     out->meta_.layer_tap_cfg = hc::LayerTapConfig{
         .tap_layers = {20U, 24U, 28U, 32U, 36U, 0U, 0U, 0U},

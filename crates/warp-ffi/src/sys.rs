@@ -513,10 +513,12 @@ pub struct warp_feasibility_t {
     pub reserved_ple: u32,
     pub host_ple_bytes: u64,
     pub vram_gdn_slot_bytes: u64,
+    pub pinned_drafter_bytes: u64,
+    pub vram_drafter_slot_bytes: u64,
 }
 
 const _: () =
-    assert!(size_of::<warp_feasibility_t>() == 216 && align_of::<warp_feasibility_t>() == 8);
+    assert!(size_of::<warp_feasibility_t>() == 232 && align_of::<warp_feasibility_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -626,7 +628,7 @@ impl Default for warp_model_load_result_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_model_load_result_t>() == 336 && align_of::<warp_model_load_result_t>() == 8
+    size_of::<warp_model_load_result_t>() == 352 && align_of::<warp_model_load_result_t>() == 8
 );
 
 #[repr(C)]
@@ -1108,6 +1110,8 @@ pub struct warp_feasibility_model_spec_t {
     pub ple_iouring_ram_bytes: u64,
     pub qsa_indexer_head_dim: u32,
     pub qsa_indexer_compress_ratio: u32,
+    pub pinned_drafter_bytes: u64,
+    pub vram_drafter_slot_bytes: u64,
 }
 
 impl Default for warp_feasibility_model_spec_t {
@@ -1120,7 +1124,7 @@ impl Default for warp_feasibility_model_spec_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_feasibility_model_spec_t>() == 224
+    size_of::<warp_feasibility_model_spec_t>() == 240
         && align_of::<warp_feasibility_model_spec_t>() == 8
 );
 

@@ -76,6 +76,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_dflash2_format
+  SOURCES test_dflash2_format.cpp
+  LIBS warp_format nlohmann_json::nlohmann_json
+)
+
+warp_add_cpu_test(
   NAME test_golden
   SOURCES test_golden.cpp
   LIBS warp_golden nlohmann_json::nlohmann_json
@@ -239,6 +245,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_dflash2_host
+  SOURCES test_dflash2_host.cpp
+  LIBS warp_speculative_dflash2_host nlohmann_json::nlohmann_json Threads::Threads
+)
+
+warp_add_cpu_test(
   NAME test_prefix_cache
   SOURCES test_prefix_cache.cpp
   LIBS warp_scheduler_core
@@ -383,12 +395,14 @@ add_custom_target(warp_tsan_tests
     test_warp_format
     test_warp_convert
     test_warp_verify
+    test_dflash2_format
     test_vmm_moe_arena
     test_vmm_scratch_arena
     test_green_ctx_host
     test_moe_planner
     test_expert_pool
     test_speculative_core
+    test_dflash2_host
     test_prefix_cache
     test_scheduler_core
     test_qwen4_35b_host

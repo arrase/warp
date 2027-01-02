@@ -83,6 +83,7 @@ target_link_libraries(warp_core
     warp_qwen_vit
     warp_pipe_b_embgemma2
     warp_speculative_mtp
+    warp_speculative_dflash2
     warp_speculative_core
     warp_pipeline_a_runtime
     warp_pipeline_b_runtime
@@ -122,6 +123,8 @@ archive=$<TARGET_FILE:warp_qwen_vit>\n\
 archive=$<TARGET_FILE:warp_usm_conformer>\n\
 archive=$<TARGET_FILE:warp_model_pplx_decider>\n\
 archive=$<TARGET_FILE:warp_speculative_mtp>\n\
+archive=$<TARGET_FILE:warp_speculative_dflash2>\n\
+cpu_only_archive=$<TARGET_FILE:warp_speculative_dflash2_host>\n\
 archive=$<TARGET_FILE:warp_pipeline_a_runtime>\n\
 archive=$<TARGET_FILE:warp_pipeline_b_runtime>\n\
 archive=$<TARGET_FILE:warp_scheduler>\n\
@@ -183,6 +186,8 @@ add_custom_target(warp_core_archives
     warp_usm_conformer
     warp_model_pplx_decider
     warp_speculative_mtp
+    warp_speculative_dflash2
+    warp_speculative_dflash2_host
     warp_pipeline_a_runtime
     warp_pipeline_b_runtime
     warp_scheduler

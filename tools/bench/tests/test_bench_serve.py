@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -76,6 +76,12 @@ from warp_bench.bench_serve import (
     terminate_process,
     wait_for_health,
 )
+from warp_bench.bench_suite import (
+    WARP_FILE_HEADER_STRUCT,
+    WARP_MAGIC,
+    WARP_SECTION_ENTRY_STRUCT,
+    WARP_VERSION,
+)
 from warp_bench.nvml_helper import (
     _NVML_ERROR_INSUFFICIENT_SIZE,
     _NVML_MEMORY_V2_VERSION,
@@ -126,6 +132,9 @@ class _MockSseServer:
     initial_empty_role: bool = True
     emit_reasoning: bool = False
     emit_tool_calls: bool = False
+    leak_raw_xml_in_tools: bool = False
+    tools_finish_reason_override: str | None = None
+    tools_suppress_tool_calls: bool = False
     split_chunk_mid_line: bool = False
     pinned_ram_bytes: int = 1984 * 1024 * 1024
     vram_weights_bytes: int = 7_169_384_293
@@ -260,7 +269,13 @@ class _MockSseServer:
             events.append(b'data: {"id":"req-1","choices":[{"index":0,"delta":{"reasoning_content":"step"}}]}\n\n')
             emitted += 2
 
-        if has_tools:
+        if has_tools and not self.tools_suppress_tool_calls:
+            if self.leak_raw_xml_in_tools:
+                events.append(
+                    b'data: {"id":"req-1","choices":[{"index":0,'
+                    b'"delta":{"content":"<tool_call><function=search_flights>"}}]}\n\n'
+                )
+                emitted += 1
             events.append(
                 b'data: {"id":"req-1","choices":[{"index":0,"delta":{"tool_calls":'
                 b'[{"index":0,"id":"call_0","type":"function","function":{"name":"search_flights","arguments":""}}]}}]}\n\n'
@@ -281,7 +296,7 @@ class _MockSseServer:
                 }
                 events.append(f"data: {json.dumps(frame, separators=(',', ':'))}\n\n".encode())
                 emitted += 1
-            finish_reason = "tool_calls"
+            finish_reason = self.tools_finish_reason_override or "tool_calls"
         else:
             count = max(1, max_tokens - emitted)
             for idx in range(count):
@@ -1205,6 +1220,69 @@ def test_cold_prompt_budget_and_warmup_self_calibration() -> None:
     assert call_idx == 2
     final_prompt = make_cold_prompt(512, nonce=99, word_budget=calibrated)
     assert len(final_prompt.split()) + 10 == 511  # Adjusted by -1 after +1 re-check overshoot.
+
+
+def test_calibrate_cold_word_budget_tiktoken_128k_never_exceeds_max_context() -> None:
+    target_tokens = 131_072
+    max_context = 147_456
+    tok_per_word = 1.25
+    template_overhead = 16
+
+    def tokenize_len(prompt: str) -> int:
+        return round(len(prompt.split()) * tok_per_word) + template_overhead
+
+    # Consecutive nonces (even and odd) must visit all 64 vocabulary words uniformly so
+    # tokens/word does not drift between probe and measured passes on BPE tokenizers.
+    for test_nonce in (1, 2, 9, 10):
+        sample_words = make_cold_prompt(1024, nonce=test_nonce, word_budget=64).split()[5:69]
+        assert len({w.rstrip(".") for w in sample_words}) == 64
+
+    for warmup in (1, 0):
+        observed_prompts: list[int] = []
+
+        async def fake_tiktoken_send(prompt: str, *, _obs: list[int] = observed_prompts) -> StreamMetrics:
+            prompt_toks = tokenize_len(prompt)
+            assert prompt_toks <= max_context, f"calibration probe overshot max_context: {prompt_toks} > {max_context}"
+            _obs.append(prompt_toks)
+            return StreamMetrics(
+                ttft_ms=1.0,
+                e2e_ms=1.0,
+                itl_ms_list=[],
+                prompt_tokens=prompt_toks,
+                completion_tokens=1,
+                cached_tokens=0,
+                reasoning_tokens=0,
+                emitted_deltas=1,
+                finish_reason="stop",
+                content_text="x",
+                tool_calls_count=0,
+                status_code=200,
+            )
+
+        nonce = 1
+
+        def next_nonce() -> int:
+            nonlocal nonce
+            val = nonce
+            nonce += 1
+            return val
+
+        calibrated = asyncio.run(
+            calibrate_cold_word_budget(
+                fake_tiktoken_send,
+                target_tokens=target_tokens,
+                warmup=warmup,
+                next_nonce=next_nonce,
+            )
+        )
+        assert observed_prompts
+        assert max(observed_prompts) <= max_context
+        final_tokens = tokenize_len(make_cold_prompt(target_tokens, nonce=99, word_budget=calibrated))
+        assert final_tokens <= max_context
+        if warmup == 1:
+            assert abs(final_tokens - target_tokens) <= 4
+        else:
+            assert target_tokens * 0.95 <= final_tokens <= target_tokens
 
 
 def test_batch_decode_tok_s_and_itl_remove_prefill_stagger_bias() -> None:
@@ -4153,7 +4231,8 @@ def test_bench_serve_qwen4_all_l3_cases_and_gdn_metrics(monkeypatch: pytest.Monk
 
 
 def test_bench_serve_qwen4_overhead_gate_and_fallback_mbu() -> None:
-    # 1. Overhead gate enforces L3_DECODE_OVERHEAD_LIMIT_PCT (< 2.0%) on l3_qwen4_tg_b1_tok_s.
+    # 1. Overhead gate enforces L3_DECODE_OVERHEAD_LIMIT_PCT (< 2.0%) on l3_qwen4_tg_b1_tok_s
+    #    and l3_qwen4_tg_b1_dflash2_tok_s (aliased to l2_tg256_b1_code_dflash2_tok_s).
     l2_doc = {
         "cases": [
             {
@@ -4162,6 +4241,13 @@ def test_bench_serve_qwen4_overhead_gate_and_fallback_mbu() -> None:
                 "unit": "tok/s",
                 "direction": "higher_is_better",
                 "p50": 100.0,
+            },
+            {
+                "id": "l2_tg256_b1_code_dflash2_tok_s",
+                "metric": "decode_throughput",
+                "unit": "tok/s",
+                "direction": "higher_is_better",
+                "p50": 260.0,
             },
             {
                 "id": "l2_pp4096_cached_ttft_ms",
@@ -4182,6 +4268,13 @@ def test_bench_serve_qwen4_overhead_gate_and_fallback_mbu() -> None:
                 "p50": 98.5,
             },
             {
+                "id": "l3_qwen4_tg_b1_dflash2_tok_s",
+                "metric": "decode_throughput",
+                "unit": "tok/s",
+                "direction": "higher_is_better",
+                "p50": 256.0,
+            },
+            {
                 "id": "l3_qwen4_prefix_cached_ttft_ms",
                 "metric": "ttft_cached",
                 "unit": "ms",
@@ -4193,6 +4286,7 @@ def test_bench_serve_qwen4_overhead_gate_and_fallback_mbu() -> None:
     ok_md, ok_violations = render_l3_vs_l2_overhead(l2_doc, good_l3)
     assert not ok_violations
     assert "l3_qwen4_tg_b1_tok_s" in ok_md
+    assert "l3_qwen4_tg_b1_dflash2_tok_s" in ok_md
     assert "| PASS |" in ok_md
 
     bad_l3 = {
@@ -4204,11 +4298,19 @@ def test_bench_serve_qwen4_overhead_gate_and_fallback_mbu() -> None:
                 "direction": "higher_is_better",
                 "p50": 97.5,
             },
+            {
+                "id": "l3_qwen4_tg_b1_dflash2_tok_s",
+                "metric": "decode_throughput",
+                "unit": "tok/s",
+                "direction": "higher_is_better",
+                "p50": 250.0,
+            },
         ]
     }
     bad_md, bad_violations = render_l3_vs_l2_overhead(l2_doc, bad_l3)
-    assert len(bad_violations) == 1
-    assert "l3_qwen4_tg_b1_tok_s" in bad_violations[0]
+    assert len(bad_violations) == 2
+    assert any("l3_qwen4_tg_b1_tok_s" in v for v in bad_violations)
+    assert any("l3_qwen4_tg_b1_dflash2_tok_s" in v for v in bad_violations)
     assert "| FAIL |" in bad_md
 
     # 2. Fallback MBU uses QWEN4_35B_ACTIVE_WEIGHT_BYTES and QSA indexer_budget=2048 + compressed indexer K.
@@ -4338,3 +4440,409 @@ def test_bench_serve_qwen4_coexist_65k_vit_diagnostic_checks(monkeypatch: pytest
     )
     with pytest.raises(RuntimeError, match="zero Pipeline A preemption yields"):
         run_coexist(no_yield_server)
+
+
+def test_bench_serve_qwen4_dflash2_case_selection_and_flags(tmp_path: Path) -> None:
+    qwen_file = tmp_path / "qwen4.warp"
+    warp_bin = tmp_path / "warp"
+    parsed = bench_serve.build_parser().parse_args(
+        [
+            "--url",
+            "http://127.0.0.1:8080",
+            "--model",
+            QWEN4_35B_MODEL_ID,
+            "--include-dflash2",
+        ]
+    )
+    assert parsed.include_dflash2 is True
+
+    # Phase 22 default remains unchanged when include_dflash2 is False.
+    assert default_l3_cases(QWEN4_35B_MODEL_ID, include_vision=False) == (
+        "ttft",
+        "tg_b1",
+        "prefix_cached",
+        "tools_xml_sse",
+    )
+    assert default_l3_cases(QWEN4_35B_MODEL_ID, include_vision=False, include_dflash2=True) == (
+        "ttft",
+        "tg_b1",
+        "prefix_cached",
+        "tools_xml_sse",
+        "tg_b1_dflash2",
+        "tools_xml_sse_dflash2",
+    )
+    assert default_l3_cases(
+        QWEN4_35B_MODEL_ID,
+        has_extra_models=True,
+        include_vision=True,
+        include_dflash2=True,
+    ) == (
+        "ttft",
+        "tg_b1",
+        "prefix_cached",
+        "tools_xml_sse",
+        "tg_b1_dflash2",
+        "tools_xml_sse_dflash2",
+        "vision_4096",
+        "coexist_qwen4_65k_vit_embgemma2",
+        "coexist_dflash2_embgemma2",
+    )
+    assert "tg_b1_dflash2" in default_l3_cases(QWEN4_35B_MODEL_ID, speculative="enabled", include_vision=False)
+    assert parse_l3_case_filter("coexist_dflash2_embgemma2,tg_b1_dflash2", model_id=QWEN4_35B_MODEL_ID) == (
+        "tg_b1_dflash2",
+        "coexist_dflash2_embgemma2",
+    )
+    with pytest.raises(ValueError, match="requires --extra-model-path"):
+        _validate_serve_flags(
+            ServeBenchConfig(
+                warp_bin=warp_bin,
+                model_path=qwen_file,
+                cases=("coexist_dflash2_embgemma2",),
+            )
+        )
+
+
+def _write_minimal_warp(
+    path: Path,
+    meta_payload: bytes,
+    *,
+    extra_sections: Sequence[tuple[str, bytes]] = (),
+) -> Path:
+    sections: list[tuple[str, bytes]] = [("meta", meta_payload), *extra_sections]
+    data_offset = 65536
+    entries = bytearray()
+    payloads = bytearray()
+    for name, payload in sections:
+        name_bytes = name.encode("utf-8").ljust(48, b"\x00")[:48]
+        entries.extend(
+            WARP_SECTION_ENTRY_STRUCT.pack(
+                name_bytes,
+                data_offset + len(payloads),
+                len(payload),
+                len(payload),
+                4096,
+                0,
+                b"\x00" * 32,
+                b"\x00" * 16,
+            )
+        )
+        payloads.extend(payload)
+    file_size = data_offset + len(payloads)
+    header = WARP_FILE_HEADER_STRUCT.pack(
+        WARP_MAGIC,
+        WARP_VERSION,
+        1,
+        0,
+        len(sections),
+        0,
+        file_size,
+        b"\x00" * 32,
+        b"\x00" * 56,
+    )
+    padding = b"\x00" * (data_offset - len(header) - len(entries))
+    path.write_bytes(header + bytes(entries) + padding + bytes(payloads))
+    return path
+
+
+async def _run_qwen4_dflash2_mock_suite(
+    *,
+    model_path: Path | None = None,
+    include_dflash2: bool | None = None,
+    server_args: tuple[str, ...] = (),
+    l2_baseline_path: Path | None = None,
+) -> tuple[dict[str, Any], _MockSseServer]:
+    server = _MockSseServer(
+        chunked=True,
+        delay_per_token_s=0.002,
+        embed_delay_s=0.0,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_phase16_metrics=True,
+        spec_draft_per_req=28,
+        spec_accepted_per_req=14,
+        spec_verify_per_req=4,
+        spec_suffix_per_req=1,
+        spec_drafter_us_per_req=2800,
+        moe_gpu_us_per_req=1200,
+        moe_cpu_us_per_req=400,
+        moe_cold_per_req=2,
+        vram_moe_bytes=8 * 1024 * 1024 * 1024,
+        moe_hot_experts=5500,
+        moe_total_experts=10240,
+        expose_vision_metrics=True,
+        model_has_vision=0,
+        expose_pipe_b_metrics=True,
+        pipe_a_preempt_yields_per_embed=2,
+        green_ctx_active=0,
+        expose_gdn_cache_metrics=True,
+        gdn_evacuated_per_req=1,
+        gdn_live=2,
+        gdn_pinned_bytes=131_727_360,
+        vram_gdn_bytes=335_544_320,
+        host_ple_bytes=85_000_000,
+    )
+    url = await server.start()
+    try:
+        config = ServeBenchConfig(
+            url=url,
+            model_path=model_path,
+            model_id=QWEN4_35B_MODEL_ID,
+            coexist_model_id=EMBEDDING_GEMMA2_MODEL_ID,
+            include_dflash2=include_dflash2,
+            server_args=server_args,
+            l2_baseline_path=l2_baseline_path,
+            warmup=0,
+            passes=2,
+            max_tokens=8,
+            no_probe=True,
+            no_nvml=True,
+        )
+        doc, _ = await run_l3_bench_async(config)
+        return doc, server
+    finally:
+        await server.stop()
+
+
+def test_bench_serve_qwen4_dflash2_l3_cases_and_mbu(tmp_path: Path) -> None:
+    qwen4_with_dflash2 = _write_minimal_warp(
+        tmp_path / "qwen4_dflash2.warp",
+        b'{"model_id":"qwen4:35b-a3b"}',
+        extra_sections=[("drafter/dflash2", b"dflash2")],
+    )
+    l2_baseline_file = tmp_path / "l2_qwen4.json"
+    l2_baseline_file.write_text(
+        json.dumps(
+            {
+                "prober_roofline": {"gddr7_bw_gbs": 422.8},
+                "cases": [
+                    {"id": "l2_tg512_b1_tok_s", "p50": 80.0, "mbu_pct": 55.0},
+                    {"id": "l2_tg256_b1_code_tok_s", "p50": 75.0, "mbu_pct": 52.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    doc, server = asyncio.run(
+        _run_qwen4_dflash2_mock_suite(model_path=qwen4_with_dflash2, l2_baseline_path=l2_baseline_file)
+    )
+    assert is_schema_v1(doc)
+    by_id = {c["id"]: c for c in doc["cases"]}
+    assert "l3_qwen4_tg_b1_dflash2_tok_s" in by_id
+    assert "l3_qwen4_tools_xml_sse_dflash2_ms" in by_id
+    assert "l3_coexist_dflash2_embgemma2_ms" in by_id
+
+    # Verify tg_b1 divides tok/s by tau=4.5 when DFlash 2 is active so MBU% reflects physical forward steps.
+    tg_b1 = by_id["l3_qwen4_tg_b1_tok_s"]
+    assert tg_b1["mbu_pct"] == pytest.approx(55.0 * ((tg_b1["p50"] / 4.5) / 80.0))
+
+    tg_df2 = by_id["l3_qwen4_tg_b1_dflash2_tok_s"]
+    assert tg_df2["unit"] == "tok/s"
+    assert tg_df2["direction"] == "higher_is_better"
+    assert tg_df2["p50"] > 0.0
+    assert tg_df2["extras"]["itl_p50_ms"] > 0.0
+    assert tg_df2["extras"]["itl_p95_ms"] >= tg_df2["extras"]["itl_p50_ms"]
+    assert tg_df2["extras"]["spec_mean_accepted"] == pytest.approx(4.5)
+    assert tg_df2["extras"]["tokens_per_verify_step"] == pytest.approx(4.5)
+    assert tg_df2["extras"]["spec_accept_rate"] == pytest.approx(0.5)
+    assert tg_df2["extras"]["drafter_ms_per_step"] == pytest.approx(0.7)
+    assert "speedup_vs_tg_b1" not in tg_df2["extras"]
+    assert tg_df2["extras"]["speedup_vs_l2_off"] == pytest.approx(tg_df2["p50"] / 75.0)
+
+    # Verify tg_b1_dflash2 sent realistic code prompts matching l2_tg256_b1_code_dflash2_tok_s.
+    all_prompts = [str(r["messages"][0]["content"]) for r in server.requests_received]
+    assert any("Engineering task #" in p and "```" in p for p in all_prompts)
+
+    tools_df2 = by_id["l3_qwen4_tools_xml_sse_dflash2_ms"]
+    assert tools_df2["unit"] == "ms"
+    assert tools_df2["extras"]["decode_tok_s_p50"] > 0.0
+    assert tools_df2["extras"]["tool_calls_count"] == 2
+    assert tools_df2["extras"]["spec_mean_accepted"] == pytest.approx(4.5)
+
+    coexist_df2 = by_id["l3_coexist_dflash2_embgemma2_ms"]
+    assert coexist_df2["sla_limit"] == 2.5
+    assert coexist_df2["extras"]["http_503_count"] == 0
+    assert coexist_df2["extras"]["pipe_a_decode_tok_s"] > 0.0
+    assert coexist_df2["extras"]["pipe_a_idle_decode_tok_s"] > 0.0
+    assert coexist_df2["extras"]["decode_retention_pct"] > 0.0
+    assert coexist_df2["extras"]["pipe_a_preempt_yields"] == 4
+    assert coexist_df2["extras"]["spec_mean_accepted"] == pytest.approx(4.5)
+
+
+def test_bench_serve_qwen4_dflash2_auto_detection_and_suppression(tmp_path: Path) -> None:
+    qwen4_with_dflash2 = _write_minimal_warp(
+        tmp_path / "qwen4_dflash2.warp",
+        b'{"model_id":"qwen4:35b-a3b"}',
+        extra_sections=[("drafter/dflash2", b"dflash2")],
+    )
+    qwen4_without_dflash2 = _write_minimal_warp(
+        tmp_path / "qwen4_base.warp",
+        b'{"model_id":"qwen4:35b-a3b"}',
+    )
+
+    # 1. Without --l2-baseline, speedup_vs_l2_off is cleanly omitted; --include-dflash2 enables cases on external URL.
+    explicit_doc, _ = asyncio.run(_run_qwen4_dflash2_mock_suite(model_path=None, include_dflash2=True))
+    explicit_by_id = {c["id"]: c for c in explicit_doc["cases"]}
+    assert "l3_qwen4_tg_b1_dflash2_tok_s" in explicit_by_id
+    assert "speedup_vs_l2_off" not in explicit_by_id["l3_qwen4_tg_b1_dflash2_tok_s"]["extras"]
+
+    # 2. External --url without --model-path and without --include-dflash2 omits DFlash 2 cases.
+    no_path_doc, _ = asyncio.run(_run_qwen4_dflash2_mock_suite(model_path=None, include_dflash2=None))
+    assert "l3_qwen4_tg_b1_dflash2_tok_s" not in {c["id"] for c in no_path_doc["cases"]}
+
+    # 3. .warp without drafter/dflash2 omits DFlash 2 cases.
+    no_section_doc, _ = asyncio.run(_run_qwen4_dflash2_mock_suite(model_path=qwen4_without_dflash2))
+    assert "l3_qwen4_tg_b1_dflash2_tok_s" not in {c["id"] for c in no_section_doc["cases"]}
+
+    # 4. Disabling DFlash 2 via server_args (disabled or suffix_only) suppresses DFlash 2 cases even with section.
+    for args in (("--speculative", "disabled"), ("--speculative", "suffix_only"), ("--speculative=suffix_only",)):
+        disabled_doc, _ = asyncio.run(_run_qwen4_dflash2_mock_suite(model_path=qwen4_with_dflash2, server_args=args))
+        disabled_ids = {c["id"] for c in disabled_doc["cases"]}
+        assert "l3_qwen4_tg_b1_dflash2_tok_s" not in disabled_ids
+        assert "l3_qwen4_tools_xml_sse_dflash2_ms" not in disabled_ids
+        assert "l3_coexist_dflash2_embgemma2_ms" not in disabled_ids
+
+
+def test_bench_serve_qwen4_dflash2_negative_red_controls() -> None:
+    def run_case(server: _MockSseServer, case_name: str) -> dict[str, Any]:
+        async def _run() -> dict[str, Any]:
+            url = await server.start()
+            try:
+                config = ServeBenchConfig(
+                    url=url,
+                    model_id=QWEN4_35B_MODEL_ID,
+                    coexist_model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                    cases=(case_name,),
+                    warmup=0,
+                    passes=1,
+                    max_tokens=6,
+                    no_probe=True,
+                    no_nvml=True,
+                )
+                doc, _ = await run_l3_bench_async(config)
+                return doc
+            finally:
+                await server.stop()
+
+        return asyncio.run(_run())
+
+    # 1. Raw XML <tool_call> leaked into delta.content -> fails loudly.
+    xml_leak_server = _MockSseServer(
+        model_ids=[QWEN4_35B_MODEL_ID],
+        leak_raw_xml_in_tools=True,
+    )
+    with pytest.raises(RuntimeError, match=r"raw XML marker '<tool_call' leaked into SSE delta\.content"):
+        run_case(xml_leak_server, "tools_xml_sse_dflash2")
+
+    # 2. Wrong finish_reason (stop instead of tool_calls) -> fails loudly.
+    bad_finish_server = _MockSseServer(
+        model_ids=[QWEN4_35B_MODEL_ID],
+        tools_finish_reason_override="stop",
+    )
+    with pytest.raises(RuntimeError, match="expected finish_reason='tool_calls', got 'stop'"):
+        run_case(bad_finish_server, "tools_xml_sse_dflash2")
+
+    # 3. Missing tool_calls deltas -> fails loudly.
+    no_tools_server = _MockSseServer(
+        model_ids=[QWEN4_35B_MODEL_ID],
+        tools_suppress_tool_calls=True,
+    )
+    with pytest.raises(RuntimeError, match="zero OpenAI SSE tool_calls deltas"):
+        run_case(no_tools_server, "tools_xml_sse_dflash2")
+
+    # 4. Coexist HTTP 503 on /v1/embeddings -> fails loudly.
+    busy_503_server = _MockSseServer(
+        delay_per_token_s=0.005,
+        embed_status_code=503,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+    )
+    with pytest.raises(RuntimeError, match="received HTTP 503 on /v1/embeddings"):
+        run_case(busy_503_server, "coexist_dflash2_embgemma2")
+
+    # 5. Inactive speculative decoding (spec_verify_steps == 0) fails loudly on all 3 DFlash 2 cases.
+    for case_name in ("tg_b1_dflash2", "tools_xml_sse_dflash2", "coexist_dflash2_embgemma2"):
+        inactive_spec_server = _MockSseServer(
+            delay_per_token_s=0.002,
+            embed_delay_s=0.0,
+            model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+            expose_phase16_metrics=True,
+            spec_draft_per_req=0,
+            spec_verify_per_req=0,
+            expose_pipe_b_metrics=True,
+            pipe_a_preempt_yields_per_embed=2,
+        )
+        with pytest.raises(RuntimeError, match="speculative decoding was inactive"):
+            run_case(inactive_spec_server, case_name)
+
+    # 6. Coexist with green_ctx_active == 0 and pipe_a_preempt_yields == 0 fails loudly.
+    no_overlap_server = _MockSseServer(
+        delay_per_token_s=0.002,
+        embed_delay_s=0.0,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_phase16_metrics=True,
+        spec_draft_per_req=28,
+        spec_accepted_per_req=14,
+        spec_verify_per_req=4,
+        expose_pipe_b_metrics=True,
+        pipe_a_preempt_yields_per_embed=0,
+        green_ctx_active=0,
+    )
+    with pytest.raises(RuntimeError, match="zero Pipeline A preemption yields"):
+        run_case(no_overlap_server, "coexist_dflash2_embgemma2")
+
+    # 7. Coexist with green_ctx_active == 1 and 0 preemption yields passes cleanly.
+    green_ctx_server = _MockSseServer(
+        delay_per_token_s=0.002,
+        embed_delay_s=0.0,
+        model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+        expose_phase16_metrics=True,
+        spec_draft_per_req=28,
+        spec_accepted_per_req=14,
+        spec_verify_per_req=4,
+        expose_pipe_b_metrics=True,
+        pipe_a_preempt_yields_per_embed=0,
+        green_ctx_active=1,
+    )
+    green_doc = run_case(green_ctx_server, "coexist_dflash2_embgemma2")
+    assert green_doc["cases"][0]["extras"]["green_ctx_active"] == 1
+
+
+def test_coexist_dflash2_embgemma2_warms_pipe_a_and_keeps_payloads_consistent() -> None:
+    async def run_with_warmup() -> tuple[dict[str, Any], _MockSseServer]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.002,
+            embed_delay_s=0.0,
+            model_ids=[QWEN4_35B_MODEL_ID, EMBEDDING_GEMMA2_MODEL_ID],
+            expose_phase16_metrics=True,
+            spec_draft_per_req=28,
+            spec_accepted_per_req=14,
+            spec_verify_per_req=4,
+            expose_pipe_b_metrics=True,
+            pipe_a_preempt_yields_per_embed=2,
+            green_ctx_active=0,
+        )
+        url = await server.start()
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                model_id=QWEN4_35B_MODEL_ID,
+                coexist_model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                cases=("coexist_dflash2_embgemma2",),
+                warmup=1,
+                passes=2,
+                max_tokens=6,
+                no_probe=True,
+                no_nvml=True,
+            )
+            doc, _ = await run_l3_bench_async(config)
+            return doc, server
+        finally:
+            await server.stop()
+
+    doc, server = asyncio.run(run_with_warmup())
+    assert doc["cases"][0]["id"] == "l3_coexist_dflash2_embgemma2_ms"
+    # Warmup (1) + measured probes (2) = 3 embedding requests.
+    assert len(server.embed_requests_received) == 3
+    # At least 1 Pipeline A warmup + 2 idle + 1 saturation chat requests, all with consistent kwargs.
+    assert len(server.requests_received) >= 4
+    assert all(req.get("chat_template_kwargs") == {"enable_thinking": False} for req in server.requests_received)

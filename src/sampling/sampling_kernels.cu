@@ -23,6 +23,7 @@ inline constexpr int kBiasSmemCap = 64;
 inline constexpr int kCandCap = kBlockThreads * 4;
 inline constexpr int kBitmaskMaxBlocksX = 32;
 inline constexpr uint32_t kUnlimitedTieQuota = 0xFFFFFFFFU;
+inline constexpr uint32_t kSpecVerifyPhiloxSalt = 0x53504543U;
 inline constexpr float kQ32Scale = 4294967296.0F; // 2^32, exact power of two in FP32
 
 struct alignas(16) ChunkPartial {
@@ -1147,13 +1148,116 @@ __device__ __forceinline__ int32_t scan_filtered_target_cdf(
     return *smem_sampled_id;
 }
 
-__device__ __forceinline__ int32_t sample_residual_full_dist(
-    const float* row_logits, const float* d_draft_logits, const uint32_t* d_bitmask, int vocab_size,
-    float global_max, int32_t global_argmax, float inv_t, float inv_q_t, float draft_lse,
-    uint32_t final_key, uint32_t final_tie_quota, uint64_t final_mass_q32, double u_resample,
-    uint64_t* smem_warp_scan, uint32_t* smem_warp_ties, uint32_t* smem_warp_cross,
-    uint64_t* smem_block_mass, uint32_t* smem_block_ties, int32_t* smem_sampled_id,
-    int32_t* smem_found) noexcept {
+__device__ __forceinline__ int32_t load_and_normalize_sparse_topk(
+    const int32_t* d_ids, const float* d_probs, uint8_t k, int vocab_size,
+    const uint32_t* d_bitmask, int32_t* smem_ids, double* smem_probs) noexcept {
+    int32_t count = 0;
+    const int32_t limit = static_cast<int32_t>(k);
+    for (int32_t m = 0; m < limit; ++m) {
+        const int32_t id = d_ids[m];
+        const float prob = d_probs[m];
+        if (id >= 0 && id < vocab_size && bitmask_allows(d_bitmask, id) && isfinite(prob) &&
+            prob > 0.0F) {
+            smem_ids[count] = id;
+            smem_probs[count] = static_cast<double>(prob);
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return 0;
+    }
+
+    // Insertion sort ascending by token ID (<= 16 entries, zero local-memory arrays).
+    for (int32_t i = 1; i < count; ++i) {
+        const int32_t key_id = smem_ids[i];
+        const double key_prob = smem_probs[i];
+        int32_t j = i - 1;
+        while (j >= 0 && smem_ids[j] > key_id) {
+            smem_ids[j + 1] = smem_ids[j];
+            smem_probs[j + 1] = smem_probs[j];
+            --j;
+        }
+        smem_ids[j + 1] = key_id;
+        smem_probs[j + 1] = key_prob;
+    }
+
+    // Merge duplicate token IDs in place and renormalize to sum == 1.0 in FP64.
+    int32_t merged = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        if (merged > 0 && smem_ids[merged - 1] == smem_ids[i]) {
+            smem_probs[merged - 1] += smem_probs[i];
+        } else {
+            smem_ids[merged] = smem_ids[i];
+            smem_probs[merged] = smem_probs[i];
+            ++merged;
+        }
+    }
+
+    double sum_q = 0.0;
+    for (int32_t i = 0; i < merged; ++i) {
+        sum_q += smem_probs[i];
+    }
+    if (sum_q <= 0.0 || !isfinite(sum_q)) {
+        return 0;
+    }
+
+    for (int32_t i = 0; i < merged; ++i) {
+        smem_probs[i] /= sum_q;
+    }
+    return merged;
+}
+
+__device__ __forceinline__ double lookup_sparse_prob_smem(const int32_t* smem_ids,
+                                                          const double* smem_probs, int32_t count,
+                                                          int32_t id) noexcept {
+    int32_t lo = 0;
+    int32_t hi = count;
+    while (lo < hi) {
+        const int32_t mid = lo + ((hi - lo) >> 1);
+        if (smem_ids[mid] < id) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo < count && smem_ids[lo] == id) ? smem_probs[lo] : 0.0;
+}
+
+__device__ __forceinline__ double eval_full_draft_prob(const float* d_draft_logits, int32_t id,
+                                                       double inv_q_t_f64,
+                                                       double draft_lse_f64) noexcept {
+    const float raw_q = d_draft_logits[id];
+    return isfinite(raw_q) ? exp((static_cast<double>(raw_q) * inv_q_t_f64) - draft_lse_f64) : 0.0;
+}
+
+__device__ __forceinline__ uint64_t eval_residual_weight_q32(
+    float v, int32_t id, float global_max, float inv_t, double inv_final_mass, bool use_sparse_topk,
+    const float* d_draft_logits, double inv_q_t_f64, double draft_lse_f64,
+    const int32_t* smem_sparse_id, const double* smem_sparse_prob, int32_t sparse_count) noexcept {
+    const uint64_t w_p = weight_q32(v, global_max, inv_t);
+    if (w_p == 0ULL) {
+        return 0ULL;
+    }
+    const double p_v = static_cast<double>(w_p) * inv_final_mass;
+    const double q_v =
+        use_sparse_topk
+            ? lookup_sparse_prob_smem(smem_sparse_id, smem_sparse_prob, sparse_count, id)
+            : eval_full_draft_prob(d_draft_logits, id, inv_q_t_f64, draft_lse_f64);
+    const double diff = p_v - q_v;
+    if (diff <= 0.0) {
+        return 0ULL;
+    }
+    return static_cast<uint64_t>(fmin(diff, 1.0) * static_cast<double>(kQ32Scale));
+}
+
+__device__ __forceinline__ int32_t sample_residual_dist(
+    const float* row_logits, bool use_sparse_topk, const float* d_draft_logits,
+    const int32_t* smem_sparse_id, const double* smem_sparse_prob, int32_t sparse_count,
+    const uint32_t* d_bitmask, int vocab_size, float global_max, int32_t global_argmax, float inv_t,
+    float inv_q_t, float draft_lse, uint32_t final_key, uint32_t final_tie_quota,
+    uint64_t final_mass_q32, double u_resample, uint64_t* smem_warp_scan, uint32_t* smem_warp_ties,
+    uint32_t* smem_warp_cross, uint64_t* smem_block_mass, uint32_t* smem_block_ties,
+    int32_t* smem_sampled_id, int32_t* smem_found) noexcept {
     const uint32_t lane = threadIdx.x & 31U;
     const int warp = static_cast<int>(threadIdx.x >> 5U);
     const uint32_t lower_lane_mask = (lane == 0U) ? 0U : ((1U << lane) - 1U);
@@ -1217,20 +1321,9 @@ __device__ __forceinline__ int32_t sample_residual_full_dist(
         }
 
         if (keep) {
-            const uint64_t w_p = weight_q32(v, global_max, inv_t);
-            if (w_p > 0ULL) {
-                const double p_v = static_cast<double>(w_p) * inv_final_mass;
-                const float raw_q = d_draft_logits[id];
-                const double q_v =
-                    isfinite(raw_q)
-                        ? exp((static_cast<double>(raw_q) * inv_q_t_f64) - draft_lse_f64)
-                        : 0.0;
-                const double diff = p_v - q_v;
-                if (diff > 0.0) {
-                    local_res_sum +=
-                        static_cast<uint64_t>(fmin(diff, 1.0) * static_cast<double>(kQ32Scale));
-                }
-            }
+            local_res_sum += eval_residual_weight_q32(
+                v, id, global_max, inv_t, inv_final_mass, use_sparse_topk, d_draft_logits,
+                inv_q_t_f64, draft_lse_f64, smem_sparse_id, smem_sparse_prob, sparse_count);
         }
     }
 
@@ -1321,22 +1414,11 @@ __device__ __forceinline__ int32_t sample_residual_full_dist(
             keep = is_finite && (k >= final_key);
         }
 
-        uint64_t r_q32 = 0ULL;
-        if (keep) {
-            const uint64_t w_p = weight_q32(v, global_max, inv_t);
-            if (w_p > 0ULL) {
-                const double p_v = static_cast<double>(w_p) * inv_final_mass;
-                const float raw_q = d_draft_logits[id];
-                const double q_v =
-                    isfinite(raw_q)
-                        ? exp((static_cast<double>(raw_q) * inv_q_t_f64) - draft_lse_f64)
-                        : 0.0;
-                const double diff = p_v - q_v;
-                if (diff > 0.0) {
-                    r_q32 = static_cast<uint64_t>(fmin(diff, 1.0) * static_cast<double>(kQ32Scale));
-                }
-            }
-        }
+        const uint64_t r_q32 =
+            keep ? eval_residual_weight_q32(
+                       v, id, global_max, inv_t, inv_final_mass, use_sparse_topk, d_draft_logits,
+                       inv_q_t_f64, draft_lse_f64, smem_sparse_id, smem_sparse_prob, sparse_count)
+                 : 0ULL;
 
         const uint64_t warp_inc = warp_inclusive_scan_u64(r_q32);
         if (lane == 31U) {
@@ -1865,6 +1947,7 @@ __global__ void __launch_bounds__(kBlockThreads)
     }
 
     // Optional FullDistribution drafter softmax chunk reduction: q_r = softmax(d_draft_logits / T).
+    // SparseTopK rows carry <= 16 entries normalized in stage 2 and skip this dense drafter scan.
     const bool use_full_draft_dist =
         (spec_params.reject_mode == static_cast<uint8_t>(SpecRejectMode::FullDistribution)) &&
         (spec_params.d_draft_logits != nullptr) && (spec_params.draft_token_id >= 0) &&
@@ -2021,6 +2104,10 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
     __shared__ int32_t smem_sampled_id;
     __shared__ int32_t smem_found;
     __shared__ int32_t smem_accepted;
+    __shared__ int32_t smem_sparse_id[kMaxSpecSparseTopK];
+    __shared__ double smem_sparse_prob[kMaxSpecSparseTopK];
+    __shared__ int32_t smem_sparse_count;
+    __shared__ int32_t smem_use_sparse_topk;
 
     const int row = static_cast<int>(blockIdx.y);
     const SpecVerifyRowParams& spec_params = d_row_params[row];
@@ -2195,7 +2282,8 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                 sampled_logprob = isfinite(sv) ? (sv - lse) : -INFINITY;
             }
         } else {
-            // Normal stochastic lossless rejection sampling (PointMass or FullDistribution).
+            // Normal stochastic lossless rejection sampling
+            // (PointMass, FullDistribution, or SparseTopK).
             uint64_t w_p_d = 0ULL;
             if (draft_allowed) {
                 const uint32_t d_key = float_to_ordered_u32(probe_logit);
@@ -2240,27 +2328,52 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                                         static_cast<uint8_t>(SpecRejectMode::FullDistribution)) &&
                                        (spec_params.d_draft_logits != nullptr) &&
                                        isfinite(draft_lse);
+            const bool want_sparse_topk =
+                (spec_params.reject_mode == static_cast<uint8_t>(SpecRejectMode::SparseTopK)) &&
+                (spec_params.draft_topk_k > 0U) &&
+                (spec_params.draft_topk_k <= kMaxSpecSparseTopK) &&
+                (spec_params.d_draft_topk_ids != nullptr) &&
+                (spec_params.d_draft_topk_probs != nullptr);
             const float q_temp = (spec_params.draft_temperature > 0.0F)
                                      ? spec_params.draft_temperature
                                      : row_params.temperature;
             const float inv_q_t = 1.0F / q_temp;
 
-            const uint2 rng = philox4x32_10_pair(row_params.seed, row_params.step_idx, 0x53504543U);
+            const uint2 rng =
+                philox4x32_10_pair(row_params.seed, row_params.step_idx, kSpecVerifyPhiloxSalt);
             const double u_accept = static_cast<double>(rng.x >> 8U) * (1.0 / 16777216.0);
             const double u_resample = static_cast<double>(rng.y >> 8U) * (1.0 / 16777216.0);
 
             if (threadIdx.x == 0U) {
+                int32_t sparse_count = 0;
+                int32_t use_sparse = 0;
+                double sparse_q_d = 0.0;
+                if (want_sparse_topk) {
+                    sparse_count = load_and_normalize_sparse_topk(
+                        spec_params.d_draft_topk_ids, spec_params.d_draft_topk_probs,
+                        spec_params.draft_topk_k, vocab_size, row_params.d_bitmask, smem_sparse_id,
+                        smem_sparse_prob);
+                    if (sparse_count > 0) {
+                        sparse_q_d = lookup_sparse_prob_smem(smem_sparse_id, smem_sparse_prob,
+                                                             sparse_count, draft_id);
+                        if (sparse_q_d > 0.0) {
+                            use_sparse = 1;
+                        }
+                    }
+                }
+                smem_sparse_count = sparse_count;
+                smem_use_sparse_topk = use_sparse;
+
                 const double p_d =
                     static_cast<double>(w_p_d) / static_cast<double>(sup.total_mass_q32);
                 double accept_prob = 0.0;
                 if (p_d > 0.0) {
-                    if (use_full_dist) {
-                        const float raw_qd = spec_params.d_draft_logits[draft_id];
-                        const double q_d =
-                            isfinite(raw_qd)
-                                ? exp((static_cast<double>(raw_qd) * static_cast<double>(inv_q_t)) -
-                                      static_cast<double>(draft_lse))
-                                : 0.0;
+                    if (use_sparse != 0) {
+                        accept_prob = fmin(1.0, p_d / sparse_q_d);
+                    } else if (use_full_dist) {
+                        const double q_d = eval_full_draft_prob(
+                            spec_params.d_draft_logits, draft_id, static_cast<double>(inv_q_t),
+                            static_cast<double>(draft_lse));
                         accept_prob = fmin(1.0, p_d / fmax(q_d, 1.0e-30));
                     } else {
                         accept_prob = fmin(1.0, p_d);
@@ -2276,9 +2389,11 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                 accepted = 1U;
             } else {
                 accepted = 0U;
-                if (use_full_dist) {
-                    sampled_id = sample_residual_full_dist(
-                        row_logits, spec_params.d_draft_logits, row_params.d_bitmask, vocab_size,
+                const bool use_sparse_topk = (smem_use_sparse_topk != 0);
+                if (use_sparse_topk || use_full_dist) {
+                    sampled_id = sample_residual_dist(
+                        row_logits, use_sparse_topk, spec_params.d_draft_logits, smem_sparse_id,
+                        smem_sparse_prob, smem_sparse_count, row_params.d_bitmask, vocab_size,
                         global_max, global_argmax, inv_t, inv_q_t, draft_lse, sup.key,
                         sup.tie_quota, sup.total_mass_q32, u_resample, smem_warp_scan,
                         smem_warp_ties, smem_warp_cross, &smem_block_mass, &smem_block_ties,

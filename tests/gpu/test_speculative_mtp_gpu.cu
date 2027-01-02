@@ -1103,10 +1103,10 @@ TEST(SpeculativeMtpGpu, SyntheticInt4OracleEagerParityAndToggle) {
     req.kv_len_before = kv_len;
     req.anchor_token_id = anchor_tok;
     req.d_target_x_norm = static_cast<const uint16_t*>(d_xnorm.value->data());
-    req.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
-    req.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
-    req.max_swa_blocks_per_seq = kv.max_swa_blocks;
-    req.max_global_blocks_per_seq = kv.max_global_blocks;
+    req.kv.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
+    req.kv.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
+    req.kv.max_swa_blocks_per_seq = kv.max_swa_blocks;
+    req.kv.max_global_blocks_per_seq = kv.max_global_blocks;
     req.d_draft_tokens_out = static_cast<int32_t*>(d_toks_out.value->data());
     req.output_draft_probs = true;
 
@@ -1347,10 +1347,10 @@ TEST(SpeculativeMtpGpu, StartDisabledZeroVramAndNegativeRedControls) {
     bad_req.kv_len_before = kv_len;
     bad_req.anchor_token_id = 3;
     bad_req.d_target_x_norm = static_cast<const uint16_t*>(d_xnorm.value->data());
-    bad_req.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
-    bad_req.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
-    bad_req.max_swa_blocks_per_seq = kv.max_swa_blocks;
-    bad_req.max_global_blocks_per_seq = kv.max_global_blocks;
+    bad_req.kv.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
+    bad_req.kv.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
+    bad_req.kv.max_swa_blocks_per_seq = kv.max_swa_blocks;
+    bad_req.kv.max_global_blocks_per_seq = kv.max_global_blocks;
 
     NeuralDraftResult res{};
     EXPECT_EQ(drafter.draft_tokens(bad_req, res, rt->compute_stream()), WARP_ERR_INVALID_ARG);
@@ -1577,10 +1577,10 @@ void run_hf_golden_mtp_parity(std::string_view label, std::string_view trace_sub
     req.kv_len_before = kv_len;
     req.anchor_token_id = anchor_tok;
     req.d_target_x_norm = static_cast<const uint16_t*>(d_xnorm.value->data());
-    req.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
-    req.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
-    req.max_swa_blocks_per_seq = kv.max_swa_blocks;
-    req.max_global_blocks_per_seq = kv.max_global_blocks;
+    req.kv.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
+    req.kv.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
+    req.kv.max_swa_blocks_per_seq = kv.max_swa_blocks;
+    req.kv.max_global_blocks_per_seq = kv.max_global_blocks;
     req.output_draft_probs = true;
 
     auto step_in_toks_res = pkg.read_i32("step_input_token_ids");
@@ -2028,10 +2028,10 @@ TEST(SpeculativeMtpGpu, StochasticFullDistributionSamplingAndVerifierLosslessnes
     base_req.kv_len_before = kv_len;
     base_req.anchor_token_id = anchor_tok;
     base_req.d_target_x_norm = static_cast<const uint16_t*>(d_xnorm.value->data());
-    base_req.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
-    base_req.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
-    base_req.max_swa_blocks_per_seq = kv.max_swa_blocks;
-    base_req.max_global_blocks_per_seq = kv.max_global_blocks;
+    base_req.kv.d_swa_block_table = static_cast<const uint32_t*>(kv.swa_tbl_dev.data());
+    base_req.kv.d_global_block_table = static_cast<const uint32_t*>(kv.global_tbl_dev.data());
+    base_req.kv.max_swa_blocks_per_seq = kv.max_swa_blocks;
+    base_req.kv.max_global_blocks_per_seq = kv.max_global_blocks;
     base_req.output_draft_probs = true;
 
     // 1. Negative temperature / NaN rejected cleanly.

@@ -1115,5 +1115,1003 @@ TEST(SpeculativeCoreTest, SuffixDrafterLargeMaxSpecFactorClampsWithoutOverflow) 
     EXPECT_EQ(prop.token_ids[3], 16);
 }
 
+TEST(SpeculativeCoreTest, SpeculativeDrafterCapabilityDefaults) {
+    class MinimalDrafter final : public SpeculativeDrafter {
+      public:
+        [[nodiscard]] int max_draft_tokens() const noexcept override { return 4; }
+        [[nodiscard]] bool is_ready() const noexcept override { return true; }
+        [[nodiscard]] uint64_t vram_bytes() const noexcept override { return 1024ULL; }
+        [[nodiscard]] warp_status_t set_enabled(bool /*enabled*/) noexcept override {
+            return WARP_OK;
+        }
+    };
+
+    EXPECT_EQ(kMaxSpecSparseTopK, 16);
+    const MinimalDrafter drafter{};
+    EXPECT_EQ(drafter.max_draft_tokens(), 4);
+    EXPECT_TRUE(drafter.is_ready());
+    EXPECT_EQ(drafter.vram_bytes(), 1024ULL);
+    EXPECT_EQ(drafter.pinned_bytes(), 0ULL);
+    EXPECT_EQ(drafter.cost_model(), DraftCostModel::AutoregressiveLinear);
+    EXPECT_TRUE(drafter.requires_target_x_norm());
+    EXPECT_FALSE(drafter.uses_layer_taps());
+    EXPECT_FALSE(drafter.provides_draft_distributions());
+    EXPECT_FALSE(drafter.provides_sparse_topk_distributions());
+}
+
+TEST(SpeculativeCoreTest, DraftPolicyFixedBlockCostModelAndSuffixCascade) {
+    // 1) Config validation for new FixedBlock / suffix override fields.
+    {
+        DraftPolicyConfig bad{};
+        bad.neural_cost_model = static_cast<DraftCostModel>(99U);
+        EXPECT_EQ(validate_draft_policy_config(bad), WARP_ERR_INVALID_ARG);
+    }
+    {
+        DraftPolicyConfig bad{};
+        bad.suffix_override_min_len = -1;
+        EXPECT_EQ(validate_draft_policy_config(bad), WARP_ERR_INVALID_ARG);
+    }
+
+    // 2) FixedBlock never shrinks target_k to intermediate widths (1..6) across tau or batch size.
+    constexpr std::array<float, 8> kTauSweep = {0.95F, 0.70F, 0.45F, 0.25F,
+                                                0.15F, 0.11F, 0.08F, 0.00F};
+    constexpr std::array<int, 4> kBatchSweep = {1, 2, 4, 8};
+    for (const float tau : kTauSweep) {
+        for (const int batch : kBatchSweep) {
+            DraftPolicyConfig cfg{};
+            cfg.mode = WARP_SPECULATIVE_ENABLED;
+            cfg.max_seq_slots = 2;
+            cfg.max_draft_tokens = kMaxSpecDraftTokens;
+            cfg.neural_cost_model = DraftCostModel::FixedBlock;
+            cfg.initial_tau_neural = tau;
+            cfg.default_neural_drafter_ms_per_step = 1.0F;
+            cfg.default_verify_step_ms = 10.0F;
+            ASSERT_EQ(validate_draft_policy_config(cfg), WARP_OK);
+
+            DraftPolicy policy(cfg);
+            const DraftDecision dec = policy.choose_draft(
+                DraftPolicyRequest{
+                    .slot_idx = 0U,
+                    .max_draft_len = kMaxSpecDraftTokens,
+                    .active_batch_size = batch,
+                },
+                nullptr);
+            EXPECT_TRUE(dec.target_k == 0 || dec.target_k == kMaxSpecDraftTokens)
+                << "FixedBlock emitted partial target_k=" << dec.target_k << " for tau=" << tau
+                << ", batch=" << batch;
+        }
+    }
+
+    // Respects caller request cap min(cfg.max_draft_tokens, req.max_draft_len) cleanly.
+    {
+        DraftPolicyConfig cfg{};
+        cfg.mode = WARP_SPECULATIVE_ENABLED;
+        cfg.max_seq_slots = 2;
+        cfg.max_draft_tokens = kMaxSpecDraftTokens;
+        cfg.neural_cost_model = DraftCostModel::FixedBlock;
+        cfg.initial_tau_neural = 0.70F;
+        DraftPolicy policy(cfg);
+
+        const DraftDecision capped = policy.choose_draft(
+            DraftPolicyRequest{.slot_idx = 0U, .max_draft_len = 4, .active_batch_size = 1},
+            nullptr);
+        EXPECT_EQ(capped.source, DraftSource::Neural);
+        EXPECT_EQ(capped.target_k, 4);
+    }
+
+    // 3) Per-step drafter latency EWMA (NOT divided by drafted_tokens), backoff, full-width probe,
+    //    recovery, and strict exclusion of grammar-mutated windows.
+    {
+        DraftPolicyConfig cfg{};
+        cfg.mode = WARP_SPECULATIVE_ENABLED;
+        cfg.max_seq_slots = 2;
+        cfg.max_draft_tokens = kMaxSpecDraftTokens;
+        cfg.neural_cost_model = DraftCostModel::FixedBlock;
+        cfg.ewma_alpha = 0.50F;
+        cfg.initial_tau_neural = 0.70F;
+        cfg.default_neural_drafter_ms_per_step = 1.0F;
+        cfg.default_verify_step_ms = 10.0F;
+        cfg.probe_interval_steps = 4U;
+        cfg.probe_draft_len = 2;
+        DraftPolicy policy(cfg);
+
+        ASSERT_EQ(policy.observe_step(PolicyStepObservation{
+                      .slot_idx = 0U,
+                      .source = DraftSource::Neural,
+                      .drafted_tokens = 7,
+                      .accepted_tokens = 4,
+                      .drafter_ms = 0.80F,
+                      .verify_ms = 10.0F,
+                      .grammar_mutated = false,
+                  }),
+                  WARP_OK);
+        // EWMA = 0.5 * 1.0 + 0.5 * 0.80 = 0.90 (would be ~0.557 if wrongly divided by 7).
+        EXPECT_NEAR(policy.slot_snapshot(0U).neural_drafter_ms_per_step, 0.90F, 1.0e-5F);
+        EXPECT_EQ(policy.slot_snapshot(0U).adaptive_neural_k, kMaxSpecDraftTokens);
+
+        // Grammar-mutated windows must leave FixedBlock EWMAs and adaptive_neural_k untouched.
+        const SlotPolicySnapshot before_grammar = policy.slot_snapshot(0U);
+        for (int i = 0; i < 10; ++i) {
+            ASSERT_EQ(policy.observe_step(PolicyStepObservation{
+                          .slot_idx = 0U,
+                          .source = DraftSource::Neural,
+                          .drafted_tokens = 7,
+                          .accepted_tokens = 0,
+                          .drafter_ms = 9.0F,
+                          .verify_ms = 30.0F,
+                          .grammar_mutated = true,
+                      }),
+                      WARP_OK);
+        }
+        const SlotPolicySnapshot after_grammar = policy.slot_snapshot(0U);
+        EXPECT_FLOAT_EQ(after_grammar.tau_neural_ewma, before_grammar.tau_neural_ewma);
+        EXPECT_FLOAT_EQ(after_grammar.neural_drafter_ms_per_step,
+                        before_grammar.neural_drafter_ms_per_step);
+        EXPECT_FLOAT_EQ(after_grammar.verify_step_ms, before_grammar.verify_step_ms);
+        EXPECT_EQ(after_grammar.adaptive_neural_k, before_grammar.adaptive_neural_k);
+        EXPECT_EQ(policy.stats().grammar_mutated_windows, 10ULL);
+
+        // Drive acceptance rate down until block drafter enters backoff.
+        for (int i = 0; i < 10; ++i) {
+            ASSERT_EQ(policy.observe_step(PolicyStepObservation{
+                          .slot_idx = 0U,
+                          .source = DraftSource::Neural,
+                          .drafted_tokens = 7,
+                          .accepted_tokens = 0,
+                          .drafter_ms = 0.80F,
+                          .verify_ms = 10.0F,
+                          .grammar_mutated = false,
+                      }),
+                      WARP_OK);
+        }
+        EXPECT_EQ(policy.slot_snapshot(0U).adaptive_neural_k, 0);
+
+        for (uint32_t s = 1U; s < cfg.probe_interval_steps; ++s) {
+            const DraftDecision backed_off =
+                policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U}, nullptr);
+            EXPECT_EQ(backed_off.source, DraftSource::None);
+            EXPECT_EQ(backed_off.target_k, 0);
+            EXPECT_FALSE(backed_off.is_probe);
+        }
+
+        // Recovery probe must use full block width (7), NOT probe_draft_len (2).
+        const DraftDecision probe =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U}, nullptr);
+        EXPECT_EQ(probe.source, DraftSource::Neural);
+        EXPECT_TRUE(probe.is_probe);
+        EXPECT_EQ(probe.target_k, kMaxSpecDraftTokens);
+        EXPECT_NE(probe.target_k, cfg.probe_draft_len);
+
+        // High acceptance recovers to steady full-width block drafting.
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_EQ(policy.observe_step(PolicyStepObservation{
+                          .slot_idx = 0U,
+                          .source = DraftSource::Neural,
+                          .drafted_tokens = 7,
+                          .accepted_tokens = 5,
+                          .drafter_ms = 0.80F,
+                          .verify_ms = 10.0F,
+                          .grammar_mutated = false,
+                      }),
+                      WARP_OK);
+        }
+        const DraftDecision recovered =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U}, nullptr);
+        EXPECT_EQ(recovered.source, DraftSource::Neural);
+        EXPECT_FALSE(recovered.is_probe);
+        EXPECT_EQ(recovered.target_k, kMaxSpecDraftTokens);
+    }
+
+    // 3b) FixedBlock profitability uses E[committed] = 1 + max_k * tau_neural (matching
+    //     step_tau = accepted / drafted): accepting 1/7 tokens with verify_ms=5.0, drafter_ms=0.8
+    //     yields E[committed]=2.0 and net_gain = (2.0 * 5.0) / 5.8 = 1.724 >= 1.02, so it stays
+    //     active at target_k = 7 instead of entering false backoff.
+    {
+        DraftPolicyConfig cfg{};
+        cfg.mode = WARP_SPECULATIVE_ENABLED;
+        cfg.max_seq_slots = 2;
+        cfg.max_draft_tokens = kMaxSpecDraftTokens;
+        cfg.neural_cost_model = DraftCostModel::FixedBlock;
+        cfg.ewma_alpha = 0.50F;
+        cfg.initial_tau_neural = 1.0F / 7.0F;
+        cfg.default_neural_drafter_ms_per_step = 0.80F;
+        cfg.default_verify_step_ms = 5.0F;
+        DraftPolicy policy(cfg);
+
+        for (int i = 0; i < 12; ++i) {
+            ASSERT_EQ(policy.observe_step(PolicyStepObservation{
+                          .slot_idx = 0U,
+                          .source = DraftSource::Neural,
+                          .drafted_tokens = 7,
+                          .accepted_tokens = 1,
+                          .drafter_ms = 0.80F,
+                          .verify_ms = 5.0F,
+                          .grammar_mutated = false,
+                      }),
+                      WARP_OK);
+            EXPECT_EQ(policy.slot_snapshot(0U).adaptive_neural_k, kMaxSpecDraftTokens);
+            const DraftDecision dec =
+                policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U}, nullptr);
+            EXPECT_EQ(dec.source, DraftSource::Neural);
+            EXPECT_FALSE(dec.is_probe);
+            EXPECT_EQ(dec.target_k, kMaxSpecDraftTokens);
+        }
+    }
+
+    // 4) suffix_override_min_len cascade arbitration under FixedBlock.
+    SuffixDrafterConfig suffix_cfg{};
+    suffix_cfg.max_seq_slots = 4;
+    suffix_cfg.max_nodes_per_slot = 2048U;
+    suffix_cfg.min_token_prob = 0.40F;
+    SuffixDrafter suffix(suffix_cfg);
+
+    // Slot 0: match_len = 4 (>= kStrongSuffixMatchLen), continuation stops cleanly at draft_len = 2
+    // because the 3rd token splits 4 ways (prob 0.25 < 0.40).
+    ASSERT_EQ(suffix.reset_slot(0U), WARP_OK);
+    const std::vector<int32_t> short_strong_match = {
+        10, 11, 12, 13, 14,  15,  801, 901, 10, 11, 12, 13, 14,  15,  802, 902, 10, 11,
+        12, 13, 14, 15, 803, 903, 10,  11,  12, 13, 14, 15, 804, 904, 10,  11,  12, 13,
+    };
+    ASSERT_EQ(suffix.ingest_tokens(0U, short_strong_match), WARP_OK);
+    DraftProposal check_short{};
+    ASSERT_TRUE(suffix.propose(0U, kMaxSpecDraftTokens, check_short));
+    ASSERT_GE(check_short.match_len, 4);
+    ASSERT_EQ(check_short.draft_len, 2);
+
+    // Slot 1: match_len = 4 with a 6-token continuation.
+    ASSERT_EQ(suffix.reset_slot(1U), WARP_OK);
+    const std::vector<int32_t> long_match = {
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 99, 50, 51, 52, 53,
+    };
+    ASSERT_EQ(suffix.ingest_tokens(1U, long_match), WARP_OK);
+    DraftProposal check_long{};
+    ASSERT_TRUE(suffix.propose(1U, kMaxSpecDraftTokens, check_long));
+    ASSERT_GE(check_long.draft_len, 5);
+
+    {
+        DraftPolicyConfig cfg{};
+        cfg.mode = WARP_SPECULATIVE_ENABLED;
+        cfg.max_seq_slots = 4;
+        cfg.neural_cost_model = DraftCostModel::FixedBlock;
+        cfg.suffix_override_min_len = 4;
+        cfg.initial_tau_neural = 0.70F;
+        cfg.initial_tau_suffix = 0.80F;
+        DraftPolicy policy(cfg);
+
+        // Short 2-token suffix (< 4) defers to the active 7-token block drafter.
+        const DraftDecision short_dec =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U}, &suffix);
+        EXPECT_EQ(short_dec.source, DraftSource::Neural);
+        EXPECT_EQ(short_dec.target_k, kMaxSpecDraftTokens);
+
+        // Long suffix (>= 4) wins over the block drafter.
+        const DraftDecision long_dec =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 1U}, &suffix);
+        EXPECT_EQ(long_dec.source, DraftSource::Suffix);
+        EXPECT_GE(long_dec.target_k, 5);
+
+        // When neural is forbidden by grammar, short suffix is still used as fallback.
+        const DraftDecision fallback_grammar = policy.choose_draft(
+            DraftPolicyRequest{.slot_idx = 0U, .grammar_forbids_neural = true}, &suffix);
+        EXPECT_EQ(fallback_grammar.source, DraftSource::Suffix);
+        EXPECT_EQ(fallback_grammar.target_k, 2);
+
+        // When request max_draft_len < suffix_override_min_len, a free suffix matching the capped
+        // neural_k is preferred over paid block drafting, while a strictly shorter suffix defers.
+        const DraftDecision capped_equal =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U, .max_draft_len = 2}, &suffix);
+        EXPECT_EQ(capped_equal.source, DraftSource::Suffix);
+        EXPECT_EQ(capped_equal.target_k, 2);
+
+        const DraftDecision capped_shorter =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U, .max_draft_len = 3}, &suffix);
+        EXPECT_EQ(capped_shorter.source, DraftSource::Neural);
+        EXPECT_EQ(capped_shorter.target_k, 3);
+
+        const DraftDecision capped_clamped_suffix =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 1U, .max_draft_len = 3}, &suffix);
+        EXPECT_EQ(capped_clamped_suffix.source, DraftSource::Suffix);
+        EXPECT_EQ(capped_clamped_suffix.target_k, 3);
+    }
+
+    // When block drafter is backed off (neural_k == 0), short suffix is also used as fallback.
+    {
+        DraftPolicyConfig cfg{};
+        cfg.mode = WARP_SPECULATIVE_ENABLED;
+        cfg.max_seq_slots = 4;
+        cfg.neural_cost_model = DraftCostModel::FixedBlock;
+        cfg.suffix_override_min_len = 4;
+        cfg.initial_tau_neural = 0.01F;
+        cfg.initial_tau_suffix = 0.80F;
+        DraftPolicy policy(cfg);
+        ASSERT_EQ(policy.slot_snapshot(0U).adaptive_neural_k, 0);
+
+        const DraftDecision fallback_backoff =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U}, &suffix);
+        EXPECT_EQ(fallback_backoff.source, DraftSource::Suffix);
+        EXPECT_EQ(fallback_backoff.target_k, 2);
+    }
+
+    // suffix_override_min_len = 0 preserves existing behavior (match_len >= 4 prefers Suffix).
+    {
+        DraftPolicyConfig cfg{};
+        cfg.mode = WARP_SPECULATIVE_ENABLED;
+        cfg.max_seq_slots = 4;
+        cfg.neural_cost_model = DraftCostModel::FixedBlock;
+        cfg.suffix_override_min_len = 0;
+        cfg.initial_tau_neural = 0.70F;
+        cfg.initial_tau_suffix = 0.80F;
+        DraftPolicy policy(cfg);
+
+        const DraftDecision legacy_dec =
+            policy.choose_draft(DraftPolicyRequest{.slot_idx = 0U}, &suffix);
+        EXPECT_EQ(legacy_dec.source, DraftSource::Suffix);
+        EXPECT_EQ(legacy_dec.target_k, 2);
+    }
+}
+
+TEST(SpeculativeCoreTest, VerifyStochasticSparseTopKLosslessParityAndPointMass) {
+    // 1) Statistical losslessness over N = 60,000 Philox draws across varied p vs sparse q.
+    {
+        constexpr int kVocab = 24;
+        constexpr uint64_t kTrials = 60000ULL;
+        constexpr double kTvdLimit = 0.015;
+
+        std::array<float, kVocab> target_p{};
+        double p_sum = 0.0;
+        for (int v = 0; v < kVocab; ++v) {
+            target_p[static_cast<size_t>(v)] =
+                static_cast<float>(1.0 + static_cast<double>((v * 7) % 11));
+            p_sum += static_cast<double>(target_p[static_cast<size_t>(v)]);
+        }
+        for (float& p : target_p) {
+            p = static_cast<float>(static_cast<double>(p) / p_sum);
+        }
+
+        std::array<float, kVocab * 2> two_row_p{};
+        std::ranges::copy(target_p, two_row_p.begin());
+        std::ranges::copy(target_p, two_row_p.begin() + kVocab);
+
+        // Regime A: sparse Top-10 draft distribution (unsorted IDs + -1 padding, mass heavily
+        // skewed relative to target_p, while 14 tokens have q(x) = 0 and p(x) > 0).
+        constexpr std::array<int32_t, kMaxSpecSparseTopK> kSparseIdsA = {
+            19, 3, 22, 0, 11, 7, 15, 2, 18, 5, -1, -1, -1, -1, -1, -1,
+        };
+        constexpr std::array<float, kMaxSpecSparseTopK> kSparseProbsA = {
+            0.24F, 0.18F, 0.14F, 0.12F, 0.09F, 0.07F, 0.06F, 0.04F,
+            0.03F, 0.03F, 0.0F,  0.0F,  0.0F,  0.0F,  0.0F,  0.0F,
+        };
+        std::array<float, kVocab> dense_q_a{};
+        for (size_t m = 0U; m < 10U; ++m) {
+            dense_q_a[static_cast<size_t>(kSparseIdsA[m])] = kSparseProbsA[m];
+        }
+
+        std::array<uint64_t, kVocab> counts_a{};
+        const std::array<uint8_t, 1> row_counts_a = {10U};
+        for (uint64_t t = 0ULL; t < kTrials; ++t) {
+            const int32_t draft_tok =
+                sample_ref_categorical(dense_q_a, philox_uniform_f32(8888ULL, t));
+            const std::array<int32_t, 1> draft = {draft_tok};
+            const VerifyDecision dec = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                .draft_tokens = draft,
+                .target_probs = two_row_p,
+                .draft_topk_ids = kSparseIdsA,
+                .draft_topk_probs = kSparseProbsA,
+                .row_topk_counts = row_counts_a,
+                .max_top_k = kMaxSpecSparseTopK,
+                .vocab_size = kVocab,
+                .seed = 7777ULL,
+                .step_idx = t,
+                .forced_mode = ForcedVerifyMode::Normal,
+            });
+            ASSERT_GE(dec.committed_count, 1);
+            ++counts_a[static_cast<size_t>(dec.committed_tokens[0])];
+        }
+        const DistributionDistance dist_a =
+            compute_distribution_distance(counts_a, kTrials, target_p);
+        EXPECT_LT(dist_a.tvd, kTvdLimit);
+        // Red control: emitted distribution must clearly diverge from skewed draft q.
+        const DistributionDistance red_a =
+            compute_distribution_distance(counts_a, kTrials, dense_q_a);
+        EXPECT_GT(red_a.tvd, 0.25);
+
+        // Regime B: full 16-entry sparse Top-K distribution.
+        constexpr std::array<int32_t, kMaxSpecSparseTopK> kSparseIdsB = {
+            23, 21, 20, 17, 16, 14, 13, 12, 10, 9, 8, 6, 4, 1, 0, 19,
+        };
+        constexpr std::array<float, kMaxSpecSparseTopK> kSparseProbsB = {
+            0.22F, 0.16F, 0.12F, 0.10F, 0.08F, 0.06F, 0.05F, 0.04F,
+            0.03F, 0.03F, 0.03F, 0.02F, 0.02F, 0.02F, 0.01F, 0.01F,
+        };
+        std::array<float, kVocab> dense_q_b{};
+        for (size_t m = 0U; m < static_cast<size_t>(kMaxSpecSparseTopK); ++m) {
+            dense_q_b[static_cast<size_t>(kSparseIdsB[m])] = kSparseProbsB[m];
+        }
+
+        std::array<uint64_t, kVocab> counts_b{};
+        const std::array<uint8_t, 1> row_counts_b = {static_cast<uint8_t>(kMaxSpecSparseTopK)};
+        for (uint64_t t = 0ULL; t < kTrials; ++t) {
+            const int32_t draft_tok =
+                sample_ref_categorical(dense_q_b, philox_uniform_f32(5555ULL, t));
+            const std::array<int32_t, 1> draft = {draft_tok};
+            const VerifyDecision dec = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                .draft_tokens = draft,
+                .target_probs = two_row_p,
+                .draft_topk_ids = kSparseIdsB,
+                .draft_topk_probs = kSparseProbsB,
+                .row_topk_counts = row_counts_b,
+                .max_top_k = kMaxSpecSparseTopK,
+                .vocab_size = kVocab,
+                .seed = 4444ULL,
+                .step_idx = t,
+                .forced_mode = ForcedVerifyMode::Normal,
+            });
+            ASSERT_GE(dec.committed_count, 1);
+            ++counts_b[static_cast<size_t>(dec.committed_tokens[0])];
+        }
+        const DistributionDistance dist_b =
+            compute_distribution_distance(counts_b, kTrials, target_p);
+        EXPECT_LT(dist_b.tvd, kTvdLimit);
+        const DistributionDistance red_b =
+            compute_distribution_distance(counts_b, kTrials, dense_q_b);
+        EXPECT_GT(red_b.tvd, 0.25);
+    }
+
+    // 2) Bit-exact parity with full dense verify_stochastic_prefix when q is supported on <= 16
+    //    tokens across a multi-token prefix (K = 4, V = 32), plus duplicate-ID and q(d) == 0 cases.
+    {
+        constexpr int kDraftLen = 4;
+        constexpr int kVocab = 32;
+        const std::array<uint8_t, kDraftLen> row_counts = {4U, 8U, 12U, 16U};
+        std::vector<int32_t> sparse_ids(static_cast<size_t>(kDraftLen * kMaxSpecSparseTopK), -1);
+        std::vector<float> sparse_probs(static_cast<size_t>(kDraftLen * kMaxSpecSparseTopK), 0.0F);
+        std::vector<float> dense_q(static_cast<size_t>(kDraftLen * kVocab), 0.0F);
+
+        for (int row = 0; row < kDraftLen; ++row) {
+            const int cnt = static_cast<int>(row_counts[static_cast<size_t>(row)]);
+            double sum = 0.0;
+            for (int m = 0; m < cnt; ++m) {
+                // Intentionally unsorted token IDs.
+                const int32_t id = ((row * 7) + ((cnt - 1 - m) * 2)) % kVocab;
+                const float w = static_cast<float>(m + 1);
+                sparse_ids[static_cast<size_t>((row * kMaxSpecSparseTopK) + m)] = id;
+                sparse_probs[static_cast<size_t>((row * kMaxSpecSparseTopK) + m)] = w;
+                sum += static_cast<double>(w);
+            }
+            for (int m = 0; m < cnt; ++m) {
+                const size_t idx = static_cast<size_t>((row * kMaxSpecSparseTopK) + m);
+                sparse_probs[idx] =
+                    static_cast<float>(static_cast<double>(sparse_probs[idx]) / sum);
+                const int32_t id = sparse_ids[idx];
+                dense_q[static_cast<size_t>((row * kVocab) + id)] += sparse_probs[idx];
+            }
+        }
+
+        // Mix 70% sparse support + 30% smooth background so zero-, partial-, and full-accept
+        // paths are all heavily exercised across 500 trials.
+        std::vector<float> target_probs(static_cast<size_t>((kDraftLen + 1) * kVocab), 0.0F);
+        for (int row = 0; row <= kDraftLen; ++row) {
+            double bg_sum = 0.0;
+            std::array<double, kVocab> bg{};
+            for (int v = 0; v < kVocab; ++v) {
+                bg[static_cast<size_t>(v)] = 1.0 + static_cast<double>(((v * 5) + (row * 3)) % 13);
+                bg_sum += bg[static_cast<size_t>(v)];
+            }
+            for (int v = 0; v < kVocab; ++v) {
+                const double bg_p = bg[static_cast<size_t>(v)] / bg_sum;
+                const double q_p =
+                    (row < kDraftLen)
+                        ? static_cast<double>(dense_q[static_cast<size_t>((row * kVocab) + v)])
+                        : bg_p;
+                target_probs[static_cast<size_t>((row * kVocab) + v)] =
+                    static_cast<float>((0.70 * q_p) + (0.30 * bg_p));
+            }
+        }
+
+        bool saw_zero_accept = false;
+        bool saw_partial_accept = false;
+        bool saw_full_accept = false;
+
+        const auto expected_resample_uniform = [](uint64_t seed, uint64_t step, int accepted_count,
+                                                  int draft_len) noexcept -> float {
+            if (accepted_count < draft_len) {
+                float u_acc = 0.0F;
+                float u_res = 0.0F;
+                philox_uniform_pair_f32(seed, step + static_cast<uint64_t>(accepted_count),
+                                        kSpecVerifyPhiloxSalt, u_acc, u_res);
+                return u_res;
+            }
+            return philox_uniform_f32(seed, step + static_cast<uint64_t>(draft_len));
+        };
+
+        for (uint64_t step = 0ULL; step < 500ULL; ++step) {
+            std::array<int32_t, kDraftLen> draft{};
+            std::array<float, kDraftLen> u_acc{};
+            for (int j = 0; j < kDraftLen; ++j) {
+                const std::span<const float> q_row(dense_q.data() + static_cast<size_t>(j * kVocab),
+                                                   static_cast<size_t>(kVocab));
+                draft[static_cast<size_t>(j)] = sample_ref_categorical(
+                    q_row, philox_uniform_f32(12345ULL, (step * 4ULL) + static_cast<uint64_t>(j)));
+                float unused_res = 0.0F;
+                philox_uniform_pair_f32(98765ULL, step + static_cast<uint64_t>(j),
+                                        kSpecVerifyPhiloxSalt, u_acc[static_cast<size_t>(j)],
+                                        unused_res);
+            }
+
+            const VerifyDecision sparse_dec =
+                verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                    .draft_tokens = draft,
+                    .target_probs = target_probs,
+                    .draft_topk_ids = sparse_ids,
+                    .draft_topk_probs = sparse_probs,
+                    .row_topk_counts = row_counts,
+                    .max_top_k = kMaxSpecSparseTopK,
+                    .vocab_size = kVocab,
+                    .seed = 98765ULL,
+                    .step_idx = step,
+                    .forced_mode = ForcedVerifyMode::Normal,
+                });
+
+            const float u_res =
+                expected_resample_uniform(98765ULL, step, sparse_dec.accepted_count, kDraftLen);
+            VerifyDecision dense_dec = make_sentinel_decision();
+            ASSERT_EQ(verify_stochastic_prefix(
+                          StochasticVerifyParams{
+                              .draft_tokens = draft,
+                              .target_probs = target_probs,
+                              .draft_probs = dense_q,
+                              .vocab_size = kVocab,
+                              .accept_uniforms = u_acc,
+                              .resample_uniform = u_res,
+                              .forced_mode = ForcedVerifyMode::Normal,
+                          },
+                          dense_dec),
+                      WARP_OK);
+
+            EXPECT_EQ(sparse_dec.accepted_count, dense_dec.accepted_count);
+            EXPECT_EQ(sparse_dec.committed_count, dense_dec.committed_count);
+            EXPECT_EQ(sparse_dec.rejected_pos, dense_dec.rejected_pos);
+            EXPECT_EQ(sparse_dec.all_drafts_accepted, dense_dec.all_drafts_accepted);
+            EXPECT_EQ(sparse_dec.bonus_or_recovery_token, dense_dec.bonus_or_recovery_token);
+            for (int i = 0; i < dense_dec.committed_count; ++i) {
+                EXPECT_EQ(sparse_dec.committed_tokens[static_cast<size_t>(i)],
+                          dense_dec.committed_tokens[static_cast<size_t>(i)]);
+            }
+
+            saw_zero_accept = saw_zero_accept || (sparse_dec.accepted_count == 0);
+            saw_partial_accept = saw_partial_accept ||
+                                 (sparse_dec.accepted_count > 0 && !sparse_dec.all_drafts_accepted);
+            saw_full_accept = saw_full_accept || sparse_dec.all_drafts_accepted;
+        }
+        EXPECT_TRUE(saw_zero_accept);
+        EXPECT_TRUE(saw_partial_accept);
+        EXPECT_TRUE(saw_full_accept);
+
+        // Duplicate IDs in a sparse row sum cleanly and match dense verify_stochastic_prefix.
+        const std::array<int32_t, 1> dup_draft = {5};
+        const std::array<int32_t, 4> dup_ids = {5, 1, 5, -1};
+        const std::array<float, 4> dup_probs = {0.25F, 0.375F, 0.375F, 0.0F};
+        const std::array<uint8_t, 1> dup_count = {4U};
+        std::array<float, kVocab> dup_dense_q{};
+        dup_dense_q[1] = 0.375F;
+        dup_dense_q[5] = 0.625F;
+        const std::span<const float> two_rows(target_probs.data(), static_cast<size_t>(2 * kVocab));
+        for (uint64_t step = 0ULL; step < 50ULL; ++step) {
+            const VerifyDecision sparse_dec =
+                verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                    .draft_tokens = dup_draft,
+                    .target_probs = two_rows,
+                    .draft_topk_ids = dup_ids,
+                    .draft_topk_probs = dup_probs,
+                    .row_topk_counts = dup_count,
+                    .max_top_k = 4,
+                    .vocab_size = kVocab,
+                    .seed = 27182ULL,
+                    .step_idx = step,
+                    .forced_mode = ForcedVerifyMode::Normal,
+                });
+            float u0 = 0.0F;
+            float u1 = 0.0F;
+            philox_uniform_pair_f32(27182ULL, step, kSpecVerifyPhiloxSalt, u0, u1);
+            const std::array<float, 1> u_acc = {u0};
+            const float u_res = expected_resample_uniform(27182ULL, step, sparse_dec.accepted_count,
+                                                          /*draft_len=*/1);
+            VerifyDecision dense_dec = make_sentinel_decision();
+            ASSERT_EQ(verify_stochastic_prefix(
+                          StochasticVerifyParams{
+                              .draft_tokens = dup_draft,
+                              .target_probs = two_rows,
+                              .draft_probs = dup_dense_q,
+                              .vocab_size = kVocab,
+                              .accept_uniforms = u_acc,
+                              .resample_uniform = u_res,
+                              .forced_mode = ForcedVerifyMode::Normal,
+                          },
+                          dense_dec),
+                      WARP_OK);
+            EXPECT_EQ(sparse_dec.accepted_count, dense_dec.accepted_count);
+            EXPECT_EQ(sparse_dec.bonus_or_recovery_token, dense_dec.bonus_or_recovery_token);
+        }
+
+        // q(d_j) == 0 and sum(q) == 0 safety fallbacks: when draft token is absent from sparse row
+        // or the sparse row carries zero mass, fall back to exact PointMass verification.
+        const std::array<int32_t, 1> unseen_draft = {31};
+        const std::array<int32_t, 4> partial_ids = {0, 1, 2, 3};
+        const std::array<float, 4> partial_probs = {0.40F, 0.30F, 0.20F, 0.10F};
+        const std::array<int32_t, 4> empty_ids = {-1, -1, -1, -1};
+        const std::array<float, 4> zero_probs = {0.0F, 0.0F, 0.0F, 0.0F};
+        const std::array<uint8_t, 1> one_row_count = {4U};
+        for (uint64_t step = 0ULL; step < 100ULL; ++step) {
+            const VerifyDecision sparse_dec =
+                verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                    .draft_tokens = unseen_draft,
+                    .target_probs = two_rows,
+                    .draft_topk_ids = partial_ids,
+                    .draft_topk_probs = partial_probs,
+                    .row_topk_counts = one_row_count,
+                    .max_top_k = 4,
+                    .vocab_size = kVocab,
+                    .seed = 31415ULL,
+                    .step_idx = step,
+                    .forced_mode = ForcedVerifyMode::Normal,
+                });
+            const VerifyDecision zero_mass_dec =
+                verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                    .draft_tokens = unseen_draft,
+                    .target_probs = two_rows,
+                    .draft_topk_ids = empty_ids,
+                    .draft_topk_probs = zero_probs,
+                    .row_topk_counts = one_row_count,
+                    .max_top_k = 4,
+                    .vocab_size = kVocab,
+                    .seed = 31415ULL,
+                    .step_idx = step,
+                    .forced_mode = ForcedVerifyMode::Normal,
+                });
+            float u0 = 0.0F;
+            float u1 = 0.0F;
+            philox_uniform_pair_f32(31415ULL, step, kSpecVerifyPhiloxSalt, u0, u1);
+            const std::array<float, 1> u_acc = {u0};
+            const float u_res = expected_resample_uniform(31415ULL, step, sparse_dec.accepted_count,
+                                                          /*draft_len=*/1);
+            VerifyDecision pm_dec = make_sentinel_decision();
+            ASSERT_EQ(verify_stochastic_prefix(
+                          StochasticVerifyParams{
+                              .draft_tokens = unseen_draft,
+                              .target_probs = two_rows,
+                              .draft_probs = {},
+                              .vocab_size = kVocab,
+                              .accept_uniforms = u_acc,
+                              .resample_uniform = u_res,
+                              .forced_mode = ForcedVerifyMode::Normal,
+                          },
+                          pm_dec),
+                      WARP_OK);
+            EXPECT_EQ(sparse_dec.accepted_count, pm_dec.accepted_count);
+            EXPECT_EQ(sparse_dec.bonus_or_recovery_token, pm_dec.bonus_or_recovery_token);
+            EXPECT_EQ(sparse_dec.committed_tokens[0], pm_dec.committed_tokens[0]);
+            EXPECT_EQ(zero_mass_dec.accepted_count, pm_dec.accepted_count);
+            EXPECT_EQ(zero_mass_dec.bonus_or_recovery_token, pm_dec.bonus_or_recovery_token);
+            EXPECT_EQ(zero_mass_dec.committed_tokens[0], pm_dec.committed_tokens[0]);
+        }
+    }
+
+    // 3) row_topk_counts[j] == 0 (PointMass disarmed, e.g. grammar-mutated) parity, forced modes,
+    //    and invalid input rejection.
+    {
+        constexpr int kDraftLen = 3;
+        constexpr int kVocab = 8;
+        const std::array<float, (kDraftLen + 1) * kVocab> target_probs = {
+            0.05F, 0.15F, 0.30F, 0.20F, 0.10F, 0.10F, 0.05F, 0.05F, // row 0
+            0.00F, 0.40F, 0.00F, 0.35F, 0.25F, 0.00F, 0.00F, 0.00F, // row 1 (grammar-masked)
+            0.25F, 0.25F, 0.15F, 0.10F, 0.10F, 0.05F, 0.05F, 0.05F, // row 2
+            0.10F, 0.10F, 0.20F, 0.20F, 0.15F, 0.10F, 0.10F, 0.05F, // bonus
+        };
+        const std::array<int32_t, kDraftLen> draft = {2, 0, 1};
+        const std::array<uint8_t, kDraftLen> zero_counts = {0U, 0U, 0U};
+
+        // Populated garbage sparse probabilities that MUST be ignored when row_topk_counts == 0.
+        std::array<int32_t, kDraftLen * 4> ignored_ids{};
+        ignored_ids.fill(2);
+        std::array<float, kDraftLen * 4> ignored_probs{};
+        ignored_probs.fill(0.25F);
+
+        for (uint64_t step = 0ULL; step < 200ULL; ++step) {
+            const VerifyDecision disarmed_empty =
+                verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                    .draft_tokens = draft,
+                    .target_probs = target_probs,
+                    .draft_topk_ids = {},
+                    .draft_topk_probs = {},
+                    .row_topk_counts = zero_counts,
+                    .max_top_k = 4,
+                    .vocab_size = kVocab,
+                    .seed = 2027ULL,
+                    .step_idx = step,
+                    .forced_mode = ForcedVerifyMode::Normal,
+                });
+            const VerifyDecision disarmed_buf =
+                verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                    .draft_tokens = draft,
+                    .target_probs = target_probs,
+                    .draft_topk_ids = ignored_ids,
+                    .draft_topk_probs = ignored_probs,
+                    .row_topk_counts = zero_counts,
+                    .max_top_k = 4,
+                    .vocab_size = kVocab,
+                    .seed = 2027ULL,
+                    .step_idx = step,
+                    .forced_mode = ForcedVerifyMode::Normal,
+                });
+
+            std::array<float, kDraftLen> u_acc{};
+            std::array<float, kDraftLen> u_res_rows{};
+            for (int j = 0; j < kDraftLen; ++j) {
+                philox_uniform_pair_f32(2027ULL, step + static_cast<uint64_t>(j),
+                                        kSpecVerifyPhiloxSalt, u_acc[static_cast<size_t>(j)],
+                                        u_res_rows[static_cast<size_t>(j)]);
+            }
+            const float u_res =
+                (disarmed_empty.accepted_count < kDraftLen)
+                    ? u_res_rows[static_cast<size_t>(disarmed_empty.accepted_count)]
+                    : philox_uniform_f32(2027ULL, step + static_cast<uint64_t>(kDraftLen));
+            VerifyDecision dense_pm = make_sentinel_decision();
+            ASSERT_EQ(verify_stochastic_prefix(
+                          StochasticVerifyParams{
+                              .draft_tokens = draft,
+                              .target_probs = target_probs,
+                              .draft_probs = {},
+                              .vocab_size = kVocab,
+                              .accept_uniforms = u_acc,
+                              .resample_uniform = u_res,
+                              .forced_mode = ForcedVerifyMode::Normal,
+                          },
+                          dense_pm),
+                      WARP_OK);
+
+            EXPECT_EQ(disarmed_empty.accepted_count, dense_pm.accepted_count);
+            EXPECT_EQ(disarmed_empty.committed_count, dense_pm.committed_count);
+            EXPECT_EQ(disarmed_empty.rejected_pos, dense_pm.rejected_pos);
+            EXPECT_EQ(disarmed_empty.bonus_or_recovery_token, dense_pm.bonus_or_recovery_token);
+            EXPECT_EQ(disarmed_buf.accepted_count, dense_pm.accepted_count);
+            EXPECT_EQ(disarmed_buf.bonus_or_recovery_token, dense_pm.bonus_or_recovery_token);
+            // Position 1 draft token 0 has p == 0 (grammar forbidden): can never be accepted, and
+            // if rejected at pos 1, emitted recovery token must be in allowed set {1, 3, 4}.
+            EXPECT_LE(disarmed_empty.accepted_count, 1);
+            if (disarmed_empty.rejected_pos == 1) {
+                const int32_t rec = disarmed_empty.bonus_or_recovery_token;
+                EXPECT_TRUE(rec == 1 || rec == 3 || rec == 4);
+            }
+        }
+
+        // ForcedVerifyMode checks match sampling_kernels.cu salt=0 draws on row 0 and bonus row K.
+        const std::array<float, kDraftLen> dummy_acc = {0.5F, 0.5F, 0.5F};
+        const VerifyDecision fz = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+            .draft_tokens = draft,
+            .target_probs = target_probs,
+            .draft_topk_ids = {},
+            .draft_topk_probs = {},
+            .row_topk_counts = zero_counts,
+            .max_top_k = 4,
+            .vocab_size = kVocab,
+            .seed = 2027ULL,
+            .step_idx = 17ULL,
+            .forced_mode = ForcedVerifyMode::ForceZeroAccept,
+        });
+        VerifyDecision fz_ref = make_sentinel_decision();
+        ASSERT_EQ(verify_stochastic_prefix(
+                      StochasticVerifyParams{
+                          .draft_tokens = draft,
+                          .target_probs = target_probs,
+                          .draft_probs = {},
+                          .vocab_size = kVocab,
+                          .accept_uniforms = dummy_acc,
+                          .resample_uniform = philox_uniform_f32(2027ULL, 17ULL),
+                          .forced_mode = ForcedVerifyMode::ForceZeroAccept,
+                      },
+                      fz_ref),
+                  WARP_OK);
+        EXPECT_EQ(fz.accepted_count, 0);
+        EXPECT_EQ(fz.committed_count, 1);
+        EXPECT_EQ(fz.rejected_pos, 0);
+        EXPECT_EQ(fz.bonus_or_recovery_token, fz_ref.bonus_or_recovery_token);
+
+        const VerifyDecision ff = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+            .draft_tokens = draft,
+            .target_probs = target_probs,
+            .draft_topk_ids = {},
+            .draft_topk_probs = {},
+            .row_topk_counts = zero_counts,
+            .max_top_k = 4,
+            .vocab_size = kVocab,
+            .seed = 2027ULL,
+            .step_idx = 17ULL,
+            .forced_mode = ForcedVerifyMode::ForceFullAccept,
+        });
+        VerifyDecision ff_ref = make_sentinel_decision();
+        ASSERT_EQ(verify_stochastic_prefix(
+                      StochasticVerifyParams{
+                          .draft_tokens = draft,
+                          .target_probs = target_probs,
+                          .draft_probs = {},
+                          .vocab_size = kVocab,
+                          .accept_uniforms = dummy_acc,
+                          .resample_uniform =
+                              philox_uniform_f32(2027ULL, 17ULL + static_cast<uint64_t>(kDraftLen)),
+                          .forced_mode = ForcedVerifyMode::ForceFullAccept,
+                      },
+                      ff_ref),
+                  WARP_OK);
+        EXPECT_EQ(ff.accepted_count, kDraftLen);
+        EXPECT_EQ(ff.committed_count, kDraftLen + 1);
+        EXPECT_TRUE(ff.all_drafts_accepted);
+        EXPECT_EQ(ff.bonus_or_recovery_token, ff_ref.bonus_or_recovery_token);
+
+        // Negative validation checks return default empty VerifyDecision safely.
+        const std::array<uint8_t, kDraftLen> bad_counts = {5U, 0U, 0U};
+        const VerifyDecision inv_cnt = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+            .draft_tokens = draft,
+            .target_probs = target_probs,
+            .draft_topk_ids = ignored_ids,
+            .draft_topk_probs = ignored_probs,
+            .row_topk_counts = bad_counts,
+            .max_top_k = 4,
+            .vocab_size = kVocab,
+        });
+        EXPECT_EQ(inv_cnt.committed_count, 0);
+        EXPECT_EQ(inv_cnt.bonus_or_recovery_token, -1);
+
+        const std::array<uint8_t, 1> one_cnt = {2U};
+        const std::array<int32_t, 1> one_draft = {1};
+        const std::array<int32_t, 2> bad_ids = {0, kVocab};
+        const std::array<float, 2> ok_probs = {0.5F, 0.5F};
+        const VerifyDecision inv_id = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+            .draft_tokens = one_draft,
+            .target_probs = std::span<const float>(target_probs.data(), 2U * kVocab),
+            .draft_topk_ids = bad_ids,
+            .draft_topk_probs = ok_probs,
+            .row_topk_counts = one_cnt,
+            .max_top_k = 2,
+            .vocab_size = kVocab,
+        });
+        EXPECT_EQ(inv_id.committed_count, 0);
+
+        const std::array<int32_t, 2> ok_ids = {0, 1};
+        const std::array<float, 2> bad_sum_probs = {0.8F, 0.5F};
+        const VerifyDecision inv_sum = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+            .draft_tokens = one_draft,
+            .target_probs = std::span<const float>(target_probs.data(), 2U * kVocab),
+            .draft_topk_ids = ok_ids,
+            .draft_topk_probs = bad_sum_probs,
+            .row_topk_counts = one_cnt,
+            .max_top_k = 2,
+            .vocab_size = kVocab,
+        });
+        EXPECT_EQ(inv_sum.committed_count, 0);
+    }
+}
+
+TEST(SpeculativeCoreTest, VerifyStochasticSparseTopKTruncatedRenormalizationAndPhiloxSalt) {
+    // 1) Truncated sparse Top-K with sum(q) < 1 must renormalize q_tilde to sum == 1 so rejection
+    //    sampling remains strictly lossless when D ~ q_full. Exact counterexample:
+    //    p = [0.2, 0.2, 0.6], q_full = [0.5, 0.0, 0.5], truncated Top-1 sparse row {0: 0.5}.
+    {
+        constexpr int kVocab = 3;
+        constexpr uint64_t kTrials = 60000ULL;
+        constexpr double kTvdLimit = 0.015;
+
+        const std::array<float, kVocab> target_p = {0.2F, 0.2F, 0.6F};
+        const std::array<float, kVocab> q_full = {0.5F, 0.0F, 0.5F};
+        std::array<float, kVocab * 2> two_row_p{};
+        std::ranges::copy(target_p, two_row_p.begin());
+        std::ranges::copy(target_p, two_row_p.begin() + kVocab);
+
+        const std::array<int32_t, 1> top1_ids = {0};
+        const std::array<float, 1> top1_probs = {0.5F};
+        const std::array<uint8_t, 1> row_counts = {1U};
+        std::array<uint64_t, kVocab> counts{};
+
+        for (uint64_t t = 0ULL; t < kTrials; ++t) {
+            const int32_t draft_tok =
+                sample_ref_categorical(q_full, philox_uniform_f32(9001ULL, t));
+            const std::array<int32_t, 1> draft = {draft_tok};
+            const VerifyDecision dec = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                .draft_tokens = draft,
+                .target_probs = two_row_p,
+                .draft_topk_ids = top1_ids,
+                .draft_topk_probs = top1_probs,
+                .row_topk_counts = row_counts,
+                .max_top_k = 1,
+                .vocab_size = kVocab,
+                .seed = 2027ULL,
+                .step_idx = t,
+                .forced_mode = ForcedVerifyMode::Normal,
+            });
+            ASSERT_GE(dec.committed_count, 1);
+            ++counts[static_cast<size_t>(dec.committed_tokens[0])];
+        }
+
+        const DistributionDistance dist = compute_distribution_distance(counts, kTrials, target_p);
+        EXPECT_LT(dist.tvd, kTvdLimit);
+        const DistributionDistance red = compute_distribution_distance(counts, kTrials, q_full);
+        EXPECT_GT(red.tvd, 0.25);
+    }
+
+    // 2) Bit-exact Philox salt separation from philox_uniform_f32(seed, step_idx) at j = 0.
+    EXPECT_EQ(kSpecVerifyPhiloxSalt, 0x53504543U);
+    constexpr std::array<uint64_t, 4> kSeeds = {0ULL, 1ULL, 42ULL, 0xDEADBEEFCAFEBABEULL};
+    constexpr std::array<uint64_t, 4> kSteps = {0ULL, 1ULL, 17ULL, (1ULL << 33U) + 7ULL};
+    for (const uint64_t seed : kSeeds) {
+        for (const uint64_t step : kSteps) {
+            float u0_zero = -1.0F;
+            float u1_zero = -1.0F;
+            philox_uniform_pair_f32(seed, step, 0U, u0_zero, u1_zero);
+            const float u_cand = philox_uniform_f32(seed, step);
+            EXPECT_EQ(u0_zero, u_cand);
+            EXPECT_GE(u0_zero, 0.0F);
+            EXPECT_LT(u0_zero, 1.0F);
+            EXPECT_GE(u1_zero, 0.0F);
+            EXPECT_LT(u1_zero, 1.0F);
+
+            float u_acc = -1.0F;
+            float u_res = -1.0F;
+            philox_uniform_pair_f32(seed, step, kSpecVerifyPhiloxSalt, u_acc, u_res);
+            EXPECT_GE(u_acc, 0.0F);
+            EXPECT_LT(u_acc, 1.0F);
+            EXPECT_GE(u_res, 0.0F);
+            EXPECT_LT(u_res, 1.0F);
+            EXPECT_NE(u_acc, u_cand);
+            EXPECT_NE(u_res, u_cand);
+            EXPECT_NE(u_acc, u_res);
+        }
+    }
+
+    // 3) Statistical independence when D is drawn from philox_uniform_f32(seed, step_idx) using
+    //    the exact same (seed, step_idx) passed to verify_stochastic_sparse_topk_prefix (a salt
+    //    collision at j = 0 would produce TVD ~ 0.20 instead of < 0.015).
+    {
+        constexpr int kVocab = 3;
+        constexpr uint64_t kTrials = 60000ULL;
+        constexpr uint64_t kSharedSeed = 424242ULL;
+        constexpr double kTvdLimit = 0.015;
+
+        const std::array<float, kVocab> target_p = {0.2F, 0.3F, 0.5F};
+        const std::array<float, kVocab> draft_q = {0.5F, 0.5F, 0.0F};
+        std::array<float, kVocab * 2> two_row_p{};
+        std::ranges::copy(target_p, two_row_p.begin());
+        std::ranges::copy(target_p, two_row_p.begin() + kVocab);
+
+        const std::array<int32_t, 2> sparse_ids = {0, 1};
+        const std::array<float, 2> sparse_probs = {0.5F, 0.5F};
+        const std::array<uint8_t, 1> row_counts = {2U};
+        std::array<uint64_t, kVocab> counts{};
+
+        for (uint64_t t = 0ULL; t < kTrials; ++t) {
+            const int32_t draft_tok =
+                sample_ref_categorical(draft_q, philox_uniform_f32(kSharedSeed, t));
+            const std::array<int32_t, 1> draft = {draft_tok};
+            const VerifyDecision dec = verify_stochastic_sparse_topk_prefix(SparseTopKVerifyParams{
+                .draft_tokens = draft,
+                .target_probs = two_row_p,
+                .draft_topk_ids = sparse_ids,
+                .draft_topk_probs = sparse_probs,
+                .row_topk_counts = row_counts,
+                .max_top_k = 2,
+                .vocab_size = kVocab,
+                .seed = kSharedSeed,
+                .step_idx = t,
+                .forced_mode = ForcedVerifyMode::Normal,
+            });
+            ASSERT_GE(dec.committed_count, 1);
+            ++counts[static_cast<size_t>(dec.committed_tokens[0])];
+        }
+
+        const DistributionDistance dist = compute_distribution_distance(counts, kTrials, target_p);
+        EXPECT_LT(dist.tvd, kTvdLimit);
+        const DistributionDistance red = compute_distribution_distance(counts, kTrials, draft_q);
+        EXPECT_GT(red.tvd, 0.45);
+    }
+}
+
 } // namespace
 } // namespace warp::speculative

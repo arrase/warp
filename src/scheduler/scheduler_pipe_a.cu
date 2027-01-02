@@ -445,6 +445,10 @@ build_draft_policy_config(PipeAModelBackend& backend, const SchedulerConfig& cfg
         cfg.is_hybrid_elastic || !backend.attn_geometry().supports_full_resident_graphs;
     const speculative::NeuralDrafter* drafter = backend.neural_drafter();
     p.has_neural_drafter = (drafter != nullptr && drafter->is_ready());
+    p.neural_cost_model = (drafter != nullptr) ? drafter->cost_model()
+                                               : speculative::DraftCostModel::AutoregressiveLinear;
+    p.suffix_override_min_len =
+        (p.neural_cost_model == speculative::DraftCostModel::FixedBlock) ? 4 : 0;
     return p;
 }
 
@@ -1029,7 +1033,8 @@ void SchedulerPipeA::release_spec_resources() noexcept {
 }
 
 warp_status_t SchedulerPipeA::ensure_spec_resources() {
-    const bool need_xnorm = (backend_->neural_drafter() != nullptr);
+    const speculative::NeuralDrafter* const drafter = backend_->neural_drafter();
+    const bool need_xnorm = (drafter != nullptr && drafter->requires_target_x_norm());
     if (spec_device_buf_.data != nullptr && spec_host_buf_.data != nullptr &&
         spec_alloc_max_batch_ == config_.max_batch && spec_alloc_max_rows_ == max_bucket_rows_ &&
         spec_alloc_has_xnorm_ == need_xnorm) {
@@ -1185,12 +1190,13 @@ warp_status_t SchedulerPipeA::ensure_spec_draft_logits_buffer(int rows) {
 }
 
 void SchedulerPipeA::sync_speculative_state_after_reconfigure() {
+    const speculative::NeuralDrafter* const drafter = backend_->neural_drafter();
+    const bool need_xnorm = (drafter != nullptr && drafter->requires_target_x_norm());
     if (active_speculative_mode() == WARP_SPECULATIVE_DISABLED) {
         release_spec_resources();
     } else if (spec_device_buf_.data != nullptr &&
                (spec_alloc_max_batch_ != config_.max_batch ||
-                spec_alloc_max_rows_ != max_bucket_rows_ ||
-                spec_alloc_has_xnorm_ != (backend_->neural_drafter() != nullptr))) {
+                spec_alloc_max_rows_ != max_bucket_rows_ || spec_alloc_has_xnorm_ != need_xnorm)) {
         release_spec_resources();
     }
     suffix_drafter_ = std::make_unique<speculative::SuffixDrafter>(
@@ -1461,6 +1467,9 @@ void SchedulerPipeA::clear_slot_runtime(size_t slot_idx) noexcept {
             if (RecurrentPrefixHooks* const hooks = backend_->recurrent_prefix_hooks();
                 hooks != nullptr) {
                 hooks->on_slot_released(slot_idx, slot_rt_[slot_idx].request_id);
+            } else if (speculative::NeuralDrafter* const drafter = backend_->neural_drafter();
+                       drafter != nullptr && drafter->is_ready() && drafter->uses_layer_taps()) {
+                (void)drafter->on_slot_reset(static_cast<int>(slot_idx), nullptr);
             }
         }
         slot_rt_[slot_idx] = SlotRuntime{};
@@ -2052,11 +2061,21 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
 
     const bool has_recurrent = backend_->attn_geometry().has_recurrent_state;
     RecurrentPrefixHooks* const rec_hooks = backend_->recurrent_prefix_hooks();
+    speculative::NeuralDrafter* const drafter = backend_->neural_drafter();
+    const bool uses_layer_taps =
+        (drafter != nullptr && drafter->is_ready() && drafter->uses_layer_taps());
     if (!rt.backend_slot_allocated) {
         if (rec_hooks != nullptr) {
             const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
             if (const warp_status_t st =
                     rec_hooks->on_slot_allocated(plan.slot_idx, slot.request_id, stream_);
+                st != WARP_OK) {
+                return st;
+            }
+        } else if (uses_layer_taps) {
+            const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+            if (const warp_status_t st =
+                    drafter->on_slot_reset(static_cast<int>(plan.slot_idx), stream_);
                 st != WARP_OK) {
                 return st;
             }
@@ -2073,6 +2092,13 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             restore_st =
                 rec_hooks->on_prefix_hit_restore(plan.slot_idx, *slot.kv_state.matched_prefix_hash,
                                                  slot.prefix_hit_tokens, restored_delta, stream_);
+            if (restore_st != WARP_OK) {
+                (void)cudaStreamSynchronize(stream_);
+            }
+        } else if (uses_layer_taps) {
+            const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+            restore_st = drafter->on_prefix_hit_restore(static_cast<int>(plan.slot_idx),
+                                                        slot.prefix_hit_tokens, stream_);
             if (restore_st != WARP_OK) {
                 (void)cudaStreamSynchronize(stream_);
             }
@@ -2154,10 +2180,18 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
 
     MediaReleaseGuard media_release_guard(*backend_, plan.request_id, rt.has_backend_media);
 
+    if (uses_layer_taps && plan.q_offset == slot.prefix_hit_tokens) {
+        if (const warp_status_t st =
+                drafter->note_prompt(static_cast<int>(plan.slot_idx), slot.prompt_span());
+            st != WARP_OK) {
+            return st;
+        }
+    }
+
     const bool run_sampling = plan.is_final_prompt_chunk && slot.max_new_tokens > 0;
     const bool capture_prefill_xnorm = run_sampling &&
                                        (active_speculative_mode() != WARP_SPECULATIVE_DISABLED) &&
-                                       (backend_->neural_drafter() != nullptr);
+                                       (drafter != nullptr && drafter->requires_target_x_norm());
     if (capture_prefill_xnorm) {
         if (const warp_status_t st = ensure_spec_resources(); st != WARP_OK) {
             return st;
@@ -2280,6 +2314,14 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
                                        sync_on_exit.armed_flag());
             st != WARP_OK) {
             return st;
+        }
+        if (uses_layer_taps) {
+            if (const warp_status_t st = drafter->commit_prefill_taps(
+                    static_cast<int>(plan.slot_idx), static_cast<int>(slot.prompt_span().size()),
+                    plan.q_offset, plan.chunk_len, stream_);
+                st != WARP_OK) {
+                return st;
+            }
         }
 
         if (run_sampling) {
@@ -2504,8 +2546,9 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         }
     }
 
+    speculative::NeuralDrafter* const drafter = backend_->neural_drafter();
     const bool capture_decode_xnorm = (active_speculative_mode() != WARP_SPECULATIVE_DISABLED) &&
-                                      (backend_->neural_drafter() != nullptr);
+                                      (drafter != nullptr && drafter->requires_target_x_norm());
     if (capture_decode_xnorm) {
         if (const warp_status_t st = ensure_spec_resources(); st != WARP_OK) {
             return st;
@@ -2679,6 +2722,20 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
             .mutate_state = true,
             .is_speculative_verify = false,
         };
+        if (drafter != nullptr && drafter->is_ready() && drafter->uses_layer_taps()) {
+            if (cooperative_preempt_enabled() &&
+                preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+                if (const warp_status_t y_st =
+                        maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                    y_st != WARP_OK) {
+                    return y_st;
+                }
+                sync_on_exit.arm();
+            }
+            if (const warp_status_t fst = drafter->flush_pending_taps(stream_); fst != WARP_OK) {
+                return fst;
+            }
+        }
         if (const warp_status_t st = launch_decode_forward(eager_args, launch_graph, bucket_rows,
                                                            exec_guard, sync_on_exit.armed_flag());
             st != WARP_OK) {
@@ -2924,9 +2981,64 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
     }
 
     const warp_status_t commit_st = backend_->on_slots_committed(commits, stream_);
+    warp_status_t tap_st = WARP_OK;
+    if (commit_st == WARP_OK && drafter != nullptr && drafter->is_ready() &&
+        drafter->uses_layer_taps()) {
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+        std::vector<int> slot_rem(slot_count, 0);
+        std::vector<int> slot_row_off(slot_count, 0);
+        std::vector<int> slot_pos0(slot_count, 0);
+        bool any_remaining = false;
+        for (size_t s = 0U; s < slot_count; ++s) {
+            if (slot_released_flags[s] != 0U) {
+                continue;
+            }
+            const DecodeSlotSlice sl = plan.slot_slices.empty()
+                                           ? DecodeSlotSlice{.slot_idx = plan.slot_indices[s],
+                                                             .start_row = static_cast<int>(s),
+                                                             .row_count = 1,
+                                                             .ff_token_count = 0,
+                                                             .sample_last_row = true}
+                                           : plan.slot_slices[s];
+            if (sl.row_count > 0) {
+                slot_rem[s] = sl.row_count;
+                slot_row_off[s] = sl.start_row;
+                slot_pos0[s] = slot_kv_after[s] - sl.row_count;
+                any_remaining = true;
+            }
+        }
+        std::vector<speculative::NeuralCommitTapDesc> tap_batch;
+        tap_batch.reserve(slot_count);
+        while (any_remaining && tap_st == WARP_OK) {
+            tap_batch.clear();
+            any_remaining = false;
+            for (size_t s = 0U; s < slot_count; ++s) {
+                if (slot_rem[s] <= 0) {
+                    continue;
+                }
+                const int chunk = std::min(slot_rem[s], speculative::kMaxSpecVerifyTokens);
+                tap_batch.push_back(speculative::NeuralCommitTapDesc{
+                    .slot_idx = static_cast<int>(plan.slot_indices[s]),
+                    .decode_row_offset = slot_row_off[s],
+                    .commit_pos0 = slot_pos0[s],
+                    .committed_tokens = chunk,
+                });
+                slot_row_off[s] += chunk;
+                slot_pos0[s] += chunk;
+                slot_rem[s] -= chunk;
+                if (slot_rem[s] > 0) {
+                    any_remaining = true;
+                }
+            }
+            if (!tap_batch.empty()) {
+                tap_st = drafter->on_slots_committed_taps(tap_batch, stream_);
+            }
+        }
+    }
     warp_status_t snap_st = WARP_OK;
     if (RecurrentPrefixHooks* const rec_hooks = backend_->recurrent_prefix_hooks();
-        commit_st == WARP_OK && rec_hooks != nullptr && published_prefixes.size() == slot_count) {
+        commit_st == WARP_OK && tap_st == WARP_OK && rec_hooks != nullptr &&
+        published_prefixes.size() == slot_count) {
         const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         for (size_t s = 0U; s < slot_count; ++s) {
             const size_t slot_idx = plan.slot_indices[s];
@@ -2956,6 +3068,9 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
     }
     if (commit_st != WARP_OK) {
         return commit_st;
+    }
+    if (tap_st != WARP_OK) {
+        return tap_st;
     }
     if (snap_st != WARP_OK) {
         return snap_st;
@@ -2997,6 +3112,9 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
         std::array<int32_t, static_cast<size_t>(speculative::kMaxSpecDraftTokens)> tokens{};
         int draft_len = 0;
         const float* d_draft_logits = nullptr;
+        const int32_t* d_draft_topk_ids = nullptr;
+        const float* d_draft_topk_probs = nullptr;
+        uint8_t draft_topk_k = 0U;
         uint64_t drafter_time_us = 0ULL;
         bool grammar_active = false;
         bool is_idle_fork = false;
@@ -3043,9 +3161,11 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             continue;
         }
 
-        const bool can_use_neural = neural_ready && rt.has_last_x_norm &&
-                                    d_slot_last_x_norm_ != nullptr && slot.kv_len > 0 &&
-                                    slot.last_token_id >= 0 && slot.last_token_id < vocab_size;
+        const bool can_use_neural = neural_ready &&
+                                    (!drafter->requires_target_x_norm() ||
+                                     (rt.has_last_x_norm && d_slot_last_x_norm_ != nullptr)) &&
+                                    slot.kv_len > 0 && slot.last_token_id >= 0 &&
+                                    slot.last_token_id < vocab_size;
         const speculative::DraftPolicyRequest pol_req{
             .slot_idx = slot_idx,
             .max_draft_len = slot_max_k,
@@ -3059,7 +3179,11 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             decisions[s].target_k == 0) {
             if (can_use_neural) {
                 decisions[s].source = speculative::DraftSource::Neural;
-                decisions[s].target_k = std::min(4, slot_max_k);
+                const int forced_width =
+                    (drafter->cost_model() == speculative::DraftCostModel::FixedBlock)
+                        ? drafter->max_draft_tokens()
+                        : 4;
+                decisions[s].target_k = std::min(forced_width, slot_max_k);
             } else if (suffix_drafter_ != nullptr) {
                 speculative::DraftProposal forced_prop{};
                 if (suffix_drafter_->propose(slot_idx, slot_max_k, forced_prop) &&
@@ -3120,13 +3244,15 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             }
         }
 
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+        auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         std::byte* h_base = host_stage_ptr();
-        for (const size_t s : neural_plan_indices) {
-            const size_t slot_idx = draft_plans[s].slot_idx;
-            pack_slot_block_tables(slot_idx, core_.slot(slot_idx).kv_state);
+        if (frozen_views.last_swa_group_idx >= 0 || frozen_views.last_global_group_idx >= 0) {
+            for (const size_t s : neural_plan_indices) {
+                const size_t slot_idx = draft_plans[s].slot_idx;
+                pack_slot_block_tables(slot_idx, core_.slot(slot_idx).kv_state);
+            }
         }
 
         const uint32_t* d_last_swa_tbl = nullptr;
@@ -3178,6 +3304,11 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                 (forced_verify_mode_ == speculative::ForcedVerifyMode::Normal) &&
                 (sp.temperature > 0.0F) && (sp.top_k != 1) &&
                 drafter->provides_draft_distributions();
+            const bool want_sparse_topk =
+                (forced_verify_mode_ == speculative::ForcedVerifyMode::Normal) &&
+                (sp.temperature > 0.0F) && (sp.top_k != 1) &&
+                drafter->provides_sparse_topk_distributions();
+            const bool want_stochastic = want_probs || want_sparse_topk;
             float* logits_dst = nullptr;
             if (want_probs && prob_slot_count > 1) {
                 logits_dst =
@@ -3192,19 +3323,33 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                 .anchor_position = slot.kv_len + rt.mrope_position_delta,
                 .kv_len_before = slot.kv_len,
                 .anchor_token_id = slot.last_token_id,
-                .d_target_x_norm = dev_slot_last_x_norm(dp.slot_idx),
-                .d_swa_block_table = d_last_swa_tbl,
-                .d_global_block_table = d_last_global_tbl,
-                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                .d_target_x_norm =
+                    (d_slot_last_x_norm_ != nullptr) ? dev_slot_last_x_norm(dp.slot_idx) : nullptr,
+                .kv =
+                    speculative::NeuralDraftKvViews{
+                        .d_swa_block_table = d_last_swa_tbl,
+                        .d_global_block_table = d_last_global_tbl,
+                        .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+                        .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                    },
                 .output_draft_probs = want_probs,
+                .output_sparse_topk = want_sparse_topk,
                 .d_draft_logits_out = logits_dst,
-                .temperature = want_probs ? sp.temperature : 0.0F,
-                .seed = want_probs ? sp.seed : 0ULL,
-                .step_idx = want_probs ? static_cast<uint64_t>(slot.generated_tokens) : 0ULL,
+                .temperature = want_stochastic ? sp.temperature : 0.0F,
+                .seed = want_stochastic ? sp.seed : 0ULL,
+                .step_idx = want_stochastic ? static_cast<uint64_t>(slot.generated_tokens) : 0ULL,
             });
         }
 
+        if (cooperative_preempt_enabled() &&
+            preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+            if (const warp_status_t y_st =
+                    maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                y_st != WARP_OK) {
+                return y_st;
+            }
+            sync_on_exit.arm();
+        }
         std::vector<speculative::NeuralDraftResult> neural_outs(neural_reqs.size());
         if (const warp_status_t st = drafter->draft_batch(neural_reqs, neural_outs, stream_);
             st != WARP_OK) {
@@ -3221,6 +3366,9 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                 dp.tokens[static_cast<size_t>(j)] = res.proposal.token_ids[static_cast<size_t>(j)];
             }
             dp.d_draft_logits = res.d_draft_logits;
+            dp.d_draft_topk_ids = res.d_draft_topk_ids;
+            dp.d_draft_topk_probs = res.d_draft_topk_probs;
+            dp.draft_topk_k = res.draft_topk_k;
             dp.drafter_time_us = res.drafter_time_us;
         }
     }
@@ -3411,6 +3559,14 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                 (dp != nullptr && dp->source == speculative::DraftSource::Neural)
                     ? dp->d_draft_logits
                     : nullptr;
+            const bool grammar_disarms_sparse =
+                (slot_needs_mask[s] != 0U) || (dp != nullptr && dp->grammar_truncated);
+            const uint8_t slot_topk_k =
+                (!grammar_disarms_sparse && dp != nullptr &&
+                 dp->source == speculative::DraftSource::Neural && dp->draft_topk_k > 0U &&
+                 dp->d_draft_topk_ids != nullptr && dp->d_draft_topk_probs != nullptr)
+                    ? dp->draft_topk_k
+                    : 0U;
 
             for (int j = 0; j < sl.row_count; ++j) {
                 const int r = sl.start_row + j;
@@ -3422,7 +3578,20 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                         ? (slot_draft_logits +
                            (static_cast<size_t>(j) * static_cast<size_t>(vocab_size)))
                         : nullptr;
-                const bool use_full = (row_draft_logits != nullptr);
+                const bool use_sparse_topk = is_draft_row && (slot_topk_k > 0U);
+                const int32_t* row_topk_ids =
+                    use_sparse_topk ? (dp->d_draft_topk_ids +
+                                       (static_cast<size_t>(j) * static_cast<size_t>(slot_topk_k)))
+                                    : nullptr;
+                const float* row_topk_probs =
+                    use_sparse_topk ? (dp->d_draft_topk_probs +
+                                       (static_cast<size_t>(j) * static_cast<size_t>(slot_topk_k)))
+                                    : nullptr;
+                const bool use_full = (!use_sparse_topk) && (row_draft_logits != nullptr);
+                const sampling::SpecRejectMode reject_mode =
+                    use_sparse_topk ? sampling::SpecRejectMode::SparseTopK
+                                    : (use_full ? sampling::SpecRejectMode::FullDistribution
+                                                : sampling::SpecRejectMode::PointMass);
 
                 h_spec_params[r] = sampling::SpecVerifyRowParams{
                     .sample_params =
@@ -3444,10 +3613,11 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                     .draft_token_id = draft_tok,
                     .d_draft_logits = row_draft_logits,
                     .draft_temperature = (sp.temperature > 0.0F) ? sp.temperature : 1.0F,
-                    .reject_mode =
-                        static_cast<uint8_t>(use_full ? sampling::SpecRejectMode::FullDistribution
-                                                      : sampling::SpecRejectMode::PointMass),
+                    .reject_mode = static_cast<uint8_t>(reject_mode),
                     .forced_mode = static_cast<uint8_t>(forced_verify_mode_),
+                    .d_draft_topk_ids = row_topk_ids,
+                    .d_draft_topk_probs = row_topk_probs,
+                    .draft_topk_k = static_cast<uint8_t>(use_sparse_topk ? slot_topk_k : 0U),
                 };
             }
         }
@@ -3491,6 +3661,20 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             .mutate_state = true,
             .is_speculative_verify = true,
         };
+        if (drafter != nullptr && drafter->is_ready() && drafter->uses_layer_taps()) {
+            if (cooperative_preempt_enabled() &&
+                preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+                if (const warp_status_t y_st =
+                        maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                    y_st != WARP_OK) {
+                    return y_st;
+                }
+                sync_on_exit.arm();
+            }
+            if (const warp_status_t fst = drafter->flush_pending_taps(stream_); fst != WARP_OK) {
+                return fst;
+            }
+        }
         if (const warp_status_t st = launch_decode_forward(eager_args, launch_graph, bucket_rows,
                                                            exec_guard, sync_on_exit.armed_flag());
             st != WARP_OK) {
@@ -3593,6 +3777,16 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
         }
 
         // ---- Stage 3b: GPU Lossless Speculative Verification & Residual Resampling ----
+        if (cooperative_preempt_enabled() &&
+            preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+            if (const warp_status_t y_st =
+                    maybe_yield_for_pipe_b(exec_guard, sync_on_exit.armed_flag());
+                y_st != WARP_OK) {
+                rollback_spec_llg();
+                return y_st;
+            }
+            sync_on_exit.arm();
+        }
         {
             const PdlScope pdl_scope;
             const auto* d_bias_entries = reinterpret_cast<const sampling::LogitBiasEntry*>(
@@ -3876,6 +4070,11 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
     }
 
     std::vector<SlotCommitDesc> commits(slot_count);
+    std::vector<speculative::NeuralCommitTapDesc> tap_commits;
+    const bool commit_taps = (neural_ready && drafter->uses_layer_taps());
+    if (commit_taps) {
+        tap_commits.reserve(slot_count);
+    }
     {
         const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         for (size_t s = 0U; s < slot_count; ++s) {
@@ -3909,6 +4108,14 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
                         std::span<const int32_t>(cb.tokens.data(),
                                                  static_cast<size_t>(cr.actual_committed_count)));
                 }
+                if (commit_taps) {
+                    tap_commits.push_back(speculative::NeuralCommitTapDesc{
+                        .slot_idx = static_cast<int>(sl.slot_idx),
+                        .decode_row_offset = sl.start_row,
+                        .commit_pos0 = cr.kv_len_after - cr.actual_committed_count,
+                        .committed_tokens = cr.actual_committed_count,
+                    });
+                }
                 if (d_decode_x_norm_buf_ != nullptr && d_slot_last_x_norm_ != nullptr) {
                     const int last_row = sl.start_row + cr.actual_committed_count - 1;
                     const uint16_t* src_row =
@@ -3928,9 +4135,14 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
     }
 
     const warp_status_t be_commit_st = backend_->on_slots_committed(commits, stream_);
+    warp_status_t tap_st = WARP_OK;
+    if (be_commit_st == WARP_OK && !tap_commits.empty()) {
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+        tap_st = drafter->on_slots_committed_taps(tap_commits, stream_);
+    }
     warp_status_t snap_st = WARP_OK;
     if (RecurrentPrefixHooks* const rec_hooks = backend_->recurrent_prefix_hooks();
-        be_commit_st == WARP_OK && rec_hooks != nullptr) {
+        be_commit_st == WARP_OK && tap_st == WARP_OK && rec_hooks != nullptr) {
         const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         for (size_t s = 0U; s < slot_count; ++s) {
             const DecodeSlotSlice& sl = plan.slot_slices[s];
@@ -3960,6 +4172,9 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
     }
     if (be_commit_st != WARP_OK) {
         return be_commit_st;
+    }
+    if (tap_st != WARP_OK) {
+        return tap_st;
     }
     if (snap_st != WARP_OK) {
         return snap_st;
@@ -4422,6 +4637,13 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                     .trace_hooks = trace_hooks_,
                 };
 
+                if (speculative::NeuralDrafter* const drafter = backend_->neural_drafter();
+                    drafter != nullptr && drafter->is_ready() && drafter->uses_layer_taps()) {
+                    if (const warp_status_t fst = drafter->flush_pending_taps(stream_);
+                        fst != WARP_OK) {
+                        return fst;
+                    }
+                }
                 {
                     const PdlScope pdl_scope;
                     if (const warp_status_t st =
@@ -5158,6 +5380,8 @@ EngineMemorySnapshot SchedulerPipeA::memory_snapshot() const noexcept {
         .pinned_staging_bytes = pinned_staging,
         .vram_moe_bytes = be_mem.vram_moe_bytes,
         .vram_drafter_bytes = be_mem.vram_drafter_bytes,
+        .pinned_drafter_bytes = be_mem.pinned_drafter_bytes,
+        .vram_drafter_slot_bytes = be_mem.vram_drafter_slot_bytes,
         .vram_vision_bytes = be_mem.vram_vision_bytes,
         .pinned_vision_bytes = be_mem.pinned_vision_bytes,
         .vram_gdn_bytes = be_mem.vram_gdn_bytes,

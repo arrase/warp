@@ -70,6 +70,8 @@ typedef struct warp_feasibility_model_spec_t {
     uint64_t ple_iouring_ram_bytes;
     uint32_t qsa_indexer_head_dim;
     uint32_t qsa_indexer_compress_ratio;
+    uint64_t pinned_drafter_bytes;
+    uint64_t vram_drafter_slot_bytes;
 } warp_feasibility_model_spec_t;
 
 typedef struct warp_feasibility_budget_t {

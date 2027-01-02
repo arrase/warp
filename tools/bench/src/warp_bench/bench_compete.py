@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Multi-scenario config-driven OpenAI HTTP/SSE competitive benchmark comparator (`compete_v1`).
 
-Supports reproducible head-to-head comparisons across `warp`, `basalt v0.8.0`, `llama.cpp`, `vLLM`,
-`SGLang`, and `TensorRT-LLM` for:
+Supports reproducible head-to-head comparisons across `warp`, `basalt`, and generic OpenAI HTTP/SSE
+serving engines for:
 
 - **Scenario 1 (`--scenario 1`, `--scenario 1 --include-speculative`, `--scenario 1_mtp`):**
   Dense `gemma4:12b-it-qat` (`B = 1, 4`), prefill `512 / 4096 / 32768`, decode `256` tokens on
   standard and realistic prose/code corpora (MTP OFF and MTP + `SuffixDrafter` ON).
 - **Scenario 2 (`--scenario 2`):**
-  MoE `gemma4:26b-a4b-it-qat` (spilled 16-24 GB `HYBRID_ELASTIC` and resident 32-96 GB
-  `FULL_RESIDENT`), prefill `4096 / 32768`, decode `B = 1, 2` on realistic prose & code corpora
-  (`tg256_b1_prose`, `tg256_b1_code`, `tg256_b2_prose`, `tg256_b2_code`), reporting `tok/s`,
-  `TTFT`, `ITL p50/p95`, `MBU%`, peak VRAM + Host RAM (`rss_peak_mib`), speculative `tau`,
+  MoE `gemma4:26b-a4b-it-qat` (`scenario_2_moe_26b`) and `qwen4:35b-a3b` (`scenario_2_moe_qwen4_35b`,
+  DFlash 2 OFF vs ON against `basalt`), prefill `4096 / 32768`, decode `B = 1, 2` on realistic prose
+  & code corpora (`tg256_b1_prose`, `tg256_b1_code`, `tg256_b2_prose`, `tg256_b2_code`), reporting
+  `tok/s`, `TTFT`, `ITL p50/p95`, `MBU%`, peak VRAM + Host RAM (`rss_peak_mib`), speculative `tau`,
   `drafter_ms_per_step`, `moe_gpu_pct` / `moe_cpu_pct`, and matched quality gate metadata.
+- **Scenario 3 (`--scenario 3`):**
+  Long Context (`32K` / `128K`) & Prefix Cache (`scenario_3_long_context_prefix_cache`) for
+  `qwen4:35b-a3b` (and `gemma4:12b-it-qat`), measuring cold vs. warm Prefix Cache hit `TTFT`,
+  cache speedup, deep-context decode `ITL p50/p95` and `tok/s`, peak VRAM + Host RAM, and KV cache
+  footprint with graceful refusal handling on constrained VRAM.
 - **Scenario 5 (`--scenario 5`):**
   E2E Multimodal Image + Audio across chat (`mm_chat_vision_single`, `mm_chat_audio_30s`) and
   trimodal embeddings (`mm_embed_trimodal`), gracefully recording `"status": "unsupported"` for
@@ -54,6 +59,10 @@ from warp_bench.bench_serve import (
     GEMMA4_26B_GLOBAL_KV_BYTES_PER_TOKEN,
     GEMMA4_26B_SWA_KV_BYTES_PER_TOKEN,
     GEMMA4_SWA_WINDOW,
+    QWEN4_35B_ACTIVE_WEIGHT_BYTES,
+    QWEN4_35B_QSA_INDEXER_BUDGET,
+    QWEN4_35B_QSA_INDEXER_K_BYTES_PER_TOKEN,
+    QWEN4_35B_QSA_KV_BYTES_PER_TOKEN,
     Phase16CaseMetrics,
     Phase16MetricsSnapshot,
     PipeBCaseMetrics,
@@ -78,6 +87,8 @@ from warp_bench.bench_serve import (
     make_prose_corpus_prompt,
     parse_phase16_metrics,
     parse_pipe_b_metrics,
+    parse_prometheus_metrics,
+    parse_prometheus_model_metric,
     run_warp_probe,
     terminate_process,
     wait_for_health,
@@ -97,14 +108,59 @@ DEFAULT_DECODE_TOKENS = 256
 DEFAULT_BATCHES = (1, 4)
 SCENARIO_2_PREFILL_LENS = (4096, 32768)
 SCENARIO_2_BATCHES = (1, 2)
+SCENARIO_3_PREFILL_LENS = (32768, 131072)
+SCENARIO_3_DECODE_TOKENS = 64
 VALID_CORPORA = ("default", "prose", "code")
 
 _GEMMA4_12B_SWA_KV_BYTES_PER_TOKEN = 327_680
 _GEMMA4_12B_GLOBAL_KV_BYTES_PER_TOKEN = 8_192
-_QWEN4_35B_ACTIVE_WEIGHT_BYTES = 3_200_000_000
-_QWEN4_35B_GLOBAL_KV_BYTES_PER_TOKEN = 10_240
+_BYTES_PER_MIB = 1024.0 * 1024.0
+_KIB = 1024
 _HTTP_OK = 200
+_HTTP_BAD_REQUEST = 400
+_HTTP_PAYLOAD_TOO_LARGE = 413
+_HTTP_UNPROCESSABLE = 422
+_HTTP_INTERNAL_SERVER_ERROR = 500
 _HTTP_SERVICE_UNAVAILABLE = 503
+_SCENARIO_3_REFUSAL_STATUSES = frozenset(
+    {_HTTP_BAD_REQUEST, _HTTP_PAYLOAD_TOO_LARGE, _HTTP_UNPROCESSABLE, _HTTP_SERVICE_UNAVAILABLE}
+)
+_SCENARIO_3_CAPACITY_HINTS = ("capacity", "memory", "vram", "oom", "kv cache", "insufficient")
+_SCENARIO_3_WARM_SUFFIX_WORDS = 24
+_SCENARIO_3_WARM_WORDS = (
+    "alpha",
+    "amber",
+    "anchor",
+    "apple",
+    "arch",
+    "arrow",
+    "atlas",
+    "autumn",
+    "badge",
+    "basin",
+    "beacon",
+    "birch",
+    "blade",
+    "bloom",
+    "boulder",
+    "bridge",
+    "brook",
+    "cabin",
+    "canyon",
+    "cedar",
+    "chalk",
+    "cider",
+    "cliff",
+    "cloud",
+    "clover",
+    "cobalt",
+    "comet",
+    "copper",
+    "coral",
+    "crane",
+    "creek",
+    "crest",
+)
 _MIN_DIVISOR = 1e-12
 _PARITY_EXCERPT_CHARS = 120
 _PARITY_PROMPT = (
@@ -125,6 +181,8 @@ _SCENARIO_6_DEFAULT_PASSES_THRESHOLD = 5
 _SCENARIO_6_IDLE_MAX_PASSES = 3
 _SCENARIO_6_RERANK_DIM = 256
 _SCENARIO_6_RERANK_TOP_N = 3
+_SCENARIO_2_QWEN4_ID = "scenario_2_moe_qwen4_35b"
+_SCENARIO_3_ID = "scenario_3_long_context_prefix_cache"
 _SCENARIO_5_ID = "scenario_5_multimodal_e2e"
 _SCENARIO_6_ID = "scenario_6_coexistence_p0_ultra"
 
@@ -136,10 +194,20 @@ class ModelFootprintSpec:
     swa_kv_bytes_per_token: int
     swa_window: int
     global_kv_bytes_per_token: int
+    indexer_k_bytes_per_token: int = 0
+    indexer_k_window: int = 0
 
     def kv_bytes_per_seq(self, avg_ctx: int) -> int:
+        if self.indexer_k_window > 0:
+            selected_tokens = min(avg_ctx, self.indexer_k_window)
+            return selected_tokens * self.global_kv_bytes_per_token + avg_ctx * self.indexer_k_bytes_per_token
         swa_tokens = min(avg_ctx, self.swa_window) if self.swa_window > 0 else 0
         return swa_tokens * self.swa_kv_bytes_per_token + avg_ctx * self.global_kv_bytes_per_token
+
+    def kv_storage_bytes_per_seq(self, ctx_len: int) -> int:
+        if self.indexer_k_window > 0:
+            return ctx_len * (self.global_kv_bytes_per_token + self.indexer_k_bytes_per_token)
+        return self.kv_bytes_per_seq(ctx_len)
 
 
 MODEL_FOOTPRINT_SPECS: dict[str, ModelFootprintSpec] = {
@@ -159,10 +227,12 @@ MODEL_FOOTPRINT_SPECS: dict[str, ModelFootprintSpec] = {
     ),
     "qwen4_35b": ModelFootprintSpec(
         family="qwen4_35b",
-        active_weight_bytes_per_token=_QWEN4_35B_ACTIVE_WEIGHT_BYTES,
+        active_weight_bytes_per_token=QWEN4_35B_ACTIVE_WEIGHT_BYTES,
         swa_kv_bytes_per_token=0,
         swa_window=0,
-        global_kv_bytes_per_token=_QWEN4_35B_GLOBAL_KV_BYTES_PER_TOKEN,
+        global_kv_bytes_per_token=QWEN4_35B_QSA_KV_BYTES_PER_TOKEN,
+        indexer_k_bytes_per_token=QWEN4_35B_QSA_INDEXER_K_BYTES_PER_TOKEN,
+        indexer_k_window=QWEN4_35B_QSA_INDEXER_BUDGET,
     ),
 }
 
@@ -210,6 +280,16 @@ SCENARIO_SPECS: dict[str, ScenarioSpec] = {
         default_corpora=("prose", "code"),
         default_model_family="gemma4_26b",
     ),
+    "3": ScenarioSpec(
+        key="3",
+        scenario_id=_SCENARIO_3_ID,
+        title="Scenario 3 (Long Context 32K / 128K & Prefix Cache)",
+        default_prefill_lens=SCENARIO_3_PREFILL_LENS,
+        default_decode_tokens=SCENARIO_3_DECODE_TOKENS,
+        default_batches=(1,),
+        default_corpora=("default",),
+        default_model_family="qwen4_35b",
+    ),
     "5": ScenarioSpec(
         key="5",
         scenario_id=_SCENARIO_5_ID,
@@ -236,6 +316,8 @@ _SCENARIO_TITLES: dict[str, str] = {
     "scenario_1_dense_non_mtp": "Scenario 1 (Dense, Non-MTP)",
     "scenario_1_dense_mtp": "Scenario 1 (Dense + MTP)",
     "scenario_2_moe_26b": "Scenario 2 (MoE Spilled / Resident)",
+    _SCENARIO_2_QWEN4_ID: "Scenario 2 (MoE Qwen4 35B-A3B DFlash 2)",
+    _SCENARIO_3_ID: "Scenario 3 (Long Context 32K / 128K & Prefix Cache)",
     _SCENARIO_5_ID: "Scenario 5 (E2E Multimodal Image + Audio)",
     _SCENARIO_6_ID: "Scenario 6 (Multi-Model Coexistence & P0-Ultra / P0-System1)",
 }
@@ -313,9 +395,25 @@ def infer_model_family(model_name: str) -> str | None:
         return "gemma4_26b"
     if "12b" in lower:
         return "gemma4_12b"
-    if "35b" in lower:
+    if "qwen4" in lower or "35b" in lower:
         return "qwen4_35b"
     return None
+
+
+def _is_qwen4_scenario_2(config: CompeteConfig) -> bool:
+    if config.model_family is not None:
+        return config.model_family == "qwen4_35b"
+    return any((target.model_family or infer_model_family(target.model)) == "qwen4_35b" for target in config.engines)
+
+
+def _resolve_scenario_3_family(config: CompeteConfig, default_family: str) -> str:
+    if config.model_family is not None:
+        return config.model_family
+    for target in config.engines:
+        inferred = target.model_family or infer_model_family(target.model)
+        if inferred is not None:
+            return inferred
+    return default_family
 
 
 def resolve_scenario_plan(config: CompeteConfig) -> _ResolvedRunPlan:
@@ -326,9 +424,15 @@ def resolve_scenario_plan(config: CompeteConfig) -> _ResolvedRunPlan:
     spec = SCENARIO_SPECS[config.scenario]
     scenario_id = spec.scenario_id
     default_corpora = spec.default_corpora
+    default_model_family = config.model_family or spec.default_model_family
     if config.scenario == "1" and config.include_speculative:
         scenario_id = "scenario_1_dense_mtp"
         default_corpora = ("default", "prose", "code")
+    elif config.scenario == "2" and _is_qwen4_scenario_2(config):
+        scenario_id = _SCENARIO_2_QWEN4_ID
+        default_model_family = "qwen4_35b"
+    elif config.scenario == "3":
+        default_model_family = _resolve_scenario_3_family(config, spec.default_model_family)
 
     corpora = config.corpora if config.corpora is not None else default_corpora
     for corpus in corpora:
@@ -341,7 +445,7 @@ def resolve_scenario_plan(config: CompeteConfig) -> _ResolvedRunPlan:
         prefill_lens=config.prefill_lens if config.prefill_lens is not None else spec.default_prefill_lens,
         batches=config.batches if config.batches is not None else spec.default_batches,
         corpora=corpora,
-        default_model_family=config.model_family or spec.default_model_family,
+        default_model_family=default_model_family,
     )
 
 
@@ -650,6 +754,31 @@ async def _fetch_engine_metrics_text(env: _EngineRunEnv) -> str:
     except (OSError, ValueError):
         return ""
     return text if status == _HTTP_OK and text else ""
+
+
+@dataclass(frozen=True)
+class _PrefixKvMetricsSnapshot:
+    prefix_cache_hits: float = 0.0
+    prefix_cache_hit_tokens: float = 0.0
+    prefix_cache_misses: float = 0.0
+    vram_kv_bytes: float = 0.0
+
+
+def _parse_prefix_kv_metrics(prom_text: str, *, model_id: str) -> _PrefixKvMetricsSnapshot:
+    prom = parse_prometheus_metrics(prom_text)
+    labeled_kv = parse_prometheus_model_metric(prom_text, "warp_model_vram_kv_bytes", model_id)
+    vram_kv = labeled_kv if labeled_kv is not None and labeled_kv > 0.0 else prom.get("warp_engine_vram_kv_bytes", 0.0)
+    return _PrefixKvMetricsSnapshot(
+        prefix_cache_hits=prom.get("warp_engine_prefix_cache_hits", 0.0),
+        prefix_cache_hit_tokens=prom.get("warp_engine_prefix_cache_hit_tokens", 0.0),
+        prefix_cache_misses=prom.get("warp_engine_prefix_cache_misses", 0.0),
+        vram_kv_bytes=vram_kv,
+    )
+
+
+async def _scrape_prefix_kv_metrics(env: _EngineRunEnv) -> _PrefixKvMetricsSnapshot | None:
+    text = await _fetch_engine_metrics_text(env)
+    return _parse_prefix_kv_metrics(text, model_id=env.target.model) if text else None
 
 
 async def _scrape_engine_metrics(env: _EngineRunEnv) -> Phase16MetricsSnapshot | None:
@@ -1127,6 +1256,294 @@ async def _bench_mm_embed_trimodal(env: _EngineRunEnv, *, nonce_base: int) -> di
     }
 
 
+def _make_scenario_3_cold_prompt(prompt_len: int, *, nonce: int, word_budget: int) -> str:
+    return make_cold_prompt(
+        prompt_len,
+        nonce=nonce,
+        word_budget=word_budget,
+        suffix="Continue with a detailed technical analysis of the architecture described above.",
+    )
+
+
+def _make_scenario_3_warm_prefix(prompt_len: int, *, word_budget: int) -> str:
+    suffix_reserve = min(_SCENARIO_3_WARM_SUFFIX_WORDS, max(4, word_budget // 8))
+    prefix_words = max(1, word_budget - suffix_reserve)
+    n_words = len(_SCENARIO_3_WARM_WORDS)
+    body = " ".join(_SCENARIO_3_WARM_WORDS[(idx * 7 + 3) % n_words] for idx in range(prefix_words))
+    return f"Shared long-context dossier L{prompt_len}: {body}."
+
+
+def _make_scenario_3_warm_prompt(shared_prefix: str, *, turn_idx: int) -> str:
+    return (
+        f"{shared_prefix} Turn {turn_idx:06d} query: summarize the key architectural constraints, "
+        "memory hierarchy invariants, and scheduling tradeoffs in continuous technical prose."
+    )
+
+
+def _classify_scenario_3_refusal(exc: HttpStatusError) -> tuple[str, str] | None:
+    lower = exc.body.lower()
+    has_capacity_hint = any(hint in lower for hint in _SCENARIO_3_CAPACITY_HINTS)
+    if exc.status_code == _HTTP_INTERNAL_SERVER_ERROR:
+        if not has_capacity_hint:
+            return None
+        status = "refused"
+    elif exc.status_code in _SCENARIO_3_REFUSAL_STATUSES:
+        is_capacity = exc.status_code == _HTTP_SERVICE_UNAVAILABLE or has_capacity_hint
+        status = "refused" if is_capacity else "unsupported"
+    else:
+        return None
+    detail = exc.body.strip()[:120]
+    reason = f"HTTP {exc.status_code}: {detail}" if detail else f"HTTP {exc.status_code}"
+    return status, reason
+
+
+def _make_scenario_3_refused_case(
+    case_id: str,
+    *,
+    kind: str,
+    prompt_len: int,
+    status: str,
+    reason: str,
+) -> dict[str, Any]:
+    case = _make_unsupported_case(case_id, kind=kind, reason=reason)
+    case["status"] = status
+    case["prompt_len"] = prompt_len
+    case["prompt_tokens_observed"] = 0
+    case["prefill_tok_s_p50"] = None
+    case["prefill_tok_s_p95"] = None
+    case["kv_vram_mib"] = None
+    case["kv_bytes_estimated"] = None
+    case["warm_ttft_speedup"] = None
+    case["prefix_cache_hit_rate"] = None
+    case["prefix_cache_hit_token_rate"] = None
+    return case
+
+
+def _estimate_kv_bytes(env: _EngineRunEnv, ctx_len: int) -> int | None:
+    family = (
+        env.target.model_family
+        or env.config.model_family
+        or infer_model_family(env.target.model)
+        or env.plan.default_model_family
+    )
+    footprint = MODEL_FOOTPRINT_SPECS.get(family)
+    return footprint.kv_storage_bytes_per_seq(ctx_len) if footprint is not None else None
+
+
+@dataclass(frozen=True)
+class _Scenario3PassConfig:
+    case_id: str
+    kind: str
+    prompt_len: int
+    make_prompt: Callable[[int], str]
+    cold_ttft_p50_ms: float | None = None
+
+
+def _compute_prefix_hit_rate(
+    before: _PrefixKvMetricsSnapshot | None,
+    after: _PrefixKvMetricsSnapshot | None,
+) -> float | None:
+    if before is None or after is None:
+        return None
+    hits = max(0.0, after.prefix_cache_hits - before.prefix_cache_hits)
+    misses = max(0.0, after.prefix_cache_misses - before.prefix_cache_misses)
+    total = hits + misses
+    return (hits / total) if total > 0.0 else None
+
+
+def _compute_prefix_hit_token_rate(
+    before: _PrefixKvMetricsSnapshot | None,
+    after: _PrefixKvMetricsSnapshot | None,
+    total_prompt_tokens: int,
+) -> float | None:
+    if before is None or after is None or total_prompt_tokens <= 0:
+        return None
+    hit_tokens = max(0.0, after.prefix_cache_hit_tokens - before.prefix_cache_hit_tokens)
+    return hit_tokens / float(total_prompt_tokens)
+
+
+async def _measure_scenario_3_pass(env: _EngineRunEnv, spec: _Scenario3PassConfig) -> dict[str, Any]:
+    decode_tokens = env.config.decode_tokens
+    m_before = await _scrape_engine_metrics(env)
+    pkv_before = await _scrape_prefix_kv_metrics(env)
+
+    ttft_samples: list[float] = []
+    prefill_tok_s_samples: list[float] = []
+    decode_tok_s_samples: list[float] = []
+    itl_samples: list[float] = []
+    prompt_tokens_list: list[int] = []
+    completion_counts: list[int] = []
+
+    with (
+        VramPeakPoller(env.monitor, pid=env.pid) as poller,
+        HostRamPeakPoller(pid=env.pid) as ram_poller,
+    ):
+        for p_idx in range(env.config.passes):
+            payload = _build_request_payload(env.target, spec.make_prompt(p_idx), max_tokens=decode_tokens)
+            metrics = await env.client.stream_chat_completion(payload)
+            actual_prompt = metrics.prompt_tokens if metrics.prompt_tokens > 0 else spec.prompt_len
+            prompt_tokens_list.append(actual_prompt)
+            ttft_samples.append(metrics.ttft_ms)
+            prefill_tok_s_samples.append(float(actual_prompt) / max(metrics.ttft_ms / 1e3, _MIN_DIVISOR))
+            decode_tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
+            itl_samples.extend(metrics.itl_ms_list)
+            toks = metrics.completion_tokens if metrics.completion_tokens > 0 else metrics.emitted_deltas
+            completion_counts.append(toks)
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    m_after = await _scrape_engine_metrics(env)
+    pkv_after = await _scrape_prefix_kv_metrics(env)
+    delta = compute_phase16_metrics_delta(m_before, m_after) if (m_before and m_after) else None
+    ttft_stats = compute_stats(ttft_samples)
+    prefill_stats = compute_stats(prefill_tok_s_samples)
+    decode_stats = compute_stats(decode_tok_s_samples)
+    itl_stats = compute_stats(itl_samples) if itl_samples else None
+    observed_prompt = round(compute_stats([float(x) for x in prompt_tokens_list]).p50)
+    median_comp = round(compute_stats([float(c) for c in completion_counts]).p50)
+    tau = delta.tokens_per_verify_step if delta is not None else None
+    mbu_pct = _resolve_mbu(
+        env,
+        tok_s_p50=decode_stats.p50,
+        batch_size=1,
+        prompt_tokens=observed_prompt,
+        tau=tau,
+    )
+    kv_vram_mib = (pkv_after.vram_kv_bytes / _BYTES_PER_MIB) if (pkv_after and pkv_after.vram_kv_bytes > 0.0) else None
+    warm_speedup = (
+        spec.cold_ttft_p50_ms / ttft_stats.p50
+        if spec.cold_ttft_p50_ms is not None and spec.cold_ttft_p50_ms > 0.0 and ttft_stats.p50 > 0.0
+        else None
+    )
+    return {
+        "id": spec.case_id,
+        "kind": spec.kind,
+        "status": "ok",
+        "prompt_len": spec.prompt_len,
+        "prompt_tokens_observed": observed_prompt,
+        "decode_tokens": decode_tokens,
+        "ttft_p50_ms": ttft_stats.p50,
+        "ttft_p95_ms": ttft_stats.p95,
+        "prefill_tok_s_p50": prefill_stats.p50,
+        "prefill_tok_s_p95": prefill_stats.p95,
+        "tok_s_p50": decode_stats.p50,
+        "tok_s_p95": decode_stats.p95,
+        "itl_p50_ms": itl_stats.p50 if itl_stats is not None else None,
+        "itl_p95_ms": itl_stats.p95 if itl_stats is not None else None,
+        "mbu_pct": mbu_pct,
+        "vram_peak_mib": poll.vram_peak_mib,
+        "rss_peak_mib": ram_poll.rss_peak_mib,
+        "vm_lck_peak_mib": ram_poll.vm_lck_peak_mib,
+        "kv_vram_mib": kv_vram_mib,
+        "kv_bytes_estimated": _estimate_kv_bytes(env, observed_prompt),
+        "warm_ttft_speedup": warm_speedup,
+        "prefix_cache_hit_rate": _compute_prefix_hit_rate(pkv_before, pkv_after),
+        "prefix_cache_hit_token_rate": _compute_prefix_hit_token_rate(pkv_before, pkv_after, sum(prompt_tokens_list)),
+        "clocks_event_reasons": poll.clocks_event_reasons,
+        "throttled": is_throttled(poll.clocks_event_reasons),
+        "completion_tokens": median_comp,
+        "completion_tokens_all": completion_counts,
+        "expected_completion_tokens": decode_tokens,
+        "token_count_mismatch": any(c != decode_tokens for c in completion_counts),
+        **_metrics_delta_fields(delta),
+    }
+
+
+async def _bench_scenario_3_length(
+    env: _EngineRunEnv,
+    *,
+    prompt_len: int,
+    nonce_base: int,
+) -> list[dict[str, Any]]:
+    await env.client.prewarm(1)
+    cold_id = f"pp{prompt_len}_cold"
+    warm_id = f"pp{prompt_len}_warm_prefix_hit"
+    nonce_cursor = nonce_base
+
+    def next_nonce() -> int:
+        nonlocal nonce_cursor
+        val = nonce_cursor
+        nonce_cursor += 1
+        return val
+
+    async def send_calibration(prompt: str) -> StreamMetrics:
+        return await env.client.stream_chat_completion(_build_request_payload(env.target, prompt, max_tokens=1))
+
+    try:
+        word_budget = await calibrate_cold_word_budget(
+            send_calibration,
+            target_tokens=prompt_len,
+            warmup=env.config.warmup,
+            next_nonce=next_nonce,
+        )
+        cold_case = await _measure_scenario_3_pass(
+            env,
+            _Scenario3PassConfig(
+                case_id=cold_id,
+                kind="long_context_cold",
+                prompt_len=prompt_len,
+                make_prompt=lambda _idx: _make_scenario_3_cold_prompt(
+                    prompt_len, nonce=next_nonce(), word_budget=word_budget
+                ),
+            ),
+        )
+    except HttpStatusError as exc:
+        refusal = _classify_scenario_3_refusal(exc)
+        if refusal is None:
+            raise
+        status, reason = refusal
+        return [
+            _make_scenario_3_refused_case(
+                cold_id, kind="long_context_cold", prompt_len=prompt_len, status=status, reason=reason
+            ),
+            _make_scenario_3_refused_case(
+                warm_id, kind="long_context_warm", prompt_len=prompt_len, status=status, reason=reason
+            ),
+        ]
+
+    shared_prefix = _make_scenario_3_warm_prefix(prompt_len, word_budget=word_budget)
+    try:
+        # Prime the shared prefix once so subsequent warm passes hit the Prefix Cache (>99% prefix).
+        await env.client.stream_chat_completion(
+            _build_request_payload(env.target, _make_scenario_3_warm_prompt(shared_prefix, turn_idx=0), max_tokens=1)
+        )
+        for w_idx in range(env.config.warmup):
+            await env.client.stream_chat_completion(
+                _build_request_payload(
+                    env.target,
+                    _make_scenario_3_warm_prompt(shared_prefix, turn_idx=1 + w_idx),
+                    max_tokens=1,
+                )
+            )
+        warm_turn_base = 1 + env.config.warmup
+        warm_case = await _measure_scenario_3_pass(
+            env,
+            _Scenario3PassConfig(
+                case_id=warm_id,
+                kind="long_context_warm",
+                prompt_len=prompt_len,
+                make_prompt=lambda p_idx: _make_scenario_3_warm_prompt(shared_prefix, turn_idx=warm_turn_base + p_idx),
+                cold_ttft_p50_ms=float(cold_case["ttft_p50_ms"]),
+            ),
+        )
+    except HttpStatusError as exc:
+        refusal = _classify_scenario_3_refusal(exc)
+        if refusal is None:
+            raise
+        status, reason = refusal
+        warm_case = _make_scenario_3_refused_case(
+            warm_id, kind="long_context_warm", prompt_len=prompt_len, status=status, reason=reason
+        )
+    return [cold_case, warm_case]
+
+
+async def _run_scenario_3_cases(env: _EngineRunEnv) -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    for idx, prompt_len in enumerate(env.plan.prefill_lens):
+        cases.extend(await _bench_scenario_3_length(env, prompt_len=prompt_len, nonce_base=100 + idx * 1000))
+    return cases
+
+
 async def _run_scenario_5_cases(env: _EngineRunEnv) -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     if env.target.multimodal_vision:
@@ -1577,7 +1994,9 @@ def _should_run_chat_parity(target: EngineTarget, plan: _ResolvedRunPlan) -> boo
 
 
 async def _execute_engine_plan(env: _EngineRunEnv) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    if env.plan.scenario_id == _SCENARIO_5_ID:
+    if env.plan.scenario_id == _SCENARIO_3_ID:
+        cases = await _run_scenario_3_cases(env)
+    elif env.plan.scenario_id == _SCENARIO_5_ID:
         cases = await _run_scenario_5_cases(env)
     elif env.plan.scenario_id == _SCENARIO_6_ID:
         cases = await _run_scenario_6_cases(env)
@@ -1904,9 +2323,117 @@ def _render_ratio_section(
 def _format_case_status(case: dict[str, Any]) -> str:
     status = str(case.get("status", "ok"))
     reason = case.get("reason")
-    if status == "unsupported" and isinstance(reason, str) and reason:
-        return f"unsupported ({reason})"
+    if status in ("unsupported", "refused") and isinstance(reason, str) and reason:
+        return f"{status} ({reason})"
     return status
+
+
+def _format_context_len(prompt_len: int) -> str:
+    if prompt_len >= _KIB and prompt_len % _KIB == 0:
+        return f"{prompt_len // _KIB}K"
+    return str(prompt_len)
+
+
+def _collect_scenario_3_lengths(reports: list[dict[str, Any]]) -> list[int]:
+    lengths: list[int] = []
+    for report in reports:
+        for case in report["cases"]:
+            raw_len = case.get("prompt_len")
+            if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len not in lengths:
+                lengths.append(raw_len)
+    return lengths
+
+
+def _format_scenario_3_warm_cols(
+    cold: dict[str, Any],
+    warm: dict[str, Any] | None,
+) -> tuple[str, str, dict[str, Any]]:
+    if warm is None:
+        return "-", "-", cold
+    if warm.get("status") != "ok":
+        return _format_case_status(warm), "-", cold
+    warm_ttft = _fmt_num(warm.get("ttft_p50_ms"))
+    speedup = warm.get("warm_ttft_speedup")
+    speedup_col = (
+        f"{float(speedup):.2f}\u00d7"
+        if isinstance(speedup, (int, float))
+        else _fmt_ratio(cold.get("ttft_p50_ms"), warm.get("ttft_p50_ms"))
+    )
+    return warm_ttft, speedup_col, warm
+
+
+def _format_scenario_3_row(
+    engine_name: str,
+    prompt_len: int,
+    cold: dict[str, Any] | None,
+    warm: dict[str, Any] | None,
+) -> str:
+    ctx_label = _format_context_len(prompt_len)
+    if cold is None or cold.get("status") != "ok":
+        status_cell = _format_case_status(cold) if cold is not None else "-"
+        return "| " + " | ".join([engine_name, ctx_label, status_cell, "-", "-", "-", "-", "-", "-"]) + " |"
+
+    cold_ttft = _fmt_num(cold.get("ttft_p50_ms"))
+    warm_ttft, speedup_col, active = _format_scenario_3_warm_cols(cold, warm)
+    itl50 = active.get("itl_p50_ms")
+    itl95 = active.get("itl_p95_ms")
+    itl_col = f"{float(itl50):.2f} / {float(itl95):.2f}" if itl50 is not None and itl95 is not None else "-"
+    deep_tok_s = _fmt_num(active.get("tok_s_p50"))
+    warm_src = warm or {}
+    vram_mib = max(float(cold.get("vram_peak_mib", 0.0)), float(warm_src.get("vram_peak_mib", 0.0)))
+    ram_mib = max(float(cold.get("rss_peak_mib", 0.0)), float(warm_src.get("rss_peak_mib", 0.0)))
+    cols = [
+        engine_name,
+        ctx_label,
+        cold_ttft,
+        warm_ttft,
+        speedup_col,
+        itl_col,
+        deep_tok_s,
+        f"{vram_mib:.1f}",
+        f"{ram_mib:.1f}",
+    ]
+    return "| " + " | ".join(cols) + " |"
+
+
+def _render_scenario_3_sections(
+    reports: list[dict[str, Any]],
+    case_ids: list[str],
+    by_engine: dict[str, dict[str, dict[str, Any]]],
+    ratio_pair: tuple[dict[str, Any], dict[str, Any]] | None,
+) -> list[str]:
+    headers = (
+        "Engine",
+        "Context",
+        "Cold TTFT (ms)",
+        "Warm TTFT (ms)",
+        "Cache Speedup",
+        "Deep ITL p50/p95 (ms)",
+        "Deep tok/s",
+        _COL_VRAM_MIB,
+        _COL_RAM_MIB,
+    )
+    aligns = (":---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:")
+    lines = [
+        "### Long Context & Prefix Cache Metrics",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(aligns) + " |",
+    ]
+    for prompt_len in _collect_scenario_3_lengths(reports):
+        cold_id = f"pp{prompt_len}_cold"
+        warm_id = f"pp{prompt_len}_warm_prefix_hit"
+        for report in reports:
+            eng = str(report["name"])
+            cold = by_engine[eng].get(cold_id)
+            warm = by_engine[eng].get(warm_id)
+            if cold is None and warm is None:
+                continue
+            lines.append(_format_scenario_3_row(eng, prompt_len, cold, warm))
+    lines.append("")
+    if ratio_pair is not None:
+        lines.extend(_render_ok_ratio_section(ratio_pair, case_ids, by_engine, _SCENARIO_3_RATIO_COLUMNS))
+    return lines
 
 
 @dataclass(frozen=True)
@@ -1924,6 +2451,14 @@ class _ScenarioTableSpec:
     format_row: Callable[[str, str, dict[str, Any]], str]
     ratio_columns: tuple[_RatioColumn, ...]
 
+
+_SCENARIO_3_RATIO_COLUMNS: tuple[_RatioColumn, ...] = (
+    _RatioColumn("TTFT", "ttft_p50_ms", ref_over_primary=True),
+    _RatioColumn("Deep tok/s", "tok_s_p50"),
+    _RatioColumn("Deep ITL p50", "itl_p50_ms", ref_over_primary=True),
+    _RatioColumn("VRAM", "vram_peak_mib"),
+    _RatioColumn("RAM", "rss_peak_mib"),
+)
 
 _SCENARIO_5_RATIO_COLUMNS: tuple[_RatioColumn, ...] = (
     _RatioColumn("TTFT", "ttft_p50_ms", ref_over_primary=True),
@@ -2099,6 +2634,18 @@ def _render_scenario_sections(
     return lines
 
 
+def _format_engine_summary_row(report: dict[str, Any]) -> str:
+    sha_short = str(report.get("parity", {}).get("sha256", ""))[:12] or "-"
+    rss_val = report.get("rss_peak_mib")
+    rss_col = f"{float(rss_val):.1f}" if isinstance(rss_val, (int, float)) else "-"
+    return (
+        f"| {report['name']} | {report['model']} | {report['quant_label'] or '-'} | "
+        f"{report['version']} | {report['vram_peak_mib']:.1f} | {rss_col} | "
+        f"{_fmt_quality(report.get('quality'))} | "
+        f"{'YES' if report['throttled'] else 'no'} | `{sha_short}` |"
+    )
+
+
 def render_comparison_markdown(
     reports: list[dict[str, Any]],
     *,
@@ -2118,16 +2665,7 @@ def render_comparison_markdown(
         ),
         "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | :---: | :--- |",
     ]
-    for report in reports:
-        sha_short = str(report.get("parity", {}).get("sha256", ""))[:12] or "-"
-        rss_val = report.get("rss_peak_mib")
-        rss_col = f"{float(rss_val):.1f}" if isinstance(rss_val, (int, float)) else "-"
-        lines.append(
-            f"| {report['name']} | {report['model']} | {report['quant_label'] or '-'} | "
-            f"{report['version']} | {report['vram_peak_mib']:.1f} | {rss_col} | "
-            f"{_fmt_quality(report.get('quality'))} | "
-            f"{'YES' if report['throttled'] else 'no'} | `{sha_short}` |"
-        )
+    lines.extend(_format_engine_summary_row(report) for report in reports)
     lines.append("")
 
     case_ids = _collect_case_ids(reports)
@@ -2136,7 +2674,9 @@ def render_comparison_markdown(
     }
     ratio_pair = _select_ratio_pair(reports, baseline_engine)
 
-    if scenario_id == _SCENARIO_5_ID:
+    if scenario_id == _SCENARIO_3_ID:
+        lines.extend(_render_scenario_3_sections(reports, case_ids, by_engine, ratio_pair))
+    elif scenario_id == _SCENARIO_5_ID:
         lines.extend(_render_scenario_sections(_SCENARIO_5_TABLE_SPEC, reports, case_ids, by_engine, ratio_pair))
     elif scenario_id == _SCENARIO_6_ID:
         lines.extend(_render_scenario_sections(_SCENARIO_6_TABLE_SPEC, reports, case_ids, by_engine, ratio_pair))
@@ -2284,7 +2824,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Benchmark scenario preset: 1 (dense 12B), 1_mtp (dense 12B prose+code), "
-            "2 (MoE 26B-A4B), 5 (E2E multimodal), or 6 (coexistence P0-Ultra / P0-System1)."
+            "2 (MoE 26B-A4B / Qwen4 35B-A3B DFlash 2), 3 (long context 32K/128K & prefix cache), "
+            "5 (E2E multimodal), or 6 (coexistence P0-Ultra / P0-System1)."
         ),
     )
     parser.add_argument(

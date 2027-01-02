@@ -40,7 +40,9 @@ namespace warp {
 namespace {
 
 using detail::all_bytes_zero_u64;
+using detail::checked_add_u64;
 using detail::checked_mul_u64;
+using detail::checked_round_up_u64;
 using detail::default_worker_threads;
 using detail::kMaxWarpTextSectionBytes;
 using detail::open_proc_fd;
@@ -447,11 +449,52 @@ bool has_valid_u64(const nlohmann::json& obj, std::string_view key, bool positiv
     return it != obj.end() && parse_u64(*it, val) && (!positive_only || val > 0ULL);
 }
 
+struct VerifiedDflash2Geom {
+    uint64_t block_size = 0ULL;
+    bool is_causal = true;
+    uint64_t sliding_window = 0ULL;
+    uint64_t num_layers = 0ULL;
+    uint64_t hidden_size = 0ULL;
+    uint64_t vocab_size = 0ULL;
+    uint64_t num_heads = 0ULL;
+    uint64_t num_kv_heads = 0ULL;
+    uint64_t head_dim = 0ULL;
+    uint64_t intermediate_size = 0ULL;
+    uint64_t mask_token_id = 0ULL;
+    uint64_t conv_kernel_size = 0ULL;
+    uint64_t conv_group_size = 0ULL;
+};
+
+struct VerifiedDflash2Vocab {
+    uint64_t selector_rank = 0ULL;
+    uint64_t selector_top_k = 0ULL;
+    uint64_t vocab_shortlist_size = 0ULL;
+    uint64_t ctx_ring_rows = 0ULL;
+    uint64_t padded_head_rows = 0ULL;
+};
+
+struct VerifiedDflash2Footprint {
+    uint64_t vram_body_bytes = 0ULL;
+    uint64_t pinned_codebook_bytes = 0ULL;
+    uint64_t vram_base_codebook_bytes = 0ULL;
+    uint64_t vram_slot_ring_bytes = 0ULL;
+};
+
+struct VerifiedDflash2Meta {
+    VerifiedDflash2Geom geom;
+    VerifiedDflash2Vocab vocab;
+    VerifiedDflash2Footprint footprint;
+    WarpCodec body_codec = WarpCodec::NVFP4_PLANES;
+    std::optional<bool> fused_qkv;
+    std::optional<bool> fused_gate_up;
+    std::vector<uint64_t> target_layer_ids;
+};
+
 void verify_meta_drafter_absent(const nlohmann::json& doc, std::vector<std::string>& errors) {
     if (const auto drafter_it = doc.find("drafter");
         drafter_it != doc.end() && !drafter_it->is_null()) {
-        errors.emplace_back(
-            "meta section contains 'drafter' metadata without a 'drafter/mtp' section");
+        errors.emplace_back("meta section contains 'drafter' metadata without a 'drafter/mtp' "
+                            "section (or 'drafter/dflash2')");
     }
     if (const auto caps_it = doc.find("capabilities");
         caps_it != doc.end() && caps_it->is_object()) {
@@ -459,6 +502,11 @@ void verify_meta_drafter_absent(const nlohmann::json& doc, std::vector<std::stri
             mtp_it != caps_it->end() && mtp_it->is_boolean() && mtp_it->get<bool>()) {
             errors.emplace_back(
                 "meta section capabilities.mtp is true without a 'drafter/mtp' section");
+        }
+        if (const auto df_it = caps_it->find("dflash");
+            df_it != caps_it->end() && df_it->is_boolean() && df_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.dflash is true without a 'drafter/dflash2' section");
         }
     }
 }
@@ -519,10 +567,471 @@ void verify_meta_drafter_scalars_and_codecs(const nlohmann::json& dr,
     }
 }
 
+const nlohmann::json* find_meta_hf_text_cfg(const nlohmann::json& doc) {
+    const auto hf_it = doc.find("hf_config");
+    if (hf_it == doc.end() || !hf_it->is_object()) {
+        return nullptr;
+    }
+    if (const auto tc_it = hf_it->find("text_config");
+        tc_it != hf_it->end() && tc_it->is_object()) {
+        return std::to_address(tc_it);
+    }
+    return std::to_address(hf_it);
+}
+
+bool read_hf_pos_u64(const nlohmann::json* hf_tc, std::string_view key, uint64_t& out) {
+    if (hf_tc == nullptr) {
+        return false;
+    }
+    const auto hit = hf_tc->find(key);
+    return hit != hf_tc->end() && parse_u64(*hit, out) && out > 0ULL;
+}
+
+bool verify_meta_dflash2_dim(const nlohmann::json& dr, const nlohmann::json* hf_tc,
+                             std::string_view key, uint64_t& out,
+                             std::vector<std::string>& errors) {
+    const auto it = dr.find(key);
+    if (it == dr.end() || it->is_null()) {
+        if (read_hf_pos_u64(hf_tc, key, out)) {
+            return true;
+        }
+        errors.push_back(std::format(
+            "meta section missing positive integer drafter.{} / hf_config.{}", key, key));
+        return false;
+    }
+    if (!parse_u64(*it, out) || out == 0ULL) {
+        errors.push_back(std::format("meta section drafter.{} must be a positive integer", key));
+        return false;
+    }
+    if (uint64_t target_v = 0ULL; read_hf_pos_u64(hf_tc, key, target_v) && target_v != out) {
+        errors.push_back(
+            std::format("meta section drafter.{} ({}) does not match hf_config.{} ({})", key, out,
+                        key, target_v));
+        return false;
+    }
+    return true;
+}
+
+bool verify_optional_dflash2_bool(const nlohmann::json& dr, std::string_view key,
+                                  std::optional<bool>& out, std::vector<std::string>& errors) {
+    const auto it = dr.find(key);
+    if (it == dr.end() || it->is_null()) {
+        return true;
+    }
+    if (!it->is_boolean()) {
+        errors.push_back(std::format("meta section drafter.{} must be a boolean", key));
+        return false;
+    }
+    out = it->get<bool>();
+    return true;
+}
+
+bool verify_meta_dflash2_scalars(const nlohmann::json& dr, bool& out_is_causal,
+                                 std::vector<std::string>& errors) {
+    bool ok = true;
+    if (const auto ic_it = dr.find("is_causal"); ic_it == dr.end() || !ic_it->is_boolean()) {
+        errors.emplace_back("meta section drafter.is_causal must be a boolean");
+        ok = false;
+    } else {
+        out_is_causal = ic_it->get<bool>();
+    }
+    if (const auto gn_it = dr.find("use_gemma_norm");
+        gn_it == dr.end() || !gn_it->is_boolean() || gn_it->get<bool>()) {
+        errors.emplace_back("meta section drafter.use_gemma_norm must be false");
+        ok = false;
+    }
+    for (const std::string_view key : {"rms_norm_eps", "rope_theta"}) {
+        if (const auto it = dr.find(key); it == dr.end() || it->is_boolean() || !it->is_number() ||
+                                          !std::isfinite(it->get<double>()) ||
+                                          it->get<double>() <= 0.0) {
+            errors.push_back(
+                std::format("meta section drafter.{} must be a finite positive number", key));
+            ok = false;
+        }
+    }
+    if (const auto prf_it = dr.find("partial_rotary_factor");
+        prf_it == dr.end() || prf_it->is_boolean() || !prf_it->is_number() ||
+        !std::isfinite(prf_it->get<double>()) || prf_it->get<double>() != 1.0) {
+        errors.emplace_back("meta section drafter.partial_rotary_factor must be 1.0");
+        ok = false;
+    }
+    return ok;
+}
+
+bool verify_meta_dflash2_codec_and_provenance(const nlohmann::json& dr, VerifiedDflash2Meta& parsed,
+                                              std::vector<std::string>& errors) {
+    using enum WarpCodec;
+    bool ok = true;
+    if (const auto bc_it = dr.find("body_codec"); bc_it == dr.end() || !bc_it->is_string()) {
+        errors.emplace_back("meta section drafter.body_codec must be 'NVFP4_PLANES' or 'FP8'");
+        ok = false;
+    } else if (const std::string_view bc = bc_it->get_ref<const std::string&>();
+               bc == warp_codec_name(NVFP4_PLANES)) {
+        parsed.body_codec = NVFP4_PLANES;
+    } else if (bc == warp_codec_name(FP8)) {
+        parsed.body_codec = FP8;
+    } else {
+        errors.push_back(std::format(
+            "meta section drafter.body_codec '{}' must be 'NVFP4_PLANES' or 'FP8'", bc));
+        ok = false;
+    }
+
+    for (const std::string_view key : {"drafter_repo", "drafter_revision"}) {
+        if (const auto it = dr.find(key);
+            it == dr.end() || !it->is_string() || it->get_ref<const std::string&>().empty()) {
+            errors.push_back(
+                std::format("meta section drafter.{} must be a non-empty string", key));
+            ok = false;
+        }
+    }
+    if (!verify_optional_dflash2_bool(dr, "fused_qkv", parsed.fused_qkv, errors)) {
+        ok = false;
+    }
+    if (!verify_optional_dflash2_bool(dr, "fused_gate_up", parsed.fused_gate_up, errors)) {
+        ok = false;
+    }
+    return ok;
+}
+
+bool verify_meta_dflash2_target_layer_ids(const nlohmann::json& dr, const nlohmann::json* hf_tc,
+                                          std::vector<uint64_t>& out_ids,
+                                          std::vector<std::string>& errors) {
+    const auto tids_it = dr.find("target_layer_ids");
+    if (tids_it == dr.end() || !tids_it->is_array() || tids_it->empty()) {
+        errors.emplace_back(
+            "meta section drafter.target_layer_ids must be a non-empty array of integers");
+        return false;
+    }
+    uint64_t target_layers = 0ULL;
+    const bool has_target_layers =
+        read_hf_pos_u64(hf_tc, "num_hidden_layers", target_layers) && target_layers >= 2ULL;
+    out_ids.reserve(tids_it->size());
+    for (size_t i = 0U; i < tids_it->size(); ++i) {
+        uint64_t tid = 0ULL;
+        if (!parse_u64((*tids_it)[i], tid)) {
+            errors.push_back(std::format(
+                "meta section drafter.target_layer_ids[{}] must be a non-negative integer", i));
+            return false;
+        }
+        if (!out_ids.empty() && tid <= out_ids.back()) {
+            errors.emplace_back("meta section drafter.target_layer_ids must be strictly ascending");
+            return false;
+        }
+        if (has_target_layers && tid >= target_layers - 1ULL) {
+            errors.push_back(
+                std::format("meta section drafter.target_layer_ids[{}] ({}) out of bounds [0, {})",
+                            i, tid, target_layers - 1ULL));
+            return false;
+        }
+        out_ids.push_back(tid);
+    }
+    return true;
+}
+
+bool verify_meta_dflash2_ints_and_flags(const nlohmann::json& dr, const nlohmann::json* hf_tc,
+                                        VerifiedDflash2Meta& parsed,
+                                        std::vector<std::string>& errors) {
+    constexpr std::array<std::string_view, 18> kPosU64Keys = {
+        "block_size",
+        "sliding_window",
+        "num_layers",
+        "num_heads",
+        "num_kv_heads",
+        "head_dim",
+        "intermediate_size",
+        "conv_kernel_size",
+        "conv_group_size",
+        "selector_rank",
+        "selector_top_k",
+        "vocab_shortlist_size",
+        "ctx_ring_rows",
+        "padded_head_rows",
+        "vram_body_bytes",
+        "pinned_codebook_bytes",
+        "vram_base_codebook_bytes",
+        "vram_slot_ring_bytes",
+    };
+    bool ok = true;
+    for (const std::string_view key : kPosU64Keys) {
+        if (!has_valid_u64(dr, key, true)) {
+            errors.push_back(
+                std::format("meta section drafter.{} must be a positive integer", key));
+            ok = false;
+        }
+    }
+    if (!has_valid_u64(dr, "mask_token_id", false)) {
+        errors.emplace_back("meta section drafter.mask_token_id must be a non-negative integer");
+        ok = false;
+    }
+    if (!verify_meta_dflash2_dim(dr, hf_tc, "hidden_size", parsed.geom.hidden_size, errors)) {
+        ok = false;
+    }
+    if (!verify_meta_dflash2_dim(dr, hf_tc, "vocab_size", parsed.geom.vocab_size, errors)) {
+        ok = false;
+    }
+    if (!verify_meta_dflash2_scalars(dr, parsed.geom.is_causal, errors)) {
+        ok = false;
+    }
+    if (!verify_meta_dflash2_codec_and_provenance(dr, parsed, errors)) {
+        ok = false;
+    }
+    if (!verify_meta_dflash2_target_layer_ids(dr, hf_tc, parsed.target_layer_ids, errors)) {
+        ok = false;
+    }
+    return ok;
+}
+
+std::optional<uint64_t> compute_dflash2_padded_rows(uint64_t shortlist,
+                                                    uint64_t ctx_ring) noexcept {
+    uint64_t padded = 0ULL;
+    if (uint64_t sum = 0ULL; !checked_add_u64(shortlist, ctx_ring, sum) ||
+                             !checked_round_up_u64(sum, kDflash2HeadRowAlign, padded)) {
+        return std::nullopt;
+    }
+    return padded;
+}
+
+void load_dflash2_meta_u64s(const nlohmann::json& dr, VerifiedDflash2Meta& parsed) {
+    (void)parse_u64(dr.at("block_size"), parsed.geom.block_size);
+    (void)parse_u64(dr.at("sliding_window"), parsed.geom.sliding_window);
+    (void)parse_u64(dr.at("num_layers"), parsed.geom.num_layers);
+    (void)parse_u64(dr.at("num_heads"), parsed.geom.num_heads);
+    (void)parse_u64(dr.at("num_kv_heads"), parsed.geom.num_kv_heads);
+    (void)parse_u64(dr.at("head_dim"), parsed.geom.head_dim);
+    (void)parse_u64(dr.at("intermediate_size"), parsed.geom.intermediate_size);
+    (void)parse_u64(dr.at("mask_token_id"), parsed.geom.mask_token_id);
+    (void)parse_u64(dr.at("conv_kernel_size"), parsed.geom.conv_kernel_size);
+    (void)parse_u64(dr.at("conv_group_size"), parsed.geom.conv_group_size);
+    (void)parse_u64(dr.at("selector_rank"), parsed.vocab.selector_rank);
+    (void)parse_u64(dr.at("selector_top_k"), parsed.vocab.selector_top_k);
+    (void)parse_u64(dr.at("vocab_shortlist_size"), parsed.vocab.vocab_shortlist_size);
+    (void)parse_u64(dr.at("ctx_ring_rows"), parsed.vocab.ctx_ring_rows);
+    (void)parse_u64(dr.at("padded_head_rows"), parsed.vocab.padded_head_rows);
+    (void)parse_u64(dr.at("vram_body_bytes"), parsed.footprint.vram_body_bytes);
+    (void)parse_u64(dr.at("pinned_codebook_bytes"), parsed.footprint.pinned_codebook_bytes);
+    (void)parse_u64(dr.at("vram_base_codebook_bytes"), parsed.footprint.vram_base_codebook_bytes);
+    (void)parse_u64(dr.at("vram_slot_ring_bytes"), parsed.footprint.vram_slot_ring_bytes);
+}
+
+bool verify_meta_dflash2_geom(const VerifiedDflash2Geom& g, const VerifiedDflash2Vocab& v,
+                              std::vector<std::string>& errors) {
+    bool ok = true;
+    if (g.num_layers > 4096ULL) {
+        errors.push_back(
+            std::format("meta section drafter.num_layers ({}) exceeds maximum 4096", g.num_layers));
+        ok = false;
+    }
+    if (g.block_size != 8ULL) {
+        errors.push_back(
+            std::format("meta section drafter.block_size must be 8 (got {})", g.block_size));
+        ok = false;
+    }
+    if (g.conv_kernel_size != 2ULL) {
+        errors.push_back(std::format("meta section drafter.conv_kernel_size must be 2 (got {})",
+                                     g.conv_kernel_size));
+        ok = false;
+    }
+    if (g.conv_group_size != 16ULL || (g.hidden_size % g.conv_group_size) != 0ULL) {
+        errors.emplace_back(
+            "meta section drafter.conv_group_size must be 16 and divide hidden_size");
+        ok = false;
+    }
+    if (v.selector_top_k != 16ULL) {
+        errors.push_back(std::format("meta section drafter.selector_top_k must be 16 (got {})",
+                                     v.selector_top_k));
+        ok = false;
+    }
+    if (g.mask_token_id >= g.vocab_size) {
+        errors.push_back(std::format("meta section drafter.mask_token_id ({}) >= vocab_size ({})",
+                                     g.mask_token_id, g.vocab_size));
+        ok = false;
+    }
+    if (uint64_t q_dim = 0ULL; (g.num_heads % g.num_kv_heads) != 0ULL ||
+                               !checked_mul_u64(g.num_heads, g.head_dim, q_dim) ||
+                               q_dim != g.hidden_size) {
+        errors.emplace_back(
+            "meta section drafter requires num_heads % num_kv_heads == 0 and num_heads * head_dim "
+            "== hidden_size");
+        ok = false;
+    }
+    return ok;
+}
+
+struct ExpectedDflash2Footprint {
+    uint64_t pinned_codebook_bytes = 0ULL;
+    uint64_t vram_base_codebook_bytes = 0ULL;
+    uint64_t vram_slot_ring_bytes = 0ULL;
+};
+
+std::optional<ExpectedDflash2Footprint>
+compute_expected_dflash2_footprint(const VerifiedDflash2Meta& parsed) noexcept {
+    const auto& g = parsed.geom;
+    const auto& v = parsed.vocab;
+    ExpectedDflash2Footprint out;
+    if (uint64_t one_cb = 0ULL; !checked_mul_u64(g.vocab_size, v.selector_rank, one_cb) ||
+                                !checked_mul_u64(one_cb, 4ULL, out.pinned_codebook_bytes)) {
+        return std::nullopt;
+    }
+    if (uint64_t one_base = 0ULL;
+        !checked_mul_u64(v.vocab_shortlist_size, v.selector_rank, one_base) ||
+        !checked_mul_u64(one_base, 4ULL, out.vram_base_codebook_bytes)) {
+        return std::nullopt;
+    }
+    uint64_t ring_cap = 0ULL;
+    uint64_t kv_dim = 0ULL;
+    if (!checked_add_u64(g.sliding_window, kDflash2RingSlack, ring_cap) ||
+        !checked_mul_u64(g.num_kv_heads, g.head_dim, kv_dim)) {
+        return std::nullopt;
+    }
+    uint64_t ring_kv = 0ULL;
+    if (!checked_mul_u64(ring_cap, kv_dim, ring_kv)) {
+        return std::nullopt;
+    }
+    if (uint64_t ring_layer = 0ULL;
+        !checked_mul_u64(ring_kv, 4ULL, ring_layer) ||
+        !checked_mul_u64(ring_layer, g.num_layers, out.vram_slot_ring_bytes)) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+bool verify_meta_dflash2_footprints(const VerifiedDflash2Meta& parsed,
+                                    const SectionEntry& dflash2_sec,
+                                    std::vector<std::string>& errors) {
+    const auto& g = parsed.geom;
+    const auto& v = parsed.vocab;
+    const auto& fp = parsed.footprint;
+    bool ok = true;
+    if (v.vocab_shortlist_size < v.selector_top_k) {
+        errors.push_back(std::format(
+            "meta section drafter.vocab_shortlist_size ({}) must be >= selector_top_k ({})",
+            v.vocab_shortlist_size, v.selector_top_k));
+        ok = false;
+    }
+    if (v.vocab_shortlist_size > g.vocab_size) {
+        errors.emplace_back("meta section drafter.vocab_shortlist_size exceeds vocab_size");
+        ok = false;
+    }
+    if (const std::optional<uint64_t> expected_padded =
+            compute_dflash2_padded_rows(v.vocab_shortlist_size, v.ctx_ring_rows);
+        !expected_padded.has_value() || (v.padded_head_rows % kDflash2HeadRowAlign) != 0ULL ||
+        v.padded_head_rows != *expected_padded) {
+        errors.push_back(
+            std::format("meta section drafter.padded_head_rows ({}) does not match expected {}",
+                        v.padded_head_rows, expected_padded.value_or(0ULL)));
+        ok = false;
+    }
+
+    const std::optional<ExpectedDflash2Footprint> expected =
+        compute_expected_dflash2_footprint(parsed);
+    if (!expected.has_value()) {
+        errors.emplace_back("meta section drafter footprint calculation overflow");
+        return false;
+    }
+    if (fp.pinned_codebook_bytes != expected->pinned_codebook_bytes) {
+        errors.push_back(std::format(
+            "meta section drafter.pinned_codebook_bytes ({}) does not match expected ({})",
+            fp.pinned_codebook_bytes, expected->pinned_codebook_bytes));
+        ok = false;
+    }
+    if (fp.vram_base_codebook_bytes != expected->vram_base_codebook_bytes) {
+        errors.push_back(std::format(
+            "meta section drafter.vram_base_codebook_bytes ({}) does not match expected ({})",
+            fp.vram_base_codebook_bytes, expected->vram_base_codebook_bytes));
+        ok = false;
+    }
+    if (fp.vram_slot_ring_bytes != expected->vram_slot_ring_bytes) {
+        errors.push_back(std::format(
+            "meta section drafter.vram_slot_ring_bytes ({}) does not match expected ({})",
+            fp.vram_slot_ring_bytes, expected->vram_slot_ring_bytes));
+        ok = false;
+    }
+    if (uint64_t expected_dflash2_size = 0ULL;
+        (fp.vram_body_bytes % kWarpAlign4K) != 0ULL ||
+        !checked_add_u64(fp.vram_body_bytes, fp.pinned_codebook_bytes, expected_dflash2_size) ||
+        expected_dflash2_size != dflash2_sec.size) {
+        errors.push_back(std::format(
+            "meta section drafter.vram_body_bytes ({}) must be 4 KiB aligned and "
+            "vram_body_bytes + pinned_codebook_bytes ({}) must equal drafter/dflash2 section "
+            "size ({})",
+            fp.vram_body_bytes, fp.pinned_codebook_bytes, dflash2_sec.size));
+        ok = false;
+    }
+    return ok;
+}
+
+void verify_meta_drafter_dflash2(const nlohmann::json& doc, const SectionEntry& dflash2_sec,
+                                 std::optional<VerifiedDflash2Meta>& out_dflash2_meta,
+                                 std::vector<std::string>& errors) {
+    if (const auto caps_it = doc.find("capabilities");
+        caps_it != doc.end() && caps_it->is_object()) {
+        if (const auto df_it = caps_it->find("dflash");
+            df_it == caps_it->end() || !df_it->is_boolean() || !df_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.dflash must be true when 'drafter/dflash2' section is "
+                "present");
+        }
+        if (const auto mtp_it = caps_it->find("mtp");
+            mtp_it != caps_it->end() && mtp_it->is_boolean() && mtp_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.mtp must be false when 'drafter/dflash2' section is "
+                "present");
+        }
+    }
+
+    const auto drafter_it = doc.find("drafter");
+    if (drafter_it == doc.end() || !drafter_it->is_object()) {
+        errors.emplace_back("meta section 'drafter' must be a JSON object when 'drafter/dflash2' "
+                            "section is present");
+        return;
+    }
+    const nlohmann::json& dr = *drafter_it;
+    if (const auto type_it = dr.find("type"); type_it == dr.end() || !type_it->is_string() ||
+                                              type_it->get_ref<const std::string&>() != "dflash2") {
+        errors.emplace_back("meta section drafter.type must be 'dflash2'");
+        return;
+    }
+
+    VerifiedDflash2Meta parsed;
+    if (!verify_meta_dflash2_ints_and_flags(dr, find_meta_hf_text_cfg(doc), parsed, errors)) {
+        return;
+    }
+    load_dflash2_meta_u64s(dr, parsed);
+
+    const bool geom_ok = verify_meta_dflash2_geom(parsed.geom, parsed.vocab, errors);
+    if (const bool fp_ok = verify_meta_dflash2_footprints(parsed, dflash2_sec, errors);
+        geom_ok && fp_ok) {
+        out_dflash2_meta = std::move(parsed);
+    }
+}
+
 void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+                         std::optional<VerifiedDflash2Meta>& out_dflash2_meta,
                          std::vector<std::string>& errors) {
-    if (find_active_section(active_sections, kSectionDrafterMtp) == nullptr) {
+    const SectionEntry* mtp_sec = find_active_section(active_sections, kSectionDrafterMtp);
+    const SectionEntry* dflash2_sec = find_active_section(active_sections, kSectionDrafterDflash2);
+    const SectionEntry* vocab_sec = find_active_section(active_sections, kSectionDrafterVocab);
+
+    if (mtp_sec == nullptr && dflash2_sec == nullptr && vocab_sec == nullptr) {
         verify_meta_drafter_absent(doc, errors);
+        return;
+    }
+    if (mtp_sec != nullptr && (dflash2_sec != nullptr || vocab_sec != nullptr)) {
+        errors.emplace_back(
+            "file cannot contain both 'drafter/mtp' and 'drafter/dflash2'/'drafter/vocab' "
+            "sections");
+        return;
+    }
+    if (dflash2_sec != nullptr || vocab_sec != nullptr) {
+        if (dflash2_sec == nullptr) {
+            errors.emplace_back("'drafter/vocab' section requires a 'drafter/dflash2' section");
+            return;
+        }
+        if (vocab_sec == nullptr) {
+            errors.emplace_back("'drafter/dflash2' section requires a 'drafter/vocab' section");
+            return;
+        }
+        verify_meta_drafter_dflash2(doc, *dflash2_sec, out_dflash2_meta, errors);
         return;
     }
 
@@ -532,6 +1041,12 @@ void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry
             mtp_it == caps_it->end() || !mtp_it->is_boolean() || !mtp_it->get<bool>()) {
             errors.emplace_back(
                 "meta section capabilities.mtp must be true when 'drafter/mtp' section is present");
+        }
+        if (const auto df_it = caps_it->find("dflash");
+            df_it != caps_it->end() && df_it->is_boolean() && df_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.dflash must be false when 'drafter/mtp' section is "
+                "present");
         }
     }
 
@@ -1390,6 +1905,7 @@ struct VerifiedPleMeta {
 
 struct VerifiedMetaOutputs {
     std::optional<size_t> readout_code_count;
+    std::optional<VerifiedDflash2Meta> dflash2_meta;
     std::optional<VerifiedVisionMeta> vision_meta;
     std::optional<VerifiedAudioMeta> audio_meta;
     std::optional<VerifiedGemma4UnifiedMeta> unified_meta;
@@ -1595,7 +2111,7 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
     }
     verify_meta_tokenizer(doc, active_sections, errors);
     verify_meta_embed_and_readout(doc, active_sections, out_meta.readout_code_count, errors);
-    verify_meta_drafter(doc, active_sections, errors);
+    verify_meta_drafter(doc, active_sections, out_meta.dflash2_meta, errors);
     verify_meta_vision(doc, arch_id, active_sections, out_meta.vision_meta, out_meta.audio_meta,
                        out_meta.unified_meta, errors);
     verify_meta_ple(doc, active_sections, out_meta.ple_meta, errors);
@@ -2388,6 +2904,476 @@ void verify_vision_section(int fd, std::span<const SectionEntry> active_sections
 
     if (full_mode) {
         scan_section_bf16_tensors_finite(fd, *vision_sec, kSectionVision, *index, buf, errors);
+    }
+}
+
+bool verify_drafter_vocab_header(std::span<const std::byte> raw, uint64_t section_size,
+                                 Dflash2VocabHeader& hdr, std::vector<std::string>& errors) {
+    std::memcpy(&hdr, raw.data(), sizeof(hdr));
+    if (hdr.magic != kDflash2VocabMagic) {
+        errors.emplace_back("drafter/vocab header magic mismatch (expected 'WRPDV001')");
+        return false;
+    }
+    if (hdr.version != kDflash2VocabVersion) {
+        errors.push_back(std::format("drafter/vocab header version must be {} (got {})",
+                                     kDflash2VocabVersion, hdr.version));
+        return false;
+    }
+    if (hdr.reserved != 0U) {
+        errors.emplace_back("drafter/vocab header reserved field must be 0");
+    }
+    if (hdr.vocab_size == 0U || hdr.shortlist_count == 0U || hdr.shortlist_count > hdr.vocab_size ||
+        hdr.ctx_ring_rows == 0U) {
+        errors.emplace_back("drafter/vocab header contains invalid vocab/shortlist/ring counts");
+        return false;
+    }
+    if (const std::optional<uint64_t> expected_padded =
+            compute_dflash2_padded_rows(hdr.shortlist_count, hdr.ctx_ring_rows);
+        !expected_padded.has_value() || (hdr.padded_rows % kDflash2HeadRowAlign) != 0U ||
+        hdr.padded_rows != *expected_padded) {
+        errors.push_back(
+            std::format("drafter/vocab header padded_rows ({}) does not match expected {}",
+                        hdr.padded_rows, expected_padded.value_or(0ULL)));
+        return false;
+    }
+    if (uint64_t expected_bytes = 0ULL;
+        !checked_mul_u64(hdr.shortlist_count, sizeof(uint32_t), expected_bytes) ||
+        !checked_add_u64(sizeof(Dflash2VocabHeader), expected_bytes, expected_bytes) ||
+        section_size != expected_bytes) {
+        errors.push_back(std::format(
+            "drafter/vocab section size ({}) does not match header shortlist_count ({} -> {} B)",
+            section_size, hdr.shortlist_count, expected_bytes));
+        return false;
+    }
+    return true;
+}
+
+void verify_drafter_vocab_ids(std::span<const std::byte> raw, const Dflash2VocabHeader& hdr,
+                              std::vector<std::string>& errors) {
+    uint32_t prev_id = 0U;
+    for (uint32_t i = 0U; i < hdr.shortlist_count; ++i) {
+        uint32_t id = 0U;
+        const size_t off = sizeof(Dflash2VocabHeader) + (static_cast<size_t>(i) * sizeof(uint32_t));
+        std::memcpy(&id, raw.subspan(off, sizeof(id)).data(), sizeof(id));
+        if (id >= hdr.vocab_size) {
+            errors.push_back(
+                std::format("drafter/vocab token ID {} at index {} is out of bounds [0, {})", id, i,
+                            hdr.vocab_size));
+            return;
+        }
+        if (i > 0U && id <= prev_id) {
+            errors.push_back(std::format(
+                "drafter/vocab token IDs must be strictly ascending and unique (index {}: {} <= "
+                "{})",
+                i, id, prev_id));
+            return;
+        }
+        prev_id = id;
+    }
+}
+
+void verify_drafter_vocab_matches_meta(const Dflash2VocabHeader& hdr,
+                                       const VerifiedDflash2Meta& meta,
+                                       std::vector<std::string>& errors) {
+    if (hdr.vocab_size != meta.geom.vocab_size) {
+        errors.push_back(
+            std::format("drafter/vocab vocab_size ({}) does not match meta.drafter.vocab_size ({})",
+                        hdr.vocab_size, meta.geom.vocab_size));
+    }
+    if (hdr.shortlist_count < meta.vocab.selector_top_k) {
+        errors.push_back(std::format(
+            "drafter/vocab shortlist_count ({}) must be >= meta.drafter.selector_top_k ({})",
+            hdr.shortlist_count, meta.vocab.selector_top_k));
+    }
+    if (hdr.shortlist_count != meta.vocab.vocab_shortlist_size) {
+        errors.push_back(std::format("drafter/vocab shortlist_count ({}) does not match "
+                                     "meta.drafter.vocab_shortlist_size ({})",
+                                     hdr.shortlist_count, meta.vocab.vocab_shortlist_size));
+    }
+    if (hdr.ctx_ring_rows != meta.vocab.ctx_ring_rows) {
+        errors.push_back(std::format(
+            "drafter/vocab ctx_ring_rows ({}) does not match meta.drafter.ctx_ring_rows ({})",
+            hdr.ctx_ring_rows, meta.vocab.ctx_ring_rows));
+    }
+    if (hdr.padded_rows != meta.vocab.padded_head_rows) {
+        errors.push_back(std::format(
+            "drafter/vocab padded_rows ({}) does not match meta.drafter.padded_head_rows ({})",
+            hdr.padded_rows, meta.vocab.padded_head_rows));
+    }
+}
+
+void verify_drafter_vocab_payload(int fd, const SectionEntry& vocab_sec,
+                                  std::span<const SectionEntry> active_sections,
+                                  const std::optional<VerifiedDflash2Meta>& dflash2_meta,
+                                  std::vector<std::string>& errors) {
+    if (vocab_sec.alignment != kWarpAlign4K) {
+        errors.push_back(std::format("drafter/vocab section must use ALIGN_4K alignment (got {})",
+                                     vocab_sec.alignment));
+    }
+    if (std::ranges::any_of(active_sections, [&vocab_sec](const SectionEntry& sec) noexcept {
+            return sec.alignment == kWarpAlign2M && vocab_sec.offset >= sec.offset;
+        })) {
+        errors.emplace_back("drafter/vocab section must precede all ALIGN_2M sections");
+    }
+    if (vocab_sec.size < sizeof(Dflash2VocabHeader) || vocab_sec.size > kMaxWarpTextSectionBytes) {
+        errors.push_back(std::format("drafter/vocab section size ({}) is invalid", vocab_sec.size));
+        return;
+    }
+
+    std::vector<std::byte> raw(static_cast<size_t>(vocab_sec.size));
+    int err = 0;
+    const bool ok = read_exact_pread(fd, raw.data(), vocab_sec.size, vocab_sec.offset, err);
+    (void)::posix_fadvise(fd, static_cast<off_t>(vocab_sec.offset),
+                          static_cast<off_t>(vocab_sec.stored_size), POSIX_FADV_DONTNEED);
+    if (!ok) {
+        const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+        errors.push_back("failed to read section 'drafter/vocab': " + detail);
+        return;
+    }
+
+    Dflash2VocabHeader hdr{};
+    if (!verify_drafter_vocab_header(raw, vocab_sec.size, hdr, errors)) {
+        return;
+    }
+    verify_drafter_vocab_ids(raw, hdr, errors);
+    if (dflash2_meta.has_value()) {
+        verify_drafter_vocab_matches_meta(hdr, *dflash2_meta, errors);
+    }
+}
+
+struct Dflash2TensorSpec {
+    WarpCodec codec = WarpCodec::BF16;
+    std::span<const uint64_t> shape;
+    bool in_body = true;
+    size_t fused_slices = 0U;
+};
+
+void verify_dflash2_checked_tensor(const WarpTensorIndex& index, std::string_view name,
+                                   uint64_t body_limit, const Dflash2TensorSpec& spec,
+                                   std::vector<std::string>& errors) {
+    const WarpTensorDesc* desc = index.find(name);
+    if (desc == nullptr || desc->section != kSectionDrafterDflash2) {
+        errors.push_back(
+            std::format("drafter/dflash2 section is missing required tensor '{}'", name));
+        return;
+    }
+    if (desc->codec != spec.codec) {
+        errors.push_back(std::format("drafter/dflash2 tensor '{}' must have codec {} (got '{}')",
+                                     name, warp_codec_name(spec.codec),
+                                     warp_codec_name(desc->codec)));
+    }
+    if (!std::ranges::equal(desc->shape, spec.shape)) {
+        errors.push_back(
+            std::format("drafter/dflash2 tensor '{}' shape does not match meta.drafter", name));
+    }
+    if (desc->fused_slices.size() != spec.fused_slices) {
+        errors.push_back(std::format("drafter/dflash2 tensor '{}' must have {} fused_slices (got "
+                                     "{})",
+                                     name, spec.fused_slices, desc->fused_slices.size()));
+    }
+    if ((spec.codec == WarpCodec::FP8 || spec.codec == WarpCodec::NVFP4_PLANES) &&
+        (!std::isfinite(desc->global_scale) || desc->global_scale <= 0.0F)) {
+        errors.push_back(std::format(
+            "drafter/dflash2 tensor '{}' must have finite positive global_scale", name));
+    }
+    if (spec.in_body) {
+        if (desc->data_offset > body_limit || desc->data_size > body_limit - desc->data_offset) {
+            errors.push_back(std::format(
+                "drafter/dflash2 body tensor '{}' data [{}, {}) exceeds vram_body_bytes ({})", name,
+                desc->data_offset, desc->data_offset + desc->data_size, body_limit));
+        }
+        if (desc->scales_size > 0ULL && (desc->scales_offset > body_limit ||
+                                         desc->scales_size > body_limit - desc->scales_offset)) {
+            errors.push_back(std::format(
+                "drafter/dflash2 body tensor '{}' scales [{}, {}) exceeds vram_body_bytes ({})",
+                name, desc->scales_offset, desc->scales_offset + desc->scales_size, body_limit));
+        }
+    }
+}
+
+struct Dflash2LayerVerifyPlan {
+    uint64_t q_dim = 0ULL;
+    uint64_t kv_dim = 0ULL;
+    uint64_t qkv_dim = 0ULL;
+    uint64_t conv_proj_rows = 0ULL;
+    uint64_t fc_cols = 0ULL;
+    uint64_t gate_up_rows = 0ULL;
+    bool expect_fused_qkv = false;
+    bool expect_fused_gu = false;
+};
+
+std::optional<Dflash2LayerVerifyPlan> compute_dflash2_layer_plan(const WarpTensorIndex& index,
+                                                                 const VerifiedDflash2Meta& dm) {
+    const auto& g = dm.geom;
+    Dflash2LayerVerifyPlan out;
+    if (!checked_mul_u64(g.num_heads, g.head_dim, out.q_dim) ||
+        !checked_mul_u64(g.num_kv_heads, g.head_dim, out.kv_dim)) {
+        return std::nullopt;
+    }
+    if (uint64_t two_kv_dim = 0ULL; !checked_mul_u64(out.kv_dim, 2ULL, two_kv_dim) ||
+                                    !checked_add_u64(out.q_dim, two_kv_dim, out.qkv_dim)) {
+        return std::nullopt;
+    }
+    if (uint64_t conv_rows = 0ULL;
+        !checked_mul_u64(g.conv_kernel_size, 2ULL, conv_rows) ||
+        !checked_mul_u64(conv_rows, g.hidden_size / g.conv_group_size, out.conv_proj_rows)) {
+        return std::nullopt;
+    }
+    if (!checked_mul_u64(dm.target_layer_ids.size(), g.hidden_size, out.fc_cols) ||
+        !checked_mul_u64(g.intermediate_size, 2ULL, out.gate_up_rows)) {
+        return std::nullopt;
+    }
+    out.expect_fused_qkv = dm.fused_qkv.value_or(
+        index.find("drafter.dflash2.layers.0.self_attn.qkv_proj.weight") != nullptr);
+    out.expect_fused_gu = dm.fused_gate_up.value_or(
+        index.find("drafter.dflash2.layers.0.mlp.gate_up_proj.weight") != nullptr);
+    return out;
+}
+
+size_t verify_dflash2_layer_tensors(const WarpTensorIndex& index, const VerifiedDflash2Meta& dm,
+                                    const Dflash2LayerVerifyPlan& plan, uint64_t layer_idx,
+                                    std::vector<std::string>& errors) {
+    using enum WarpCodec;
+    const auto& g = dm.geom;
+    const uint64_t body_limit = dm.footprint.vram_body_bytes;
+    const std::array<uint64_t, 1> hidden_1d{g.hidden_size};
+    const std::array<uint64_t, 1> head_1d{g.head_dim};
+    const std::array<uint64_t, 3> base_k_3d{2ULL, g.conv_kernel_size, g.hidden_size};
+    const std::array<uint64_t, 2> kproj_2d{plan.conv_proj_rows, g.hidden_size};
+    const std::array<uint64_t, 2> qkv_2d{plan.qkv_dim, g.hidden_size};
+    const std::array<uint64_t, 2> q_2d{plan.q_dim, g.hidden_size};
+    const std::array<uint64_t, 2> kv_2d{plan.kv_dim, g.hidden_size};
+    const std::array<uint64_t, 2> o_2d{g.hidden_size, plan.q_dim};
+    const std::array<uint64_t, 2> gu_2d{plan.gate_up_rows, g.hidden_size};
+    const std::array<uint64_t, 2> mlp_up_2d{g.intermediate_size, g.hidden_size};
+    const std::array<uint64_t, 2> down_2d{g.hidden_size, g.intermediate_size};
+
+    const std::string p = std::format("drafter.dflash2.layers.{}.", layer_idx);
+    verify_dflash2_checked_tensor(index, p + "input_layernorm.weight", body_limit,
+                                  {.codec = BF16, .shape = hidden_1d}, errors);
+    verify_dflash2_checked_tensor(index, p + "attention_conv.base_kernel", body_limit,
+                                  {.codec = BF16, .shape = base_k_3d}, errors);
+    verify_dflash2_checked_tensor(index, p + "attention_conv.kernel_projection.weight", body_limit,
+                                  {.codec = BF16, .shape = kproj_2d}, errors);
+
+    size_t expected = 10U;
+    if (plan.expect_fused_qkv) {
+        verify_dflash2_checked_tensor(index, p + "self_attn.qkv_proj.weight", body_limit,
+                                      {.codec = dm.body_codec, .shape = qkv_2d, .fused_slices = 3U},
+                                      errors);
+        expected += 1U;
+    } else {
+        verify_dflash2_checked_tensor(index, p + "self_attn.q_proj.weight", body_limit,
+                                      {.codec = dm.body_codec, .shape = q_2d}, errors);
+        verify_dflash2_checked_tensor(index, p + "self_attn.k_proj.weight", body_limit,
+                                      {.codec = dm.body_codec, .shape = kv_2d}, errors);
+        verify_dflash2_checked_tensor(index, p + "self_attn.v_proj.weight", body_limit,
+                                      {.codec = dm.body_codec, .shape = kv_2d}, errors);
+        expected += 3U;
+    }
+    verify_dflash2_checked_tensor(index, p + "self_attn.q_norm.weight", body_limit,
+                                  {.codec = BF16, .shape = head_1d}, errors);
+    verify_dflash2_checked_tensor(index, p + "self_attn.k_norm.weight", body_limit,
+                                  {.codec = BF16, .shape = head_1d}, errors);
+    verify_dflash2_checked_tensor(index, p + "self_attn.o_proj.weight", body_limit,
+                                  {.codec = dm.body_codec, .shape = o_2d}, errors);
+    verify_dflash2_checked_tensor(index, p + "post_attention_layernorm.weight", body_limit,
+                                  {.codec = BF16, .shape = hidden_1d}, errors);
+    verify_dflash2_checked_tensor(index, p + "mlp_conv.base_kernel", body_limit,
+                                  {.codec = BF16, .shape = base_k_3d}, errors);
+    verify_dflash2_checked_tensor(index, p + "mlp_conv.kernel_projection.weight", body_limit,
+                                  {.codec = BF16, .shape = kproj_2d}, errors);
+    if (plan.expect_fused_gu) {
+        verify_dflash2_checked_tensor(index, p + "mlp.gate_up_proj.weight", body_limit,
+                                      {.codec = dm.body_codec, .shape = gu_2d, .fused_slices = 2U},
+                                      errors);
+        expected += 1U;
+    } else {
+        verify_dflash2_checked_tensor(index, p + "mlp.gate_proj.weight", body_limit,
+                                      {.codec = dm.body_codec, .shape = mlp_up_2d}, errors);
+        verify_dflash2_checked_tensor(index, p + "mlp.up_proj.weight", body_limit,
+                                      {.codec = dm.body_codec, .shape = mlp_up_2d}, errors);
+        expected += 2U;
+    }
+    verify_dflash2_checked_tensor(index, p + "mlp.down_proj.weight", body_limit,
+                                  {.codec = dm.body_codec, .shape = down_2d}, errors);
+    return expected;
+}
+
+void verify_dflash2_codebook_offsets(const WarpTensorIndex& index, const SectionEntry& dflash2_sec,
+                                     uint64_t vram_body_bytes, std::vector<std::string>& errors) {
+    const WarpTensorDesc* pred =
+        index.find("drafter.dflash2.candidate_selector.predecessor_codebook");
+    const WarpTensorDesc* succ =
+        index.find("drafter.dflash2.candidate_selector.successor_codebook");
+    if (pred != nullptr && pred->data_offset != vram_body_bytes) {
+        errors.push_back(std::format(
+            "drafter/dflash2 predecessor_codebook offset ({}) does not match vram_body_bytes ({})",
+            pred->data_offset, vram_body_bytes));
+    }
+    if (pred != nullptr && succ != nullptr) {
+        if (uint64_t pred_end = 0ULL;
+            !checked_add_u64(pred->data_offset, pred->data_size, pred_end) ||
+            succ->data_offset != pred_end) {
+            errors.push_back(std::format(
+                "drafter/dflash2 successor_codebook offset ({}) must immediately follow "
+                "predecessor_codebook end ({})",
+                succ->data_offset, pred_end));
+        }
+    }
+    if (succ != nullptr) {
+        if (uint64_t succ_end = 0ULL;
+            !checked_add_u64(succ->data_offset, succ->data_size, succ_end) ||
+            succ_end != dflash2_sec.size) {
+            errors.push_back(std::format(
+                "drafter/dflash2 successor_codebook end ({}) does not match section size ({})",
+                succ_end, dflash2_sec.size));
+        }
+    }
+}
+
+void verify_dflash2_required_tensors(const WarpTensorIndex& index, const SectionEntry& dflash2_sec,
+                                     const VerifiedDflash2Meta& dm, size_t actual_tensor_count,
+                                     std::vector<std::string>& errors) {
+    using enum WarpCodec;
+    const std::optional<Dflash2LayerVerifyPlan> plan = compute_dflash2_layer_plan(index, dm);
+    if (!plan.has_value()) {
+        errors.emplace_back("drafter/dflash2 derived tensor dimensions overflow");
+        return;
+    }
+
+    const auto& g = dm.geom;
+    const uint64_t body_limit = dm.footprint.vram_body_bytes;
+    const std::array<uint64_t, 1> hidden_1d{g.hidden_size};
+    const std::array<uint64_t, 2> fc_2d{g.hidden_size, plan->fc_cols};
+    const std::array<uint64_t, 2> sel_proj_2d{dm.vocab.selector_rank, g.hidden_size};
+    const std::array<uint64_t, 2> codebook_2d{g.vocab_size, dm.vocab.selector_rank};
+
+    verify_dflash2_checked_tensor(index, "drafter.dflash2.fc.weight", body_limit,
+                                  {.codec = dm.body_codec, .shape = fc_2d}, errors);
+    verify_dflash2_checked_tensor(index, "drafter.dflash2.hidden_norm.weight", body_limit,
+                                  {.codec = BF16, .shape = hidden_1d}, errors);
+    verify_dflash2_checked_tensor(index, "drafter.dflash2.norm.weight", body_limit,
+                                  {.codec = BF16, .shape = hidden_1d}, errors);
+    verify_dflash2_checked_tensor(index,
+                                  "drafter.dflash2.candidate_selector.hidden_projection.weight",
+                                  body_limit, {.codec = BF16, .shape = sel_proj_2d}, errors);
+    verify_dflash2_checked_tensor(index, "drafter.dflash2.candidate_selector.predecessor_codebook",
+                                  body_limit,
+                                  {.codec = BF16, .shape = codebook_2d, .in_body = false}, errors);
+    verify_dflash2_checked_tensor(index, "drafter.dflash2.candidate_selector.successor_codebook",
+                                  body_limit,
+                                  {.codec = BF16, .shape = codebook_2d, .in_body = false}, errors);
+
+    size_t expected_count = 6U;
+    for (uint64_t i = 0ULL; i < g.num_layers; ++i) {
+        expected_count += verify_dflash2_layer_tensors(index, dm, *plan, i, errors);
+    }
+    if (actual_tensor_count != expected_count) {
+        errors.push_back(std::format(
+            "drafter/dflash2 section tensor count ({}) does not match expected coverage ({})",
+            actual_tensor_count, expected_count));
+    }
+    verify_dflash2_codebook_offsets(index, dflash2_sec, body_limit, errors);
+}
+
+size_t verify_dflash2_tensor_index_basics(const WarpTensorIndex& index,
+                                          std::vector<std::string>& errors) {
+    size_t dflash2_tensor_count = 0U;
+    for (const WarpTensorDesc& desc : index.tensors) {
+        if (desc.section != kSectionDrafterDflash2) {
+            continue;
+        }
+        ++dflash2_tensor_count;
+        if (!desc.name.starts_with("drafter.dflash2.")) {
+            errors.push_back(std::format(
+                "drafter/dflash2 tensor '{}' must use 'drafter.dflash2.' prefix", desc.name));
+        }
+        if ((desc.codec == WarpCodec::FP8 || desc.codec == WarpCodec::NVFP4_PLANES) &&
+            (!std::isfinite(desc.global_scale) || desc.global_scale <= 0.0F)) {
+            errors.push_back(std::format(
+                "drafter/dflash2 tensor '{}' must have finite positive global_scale", desc.name));
+        }
+    }
+    return dflash2_tensor_count;
+}
+
+void verify_dflash2_minimal_tensors(const WarpTensorIndex& index,
+                                    std::vector<std::string>& errors) {
+    using enum WarpCodec;
+    const WarpTensorDesc* fc = index.find("drafter.dflash2.fc.weight");
+    const WarpTensorDesc* pred =
+        index.find("drafter.dflash2.candidate_selector.predecessor_codebook");
+    const WarpTensorDesc* succ =
+        index.find("drafter.dflash2.candidate_selector.successor_codebook");
+    if (fc == nullptr || pred == nullptr || succ == nullptr ||
+        fc->section != kSectionDrafterDflash2 || pred->section != kSectionDrafterDflash2 ||
+        succ->section != kSectionDrafterDflash2) {
+        errors.emplace_back("drafter/dflash2 section is missing required tensors "
+                            "(fc.weight, predecessor_codebook, successor_codebook)");
+        return;
+    }
+    if (fc->codec != NVFP4_PLANES && fc->codec != FP8) {
+        errors.push_back(std::format(
+            "drafter/dflash2 tensor '{}' must have codec NVFP4_PLANES or FP8 (got '{}')", fc->name,
+            warp_codec_name(fc->codec)));
+    }
+    if (pred->codec != BF16 || succ->codec != BF16) {
+        errors.emplace_back("drafter/dflash2 codebook tensors must have codec BF16");
+    }
+}
+
+void verify_drafter_dflash2_and_vocab_sections(
+    int fd, std::span<const SectionEntry> active_sections,
+    const std::optional<WarpTensorIndex>& index,
+    const std::optional<VerifiedDflash2Meta>& dflash2_meta, bool full_mode,
+    std::vector<std::byte>& buf, std::vector<std::string>& errors) {
+    const SectionEntry* dflash2_sec = find_active_section(active_sections, kSectionDrafterDflash2);
+    const SectionEntry* vocab_sec = find_active_section(active_sections, kSectionDrafterVocab);
+    if (dflash2_sec == nullptr && vocab_sec == nullptr) {
+        return;
+    }
+    if (find_active_section(active_sections, "meta") == nullptr) {
+        if (dflash2_sec == nullptr) {
+            errors.emplace_back("'drafter/vocab' section requires a 'drafter/dflash2' section");
+        }
+        if (vocab_sec == nullptr) {
+            errors.emplace_back("'drafter/dflash2' section requires a 'drafter/vocab' section");
+        }
+    }
+    if (vocab_sec != nullptr) {
+        verify_drafter_vocab_payload(fd, *vocab_sec, active_sections, dflash2_meta, errors);
+    }
+    if (dflash2_sec == nullptr) {
+        return;
+    }
+    if (dflash2_sec->alignment != kWarpAlign2M) {
+        errors.push_back(std::format("drafter/dflash2 section must use ALIGN_2M alignment (got {})",
+                                     dflash2_sec->alignment));
+    }
+    if (!index.has_value()) {
+        if (find_active_section(active_sections, "tensors.index") == nullptr) {
+            errors.emplace_back("drafter/dflash2 section requires tensors.index");
+        }
+        return;
+    }
+
+    const size_t dflash2_tensor_count = verify_dflash2_tensor_index_basics(*index, errors);
+    if (dflash2_tensor_count == 0U) {
+        errors.emplace_back("drafter/dflash2 section contains no tensors in tensors.index");
+        return;
+    }
+
+    if (dflash2_meta.has_value()) {
+        verify_dflash2_required_tensors(*index, *dflash2_sec, *dflash2_meta, dflash2_tensor_count,
+                                        errors);
+    } else {
+        verify_dflash2_minimal_tensors(*index, errors);
+    }
+
+    if (full_mode) {
+        scan_section_bf16_tensors_finite(fd, *dflash2_sec, kSectionDrafterDflash2, *index, buf,
+                                         errors);
     }
 }
 
@@ -3446,6 +4432,9 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     verify_ple_section(fd.get(), active_sections, meta_outputs.ple_meta, !options.quick,
                        options.num_threads, io_buf, report.errors);
     verify_drafter_mtp_section(active_sections, parsed_index, report.errors);
+    verify_drafter_dflash2_and_vocab_sections(fd.get(), active_sections, parsed_index,
+                                              meta_outputs.dflash2_meta, !options.quick, io_buf,
+                                              report.errors);
     verify_vision_section(fd.get(), active_sections, parsed_index, meta_outputs.vision_meta,
                           !options.quick, io_buf, report.errors);
     verify_audio_section(fd.get(), active_sections, parsed_index, meta_outputs.audio_meta,

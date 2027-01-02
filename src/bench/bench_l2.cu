@@ -1578,6 +1578,7 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
 
     const BenchStats tok_s_stats = compute_stats(tok_s_samples);
     const BenchStats itl_stats = compute_stats(itl_samples);
+    rt.case_p50_tok_s[std::string(workload.key)] = tok_s_stats.p50;
     const uint64_t active_kv_bytes_per_seq = compute_avg_active_kv_bytes_per_seq(
         rt.model_info, rt.meta_info, kL2DecodePromptLen, gen_tokens);
     const double mbu_pct = compute_l2_decode_mbu_pct(tok_s_stats.p50, rt.gddr7_bw_gbs,
@@ -3962,16 +3963,10 @@ BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
     return out;
 }
 
-[[nodiscard]] std::vector<int32_t> build_qwen4_chat_prompt(const WarpFile& warp_file,
-                                                           const L2MetaInfo& meta_info,
-                                                           std::string_view user_body,
-                                                           bool close_empty_think) {
-    auto vocab_res = WarpVocabTable::load_from_warp(warp_file);
-    if (!vocab_res.ok()) {
-        throw BenchError(
-            std::format("failed to load Qwen4 vocab via load_from_warp: {}", vocab_res.error));
-    }
-    const WarpVocabTable& vocab = *vocab_res.value;
+[[nodiscard]] std::vector<int32_t> build_qwen4_chat_prompt_with_vocab(const WarpVocabTable& vocab,
+                                                                      const L2MetaInfo& meta_info,
+                                                                      std::string_view user_body,
+                                                                      bool close_empty_think) {
     const GreedyVocabTokenizer tokenizer(vocab, meta_info.special_token_ids);
 
     auto append_special = [&](std::vector<int32_t>& dst, std::string_view tag, int32_t fallback) {
@@ -3995,16 +3990,18 @@ BenchResult run_l2_embeddinggemma2(const BenchCliOptions& options,
     append_special(prompt, "<|im_start|>", 248045);
     append_text(prompt, "assistant\n");
     append_special(prompt, "<think>", 248068);
-    append_text(prompt, "\n");
     if (close_empty_think) {
+        append_text(prompt, "\n\n");
         append_special(prompt, "</think>", 248069);
+        append_text(prompt, "\n\n");
+    } else {
         append_text(prompt, "\n");
     }
     return prompt;
 }
 
 [[nodiscard]] std::vector<std::vector<int32_t>>
-build_qwen4_prose_prompts(const WarpFile& warp_file, const L2MetaInfo& meta_info, int count) {
+build_qwen4_prose_prompts(const WarpVocabTable& vocab, const L2MetaInfo& meta_info, int count) {
     static constexpr auto kProseWords = std::to_array<std::string_view>({
         "alpha",  "amber",  "anchor", "apple",  "arch",    "arrow",   "atlas",   "autumn",
         "badge",  "basin",  "beacon", "birch",  "blade",   "bloom",   "boulder", "bridge",
@@ -4032,21 +4029,554 @@ build_qwen4_prose_prompts(const WarpFile& warp_file, const L2MetaInfo& meta_info
             body.append(kProseWords[(offset + (i * 5U)) % n_words]);
         }
         body.push_back('.');
-        prompts.push_back(
-            build_qwen4_chat_prompt(warp_file, meta_info, body, /*close_empty_think=*/false));
+        prompts.push_back(build_qwen4_chat_prompt_with_vocab(vocab, meta_info, body,
+                                                             /*close_empty_think=*/false));
     }
     return prompts;
 }
 
-[[nodiscard]] std::vector<int32_t> build_qwen4_suffix_code_prompt(const WarpFile& warp_file,
+[[nodiscard]] std::vector<int32_t> build_qwen4_dflash2_prose_prompt(const WarpVocabTable& vocab,
+                                                                    const L2MetaInfo& meta_info) {
+    return build_qwen4_chat_prompt_with_vocab(
+        vocab, meta_info,
+        "Write a thorough systems engineering technical note explaining how virtual memory "
+        "management with 2 MiB physical page pools, paged KV caches, and radix prefix trees "
+        "reduces memory fragmentation and improves time-to-first-token in modern LLM inference "
+        "engines. Cover virtual address reservation, copy-on-write block sharing, sliding-window "
+        "ring buffers, and cache eviction policies in clear, structured paragraphs.",
+        /*close_empty_think=*/true);
+}
+
+[[nodiscard]] std::vector<int32_t> build_qwen4_suffix_code_prompt(const WarpVocabTable& vocab,
                                                                   const L2MetaInfo& meta_info) {
-    return build_qwen4_chat_prompt(
-        warp_file, meta_info,
+    return build_qwen4_chat_prompt_with_vocab(
+        vocab, meta_info,
         "Implement a complete, self-contained C++20 lock-free single-producer single-consumer "
         "(SPSC) ring buffer template class SpscRing<T, Capacity> with cache-line-aligned head and "
         "tail atomics, acquire/release memory ordering, try_push, try_pop, try_push_batch, "
         "try_pop_batch, and a concise unit test verifying FIFO ordering and wraparound behavior.",
         /*close_empty_think=*/true);
+}
+
+[[nodiscard]] std::vector<int32_t> build_qwen4_code_prompt_1(const WarpVocabTable& vocab,
+                                                             const L2MetaInfo& meta_info) {
+    return build_qwen4_chat_prompt_with_vocab(
+        vocab, meta_info,
+        "Implement a clean Python 3.12 async HTTP client and token-bucket rate limiter using "
+        "asyncio with exponential backoff, jitter, per-endpoint concurrency semaphores, "
+        "structured latency percentile tracking (p50, p95, p99), and complete type annotations.",
+        /*close_empty_think=*/true);
+}
+
+[[nodiscard]] std::vector<int32_t> build_qwen4_llg_json_prompt(const WarpVocabTable& vocab,
+                                                               const L2MetaInfo& meta_info) {
+    return build_qwen4_chat_prompt_with_vocab(
+        vocab, meta_info,
+        "Output a compact single-line JSON catalog (no indentation or newlines) of 5 European "
+        "cities with region, country, population_k, and nested weather (temp_c, condition).",
+        /*close_empty_think=*/true);
+}
+
+[[nodiscard]] UniqueLlgTokenizer
+build_qwen4_llg_tokenizer(const WarpVocabTable& vocab, std::string_view meta_json_text,
+                          const L2MetaInfo& meta_info,
+                          std::optional<GreedyVocabTokenizer>& greedy_tok_out) {
+    const nlohmann::json meta = nlohmann::json::parse(meta_json_text, nullptr, false);
+    if (meta.is_discarded() || !meta.is_object()) {
+        throw BenchError("failed to parse Qwen4 .warp meta JSON for llguidance");
+    }
+
+    std::unordered_set<int32_t> added_ids = meta_info.special_token_ids;
+    if (const auto tc_it = meta.find("tokenizer_config");
+        tc_it != meta.end() && tc_it->is_object()) {
+        if (const auto atd_it = tc_it->find("added_tokens_decoder");
+            atd_it != tc_it->end() && atd_it->is_object()) {
+            for (const auto& [id_str, item] : atd_it->items()) {
+                if (!item.is_object()) {
+                    continue;
+                }
+                int32_t id = -1;
+                const char* beg = id_str.data();
+                const char* end = beg + id_str.size();
+                const auto [ptr, ec] = std::from_chars(beg, end, id);
+                if (ec == std::errc{} && ptr == end && id >= 0) {
+                    added_ids.insert(id);
+                }
+            }
+        }
+    }
+
+    const size_t vocab_size = vocab.vocab_size();
+    std::vector<uint32_t> token_lens;
+    std::vector<uint8_t> token_bytes;
+    token_lens.reserve(vocab_size);
+    token_bytes.reserve(vocab_size * 6U);
+    for (size_t id = 0U; id < vocab_size; ++id) {
+        const auto i32_id = static_cast<int32_t>(id);
+        const std::string_view raw = vocab.raw_piece(i32_id);
+        if (raw.empty()) {
+            token_lens.push_back(0U);
+            continue;
+        }
+        if (added_ids.contains(i32_id)) {
+            token_bytes.push_back(0xFFU);
+            token_bytes.insert(token_bytes.end(), raw.begin(), raw.end());
+            token_lens.push_back(static_cast<uint32_t>(raw.size() + 1U));
+        } else {
+            token_bytes.insert(token_bytes.end(), raw.begin(), raw.end());
+            token_lens.push_back(static_cast<uint32_t>(raw.size()));
+        }
+    }
+
+    greedy_tok_out.emplace(vocab, added_ids);
+
+    uint32_t primary_eos = 248046U;
+    if (const auto im_end = vocab.find_token_id("<|im_end|>"); im_end.has_value() && *im_end >= 0) {
+        primary_eos = static_cast<uint32_t>(*im_end);
+    } else if (!meta_info.eos_token_ids.empty() && meta_info.eos_token_ids.front() >= 0) {
+        primary_eos = static_cast<uint32_t>(meta_info.eos_token_ids.front());
+    }
+    std::vector<LlgToken> extra_eos;
+    auto add_extra_eos = [&](int32_t id) {
+        if (id < 0 || static_cast<uint32_t>(id) == primary_eos) {
+            return;
+        }
+        const auto tok = static_cast<LlgToken>(id);
+        if (std::ranges::find(extra_eos, tok) == extra_eos.end()) {
+            extra_eos.push_back(tok);
+        }
+    };
+    for (const int32_t id : meta_info.eos_token_ids) {
+        add_extra_eos(id);
+    }
+    if (const auto eot = vocab.find_token_id("<|endoftext|>"); eot.has_value()) {
+        add_extra_eos(*eot);
+    }
+
+    LlgTokenizerInitV2 init{};
+    init.struct_size = sizeof(LlgTokenizerInitV2);
+    init.vocab_size = static_cast<uint32_t>(vocab_size);
+    init.tok_eos = primary_eos;
+    init.token_lens = token_lens.data();
+    init.token_bytes = token_bytes.data();
+    init.tokenizer_json = nullptr;
+    init.tokenize_fn = &GreedyVocabTokenizer::tokenize_cb;
+    init.tokenize_user_data = &(*greedy_tok_out);
+    init.use_approximate_greedy_tokenize_fn = false;
+    init.tok_eos_extra = extra_eos.empty() ? nullptr : extra_eos.data();
+    init.tok_eos_extra_count = static_cast<uint32_t>(extra_eos.size());
+
+    std::array<char, 512U> err_buf{};
+    LlgTokenizer* tok = llg_new_tokenizer_v2(&init, err_buf.data(), err_buf.size());
+    if (tok == nullptr) {
+        throw BenchError(std::format("llg_new_tokenizer_v2(qwen4) failed: {}", err_buf.data()));
+    }
+    return UniqueLlgTokenizer(tok);
+}
+
+[[nodiscard]] std::optional<double>
+find_speedup_vs_off(const L2BenchRuntime& rt, double tok_s_p50,
+                    std::span<const std::string_view> ref_keys) noexcept {
+    for (const std::string_view ref_key : ref_keys) {
+        if (const auto it = rt.case_p50_tok_s.find(ref_key);
+            it != rt.case_p50_tok_s.end() && it->second > 0.0) {
+            return tok_s_p50 / it->second;
+        }
+    }
+    return std::nullopt;
+}
+
+void run_qwen4_dflash2_decode_case(L2BenchRuntime& rt, std::string_view key,
+                                   std::span<const std::vector<int32_t>> slot_prompts,
+                                   int gen_tokens,
+                                   std::span<const std::string_view> speedup_ref_keys,
+                                   std::vector<BenchCase>& out_cases) {
+    if (slot_prompts.empty()) {
+        throw BenchError(std::format("{} requires at least one prompt", key));
+    }
+    const int batch_size = static_cast<int>(slot_prompts.size());
+    int avg_prompt_len = 0;
+    for (const std::vector<int32_t>& p : slot_prompts) {
+        avg_prompt_len += static_cast<int>(p.size());
+    }
+    avg_prompt_len = std::max(1, avg_prompt_len / batch_size);
+
+    auto run_pass = [&](std::vector<double>* itl_out,
+                        MetricsDeltaAccumulator* acc) -> CorpusPassStats {
+        check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+        const warp_engine_metrics_t before = query_metrics(rt.engine);
+
+        std::vector<uint64_t> req_ids;
+        req_ids.reserve(static_cast<size_t>(batch_size));
+        for (int b = 0; b < batch_size; ++b) {
+            const uint64_t req_id = rt.next_request_id++;
+            req_ids.push_back(req_id);
+            warp_request_t req =
+                make_base_gen_request(rt, req_id, slot_prompts[static_cast<size_t>(b)],
+                                      static_cast<uint32_t>(gen_tokens + 1));
+            if (!rt.eos_suppress_bias.empty()) {
+                req.logit_biases = rt.eos_suppress_bias.data();
+                req.logit_bias_count = static_cast<uint32_t>(rt.eos_suppress_bias.size());
+            }
+            check_status(warp_submit(rt.engine, &req), "warp_submit(qwen4_dflash2)");
+        }
+
+        auto find_slot = [&](uint64_t req_id) -> size_t {
+            for (size_t i = 0U; i < req_ids.size(); ++i) {
+                if (req_ids[i] == req_id) {
+                    return i;
+                }
+            }
+            throw BenchError(
+                std::format("{} received event for unexpected req_id {}", key, req_id));
+        };
+
+        int prefill_emitted = 0;
+        int decode_emitted = 0;
+        int finished_count = 0;
+        uint64_t t_dec_start_ns = 0ULL;
+        uint64_t t_dec_end_ns = 0ULL;
+        std::vector<int> per_req_decode(static_cast<size_t>(batch_size), 0);
+        std::vector<RequestBurstItlTracker> trackers(static_cast<size_t>(batch_size));
+
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return finished_count >= batch_size; },
+            [&](const warp_event_t& ev) {
+                check_status(static_cast<warp_status_t>(ev.status),
+                             "qwen4 dflash2 decode warp_event_t");
+                const size_t slot = find_slot(ev.request_id);
+                const bool is_fin = (ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U;
+                if (ev.step_index == 0U) {
+                    if (is_fin) {
+                        throw BenchError(
+                            std::format("{} finished prematurely during prefill", key));
+                    }
+                    ++prefill_emitted;
+                    trackers[slot].on_prefill_token(ev.timestamp_ns);
+                    if (prefill_emitted == batch_size) {
+                        t_dec_start_ns = ev.timestamp_ns;
+                        t_dec_end_ns = ev.timestamp_ns;
+                        for (RequestBurstItlTracker& tr : trackers) {
+                            tr.on_prefill_token(t_dec_start_ns);
+                        }
+                    }
+                } else if (ev.token_id >= 0) {
+                    ++decode_emitted;
+                    ++per_req_decode[slot];
+                    t_dec_end_ns = std::max(t_dec_end_ns, ev.timestamp_ns);
+                    trackers[slot].on_decode_token(ev.timestamp_ns, itl_out);
+                }
+                if (is_fin) {
+                    trackers[slot].flush(itl_out);
+                    ++finished_count;
+                }
+            });
+
+        const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
+        }
+        if (prefill_emitted != batch_size || decode_emitted != (gen_tokens * batch_size)) {
+            throw BenchError(std::format("{} expected {} decode tokens across B={}, got {}", key,
+                                         gen_tokens * batch_size, batch_size, decode_emitted));
+        }
+        for (int b = 0; b < batch_size; ++b) {
+            if (per_req_decode[static_cast<size_t>(b)] != gen_tokens) {
+                throw BenchError(std::format("{} slot {} expected {} decode tokens, got {}", key, b,
+                                             gen_tokens, per_req_decode[static_cast<size_t>(b)]));
+            }
+        }
+        const uint64_t decode_steps = sat_sub_u64_local(after.decode_steps, before.decode_steps);
+        const double dec_sec = (t_dec_end_ns > t_dec_start_ns)
+                                   ? (static_cast<double>(t_dec_end_ns - t_dec_start_ns) / 1e9)
+                                   : 1e-12;
+        return CorpusPassStats{
+            .tok_s = static_cast<double>(decode_emitted) / std::max(dec_sec, 1e-12),
+            .steps_per_sec = static_cast<double>(decode_steps) / std::max(dec_sec, 1e-12),
+        };
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        (void)run_pass(nullptr, nullptr);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before Qwen4 DFlash 2 L2 decode");
+
+    std::vector<double> tok_s_samples;
+    std::vector<double> steps_per_sec_samples;
+    std::vector<double> itl_samples;
+    tok_s_samples.reserve(static_cast<size_t>(rt.iters));
+    steps_per_sec_samples.reserve(static_cast<size_t>(rt.iters));
+    itl_samples.reserve(static_cast<size_t>(rt.iters) * static_cast<size_t>(gen_tokens) *
+                        static_cast<size_t>(batch_size));
+    MetricsDeltaAccumulator acc{};
+
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        const CorpusPassStats pass = run_pass(&itl_samples, &acc);
+        window.sample_peak();
+        tok_s_samples.push_back(pass.tok_s);
+        if (pass.steps_per_sec > 0.0) {
+            steps_per_sec_samples.push_back(pass.steps_per_sec);
+        }
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+
+    if (acc.spec_verify_steps == 0ULL || acc.spec_draft_tokens == 0ULL) {
+        throw BenchError(
+            std::format("{} expected non-zero DFlash 2 verify steps and draft tokens", key));
+    }
+
+    const BenchStats tok_s_stats = compute_stats(tok_s_samples);
+    const BenchStats itl_stats = compute_stats(itl_samples);
+    rt.case_p50_tok_s[std::string(key)] = tok_s_stats.p50;
+
+    const std::optional<double> speedup_vs_off =
+        find_speedup_vs_off(rt, tok_s_stats.p50, speedup_ref_keys);
+    const uint64_t active_kv_bytes_per_seq = compute_avg_active_kv_bytes_per_seq(
+        rt.model_info, rt.meta_info, avg_prompt_len, gen_tokens);
+    std::optional<double> mbu_pct;
+    if (!steps_per_sec_samples.empty()) {
+        const BenchStats steps_stats = compute_stats(steps_per_sec_samples);
+        if (steps_stats.p50 > 0.0) {
+            mbu_pct = compute_l2_decode_mbu_pct(
+                steps_stats.p50 * static_cast<double>(batch_size), rt.gddr7_bw_gbs,
+                rt.model_info.active_weight_bytes_per_token, active_kv_bytes_per_seq, batch_size);
+        }
+    }
+
+    BenchExtraMap extras = build_l2_case_extras(rt, acc, /*include_spec=*/true, speedup_vs_off);
+    extras.emplace("prompt_tokens", static_cast<uint64_t>(avg_prompt_len));
+    extras.emplace("batch_size", static_cast<uint64_t>(batch_size));
+
+    out_cases.push_back(make_l2_case(std::format("l2_{}_tok_s", key), "decode_throughput", "tok/s",
+                                     "higher_is_better", tok_s_stats, telemetry, pinned_mib,
+                                     std::nullopt, mbu_pct, extras));
+    out_cases.push_back(make_l2_case(std::format("l2_{}_itl_ms", key), "itl", "ms",
+                                     "lower_is_better", itl_stats, telemetry, pinned_mib,
+                                     std::nullopt, std::nullopt, extras));
+}
+
+void verify_qwen4_llg_json_output(const LlgTokenizer* llg_tok, const WarpVocabTable& vocab,
+                                  const L2MetaInfo& meta_info,
+                                  std::span<const int32_t> emitted_tokens, std::string_view label) {
+    UniqueLlgMatcher oracle = make_llg_matcher(llg_tok, "json_schema", kL2LlgJsonSchema);
+    const size_t mask_bytes = llg_matcher_get_mask_byte_size(oracle.get());
+    std::vector<uint32_t> mask_words(mask_bytes / sizeof(uint32_t), 0U);
+    const size_t vocab_size = vocab.vocab_size();
+
+    for (size_t i = 0U; i < emitted_tokens.size(); ++i) {
+        if (llg_matcher_is_stopped(oracle.get())) {
+            break;
+        }
+        const int32_t tok = emitted_tokens[i];
+        if (tok < 0 || static_cast<size_t>(tok) >= vocab_size) {
+            throw BenchError(
+                std::format("{} emitted out-of-range token {} at step {}", label, tok, i));
+        }
+        if (llg_matcher_compute_mask_into(oracle.get(), mask_words.data(), mask_bytes) != 0) {
+            throw BenchError(std::format("{} oracle compute_mask failed at step {}", label, i));
+        }
+        const auto utok = static_cast<uint32_t>(tok);
+        const bool allowed = ((mask_words[utok >> 5U] >> (utok & 31U)) & 1U) != 0U;
+        if (!allowed) {
+            throw BenchError(
+                std::format("{} leaked grammar-forbidden token {} at step {}", label, tok, i));
+        }
+        if (llg_matcher_consume_token(oracle.get(), utok) != 0) {
+            throw BenchError(
+                std::format("{} oracle consume_token rejected token {} at step {}", label, tok, i));
+        }
+    }
+
+    std::unordered_set<int32_t> eos_set(meta_info.eos_token_ids.begin(),
+                                        meta_info.eos_token_ids.end());
+    if (const auto im_end = vocab.find_token_id("<|im_end|>"); im_end.has_value()) {
+        eos_set.insert(*im_end);
+    }
+    if (const auto eot = vocab.find_token_id("<|endoftext|>"); eot.has_value()) {
+        eos_set.insert(*eot);
+    }
+    std::vector<int32_t> trimmed;
+    trimmed.reserve(emitted_tokens.size());
+    for (const int32_t tok : emitted_tokens) {
+        if (eos_set.contains(tok)) {
+            break;
+        }
+        trimmed.push_back(tok);
+    }
+    const std::string decoded = vocab.decode_tokens(trimmed);
+    const nlohmann::json parsed = nlohmann::json::parse(decoded, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        throw BenchError(
+            std::format("{} failed to parse emitted output as valid JSON object (stopped={}): '{}'",
+                        label, llg_matcher_is_stopped(oracle.get()), decoded.substr(0U, 200U)));
+    }
+}
+
+void run_qwen4_llg_dflash2_case(L2BenchRuntime& rt, const WarpVocabTable& vocab,
+                                const std::vector<int32_t>& prompt,
+                                std::span<const std::string_view> speedup_ref_keys,
+                                std::vector<BenchCase>& out_cases) {
+    constexpr std::string_view kKey = "tg256_b1_llg_dflash2";
+    if (rt.llg_tokenizer == nullptr) {
+        throw BenchError("LlgTokenizer not initialized for Qwen4 DFlash 2 constrained case");
+    }
+
+    auto run_pass = [&](std::vector<double>* itl_out, bool measure_cpu,
+                        MetricsDeltaAccumulator* acc) -> LlgPassStats {
+        check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+        const warp_engine_metrics_t before = query_metrics(rt.engine);
+
+        UniqueLlgMatcher matcher =
+            make_llg_matcher(rt.llg_tokenizer, "json_schema", kL2LlgJsonSchema);
+        warp_request_t req = make_base_gen_request(rt, rt.next_request_id++, prompt,
+                                                   static_cast<uint32_t>(kL2SpecGenTokens + 1));
+        req.grammar_matcher = matcher.get();
+        check_status(warp_submit(rt.engine, &req), "warp_submit(qwen4_llg_dflash2)");
+        (void)matcher.release(); // Ownership transferred on WARP_OK.
+
+        bool finished = false;
+        int decode_emitted = 0;
+        uint64_t t_dec_start_ns = 0ULL;
+        uint64_t t_dec_end_ns = 0ULL;
+        RequestBurstItlTracker burst_tracker{};
+        std::vector<int32_t> emitted_tokens;
+        emitted_tokens.reserve(static_cast<size_t>(kL2SpecGenTokens + 1));
+
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return finished; },
+            [&](const warp_event_t& ev) {
+                check_status(static_cast<warp_status_t>(ev.status),
+                             "qwen4 llg dflash2 warp_event_t");
+                const bool is_fin = (ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U;
+                if (ev.token_id >= 0) {
+                    emitted_tokens.push_back(ev.token_id);
+                }
+                if (ev.step_index == 0U) {
+                    t_dec_start_ns = ev.timestamp_ns;
+                    t_dec_end_ns = ev.timestamp_ns;
+                    burst_tracker.on_prefill_token(ev.timestamp_ns);
+                } else if (ev.token_id >= 0) {
+                    ++decode_emitted;
+                    t_dec_end_ns = ev.timestamp_ns;
+                    burst_tracker.on_decode_token(ev.timestamp_ns, itl_out);
+                }
+                if (is_fin) {
+                    burst_tracker.flush(itl_out);
+                    finished = true;
+                }
+            });
+
+        if (decode_emitted < kL2LlgMinTokens) {
+            throw BenchError(std::format("{} emitted only {} decode tokens (minimum {} required)",
+                                         kKey, decode_emitted, kL2LlgMinTokens));
+        }
+
+        verify_qwen4_llg_json_output(rt.llg_tokenizer, vocab, rt.meta_info, emitted_tokens, kKey);
+
+        const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
+        }
+        const bool llg_ran = (after.llg_validate_count > before.llg_validate_count) ||
+                             (after.llg_mask_count > before.llg_mask_count);
+        if (!llg_ran) {
+            throw BenchError(
+                std::format("{} reported zero llguidance validate/mask activity", kKey));
+        }
+
+        const double dec_sec = (t_dec_end_ns > t_dec_start_ns)
+                                   ? (static_cast<double>(t_dec_end_ns - t_dec_start_ns) / 1e9)
+                                   : 1e-12;
+        const double tok_s = static_cast<double>(decode_emitted) / std::max(dec_sec, 1e-12);
+        const uint64_t decode_steps = sat_sub_u64_local(after.decode_steps, before.decode_steps);
+        const double steps_per_sec = static_cast<double>(decode_steps) / std::max(dec_sec, 1e-12);
+
+        double cpu_us = 0.0;
+        if (measure_cpu) {
+            if (after.llg_validate_p50_ns == 0ULL) {
+                throw BenchError(std::format("{} reported zero llguidance CPU latency", kKey));
+            }
+            cpu_us = static_cast<double>(after.llg_validate_p50_ns) / 1000.0;
+        }
+        return LlgPassStats{
+            .tok_s = tok_s,
+            .steps_per_sec = steps_per_sec,
+            .cpu_us_per_tok = cpu_us,
+            .decode_emitted = decode_emitted,
+        };
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        (void)run_pass(nullptr, false, nullptr);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before Qwen4 LLG DFlash 2 decode");
+
+    std::vector<double> tok_s_samples;
+    std::vector<double> steps_per_sec_samples;
+    std::vector<double> itl_samples;
+    std::vector<double> cpu_us_samples;
+    tok_s_samples.reserve(static_cast<size_t>(rt.iters));
+    steps_per_sec_samples.reserve(static_cast<size_t>(rt.iters));
+    itl_samples.reserve(static_cast<size_t>(rt.iters) * static_cast<size_t>(kL2SpecGenTokens));
+    cpu_us_samples.reserve(static_cast<size_t>(rt.iters));
+    MetricsDeltaAccumulator acc{};
+
+    int last_decode_emitted = kL2SpecGenTokens;
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        const LlgPassStats pass = run_pass(&itl_samples, true, &acc);
+        window.sample_peak();
+        tok_s_samples.push_back(pass.tok_s);
+        if (pass.steps_per_sec > 0.0) {
+            steps_per_sec_samples.push_back(pass.steps_per_sec);
+        }
+        cpu_us_samples.push_back(pass.cpu_us_per_tok);
+        last_decode_emitted = pass.decode_emitted;
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+
+    if (acc.spec_verify_steps == 0ULL || acc.spec_draft_tokens == 0ULL) {
+        throw BenchError(
+            std::format("{} expected non-zero DFlash 2 verify steps and draft tokens", kKey));
+    }
+
+    const BenchStats tok_s_stats = compute_stats(tok_s_samples);
+    const BenchStats itl_stats = compute_stats(itl_samples);
+    const BenchStats cpu_us_stats = compute_stats(cpu_us_samples);
+    rt.case_p50_tok_s[std::string(kKey)] = tok_s_stats.p50;
+
+    const std::optional<double> speedup_vs_off =
+        find_speedup_vs_off(rt, tok_s_stats.p50, speedup_ref_keys);
+    const uint64_t active_kv_bytes_per_seq = compute_avg_active_kv_bytes_per_seq(
+        rt.model_info, rt.meta_info, static_cast<int>(prompt.size()), last_decode_emitted);
+    std::optional<double> mbu_pct;
+    if (!steps_per_sec_samples.empty()) {
+        const BenchStats steps_stats = compute_stats(steps_per_sec_samples);
+        if (steps_stats.p50 > 0.0) {
+            mbu_pct = compute_l2_decode_mbu_pct(steps_stats.p50, rt.gddr7_bw_gbs,
+                                                rt.model_info.active_weight_bytes_per_token,
+                                                active_kv_bytes_per_seq, 1);
+        }
+    }
+
+    BenchExtraMap extras = build_l2_case_extras(rt, acc, /*include_spec=*/true, speedup_vs_off);
+    extras.emplace("prompt_tokens", static_cast<uint64_t>(prompt.size()));
+    extras.emplace("batch_size", uint64_t{1ULL});
+
+    out_cases.push_back(make_l2_case(std::format("l2_{}_tok_s", kKey), "decode_throughput", "tok/s",
+                                     "higher_is_better", tok_s_stats, telemetry, pinned_mib,
+                                     std::nullopt, mbu_pct, extras));
+    out_cases.push_back(make_l2_case(std::format("l2_{}_itl_ms", kKey), "itl", "ms",
+                                     "lower_is_better", itl_stats, telemetry, pinned_mib,
+                                     std::nullopt, std::nullopt, extras));
+    out_cases.push_back(make_l2_case(std::format("l2_{}_cpu_us", kKey), "llg_cpu_overhead",
+                                     "us/tok", "lower_is_better", cpu_us_stats, telemetry,
+                                     pinned_mib, std::nullopt, std::nullopt, extras));
 }
 
 void run_qwen4_custom_decode_case(L2BenchRuntime& rt, std::string_view case_prefix,
@@ -4151,6 +4681,7 @@ void run_qwen4_custom_decode_case(L2BenchRuntime& rt, std::string_view case_pref
 
     const BenchStats tok_s_stats = compute_stats(tok_s_samples);
     const BenchStats itl_stats = compute_stats(itl_samples);
+    rt.case_p50_tok_s[std::string(case_prefix)] = tok_s_stats.p50;
     const uint64_t active_kv_bytes_per_seq = compute_avg_active_kv_bytes_per_seq(
         rt.model_info, rt.meta_info, static_cast<int>(prompts.front().size()), gen_tokens);
     std::optional<double> mbu_pct;
@@ -4231,6 +4762,31 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
     const WarpFile& warp_file = *opened.value;
     const std::string model_sha256 = warp_file.header_sha256_hex();
 
+    const bool has_dflash2_drafter = (warp_file.find_section("drafter/dflash2") != nullptr) &&
+                                     (warp_file.find_section("drafter/vocab") != nullptr);
+    const bool run_default_dflash2 = has_dflash2_drafter &&
+                                     (options.speculative != WARP_SPECULATIVE_DISABLED) &&
+                                     (options.speculative != WARP_SPECULATIVE_SUFFIX_ONLY);
+    auto is_dflash2_case = [&](std::string_view key) noexcept {
+        return explicit_filter ? has_case(key) : run_default_dflash2;
+    };
+    const bool want_dflash2_prose = is_dflash2_case("tg256_b1_prose_dflash2");
+    const bool want_dflash2_code_b1 = is_dflash2_case("tg256_b1_code_dflash2");
+    const bool want_dflash2_code_b2 = is_dflash2_case("tg256_b2_code_dflash2");
+    const bool want_dflash2_llg = is_dflash2_case("tg256_b1_llg_dflash2");
+    const bool any_dflash2 =
+        want_dflash2_prose || want_dflash2_code_b1 || want_dflash2_code_b2 || want_dflash2_llg;
+    if (any_dflash2 && !has_dflash2_drafter) {
+        throw BenchError("qwen4 DFlash 2 L2 cases require a .warp file with 'drafter/dflash2' and "
+                         "'drafter/vocab' sections");
+    }
+    if (any_dflash2 && options.speculative_explicit &&
+        (options.speculative == WARP_SPECULATIVE_DISABLED ||
+         options.speculative == WARP_SPECULATIVE_SUFFIX_ONLY)) {
+        throw BenchError(
+            "qwen4 DFlash 2 L2 cases cannot run with --speculative disabled or suffix_only");
+    }
+
     auto meta_res = warp_file.read_section_text("meta");
     if (!meta_res.ok()) {
         throw BenchError(std::format("failed to read .warp meta section: {}", meta_res.error));
@@ -4247,7 +4803,8 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
         throw BenchError(
             std::format("failed to load Qwen4 vocab via load_from_warp: {}", vocab_res.error));
     }
-    const auto vocab_size = static_cast<uint32_t>(vocab_res.value->vocab_size());
+    const WarpVocabTable& vocab = *vocab_res.value;
+    const auto vocab_size = static_cast<uint32_t>(vocab.vocab_size());
     const std::vector<int32_t> token_pool = build_safe_token_pool(vocab_size, meta_info);
     const std::vector<warp_logit_bias_t> eos_suppress_bias =
         build_eos_suppress_bias(meta_info, vocab_size);
@@ -4257,6 +4814,14 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
     result.model_id = canonical_model_id;
     result.model_sha256 = model_sha256;
     const double gddr7_bw_gbs = result.prober_roofline->gddr7_bw_gbs;
+
+    // Declared BEFORE engine so reverse-order destruction ALWAYS destroys engine (joining the
+    // worker and freeing all LlgMatcher*s) before destroying llg_tokenizer and greedy_tok.
+    std::optional<GreedyVocabTokenizer> greedy_tok;
+    UniqueLlgTokenizer llg_tokenizer;
+    if (want_dflash2_llg) {
+        llg_tokenizer = build_qwen4_llg_tokenizer(vocab, *meta_res.value, meta_info, greedy_tok);
+    }
 
     warp_engine_options_t engine_opts{};
     engine_opts.struct_size = sizeof(warp_engine_options_t);
@@ -4271,7 +4836,8 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
     check_status(warp_engine_event_fd(engine.get(), WARP_PIPELINE_A, &event_fd),
                  "warp_engine_event_fd");
 
-    const uint32_t load_max_batch = want_tg512_b4 ? 4U : (want_tg512_b2 ? 2U : 1U);
+    const uint32_t load_max_batch =
+        want_tg512_b4 ? 4U : ((want_tg512_b2 || want_dflash2_code_b2) ? 2U : 1U);
     const uint32_t load_max_context = (want_ctx32k || want_vis65k)
                                           ? static_cast<uint32_t>(kL2MaxContextTokens)
                                           : kL2HotReconfigBaseCtx;
@@ -4307,7 +4873,7 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
         .meta_info = meta_info,
         .token_pool = token_pool,
         .eos_suppress_bias = eos_suppress_bias,
-        .llg_tokenizer = nullptr,
+        .llg_tokenizer = llg_tokenizer.get(),
         .gddr7_bw_gbs = gddr7_bw_gbs,
         .warmup = options.warmup,
         .iters = options.iters,
@@ -4326,7 +4892,7 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
     }
     if (want_tg128_prose) {
         const std::vector<std::vector<int32_t>> prose_prompts =
-            build_qwen4_prose_prompts(warp_file, meta_info, rt.warmup + rt.iters);
+            build_qwen4_prose_prompts(vocab, meta_info, rt.warmup + rt.iters);
         run_qwen4_custom_decode_case(rt, "tg128_b1_prose", prose_prompts, 128,
                                      /*include_spec=*/false, result.cases);
     }
@@ -4382,15 +4948,6 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
         ex.emplace("host_ple_bytes", rt.model_info.host_ple_bytes);
     }
 
-    if (want_suffix) {
-        reconfigure_qwen4_c_abi(rt, options, 1U, kL2HotReconfigBaseCtx, base_kv_codec,
-                                WARP_SPECULATIVE_SUFFIX_ONLY, WARP_VISION_MODE_DISABLED);
-        const std::array<std::vector<int32_t>, 1U> code_prompt{
-            build_qwen4_suffix_code_prompt(warp_file, meta_info)};
-        run_qwen4_custom_decode_case(rt, "tg256_b1_code_suffix", code_prompt, kL2SpecGenTokens,
-                                     /*include_spec=*/true, result.cases);
-    }
-
     if (want_tg512_nvfp4) {
         reconfigure_qwen4_c_abi(rt, options, 1U, load_max_context, WARP_KV_CODEC_NVFP4_FWHT256,
                                 WARP_SPECULATIVE_DISABLED, WARP_VISION_MODE_DISABLED);
@@ -4398,6 +4955,51 @@ BenchResult run_l2_qwen4(const BenchCliOptions& options,
             rt.token_pool, rt.meta_info.bos_token_id, kL2DecodePromptLen, 0xDEC0DE44ULL)};
         run_qwen4_custom_decode_case(rt, "tg512_b1_nvfp4", prompt, 512,
                                      /*include_spec=*/false, result.cases);
+    }
+
+    if (want_suffix) {
+        reconfigure_qwen4_c_abi(rt, options, 1U, kL2HotReconfigBaseCtx, base_kv_codec,
+                                WARP_SPECULATIVE_SUFFIX_ONLY, WARP_VISION_MODE_DISABLED);
+        const std::array<std::vector<int32_t>, 1U> code_prompt{
+            build_qwen4_suffix_code_prompt(vocab, meta_info)};
+        run_qwen4_custom_decode_case(rt, "tg256_b1_code_suffix", code_prompt, kL2SpecGenTokens,
+                                     /*include_spec=*/true, result.cases);
+    }
+
+    if (any_dflash2) {
+        const uint32_t dflash2_batch = want_dflash2_code_b2 ? 2U : 1U;
+        reconfigure_qwen4_c_abi(rt, options, dflash2_batch, kL2HotReconfigBaseCtx, base_kv_codec,
+                                WARP_SPECULATIVE_ENABLED, WARP_VISION_MODE_DISABLED);
+
+        constexpr auto kProseRefs = std::to_array<std::string_view>({"tg128_b1_prose", "tg512_b1"});
+        constexpr auto kCodeB1Refs =
+            std::to_array<std::string_view>({"tg512_b1", "tg128_b1_prose"});
+        constexpr auto kCodeB2Refs = std::to_array<std::string_view>({"tg512_b2"});
+
+        if (want_dflash2_prose) {
+            const std::array<std::vector<int32_t>, 1U> prose_slots{
+                build_qwen4_dflash2_prose_prompt(vocab, meta_info)};
+            run_qwen4_dflash2_decode_case(rt, "tg256_b1_prose_dflash2", prose_slots,
+                                          kL2SpecGenTokens, kProseRefs, result.cases);
+        }
+        if (want_dflash2_code_b1) {
+            const std::array<std::vector<int32_t>, 1U> code_b1_slots{
+                build_qwen4_suffix_code_prompt(vocab, meta_info)};
+            run_qwen4_dflash2_decode_case(rt, "tg256_b1_code_dflash2", code_b1_slots,
+                                          kL2SpecGenTokens, kCodeB1Refs, result.cases);
+        }
+        if (want_dflash2_code_b2) {
+            const std::array<std::vector<int32_t>, 2U> code_b2_slots{
+                build_qwen4_suffix_code_prompt(vocab, meta_info),
+                build_qwen4_code_prompt_1(vocab, meta_info),
+            };
+            run_qwen4_dflash2_decode_case(rt, "tg256_b2_code_dflash2", code_b2_slots,
+                                          kL2SpecGenTokens, kCodeB2Refs, result.cases);
+        }
+        if (want_dflash2_llg) {
+            const std::vector<int32_t> json_prompt = build_qwen4_llg_json_prompt(vocab, meta_info);
+            run_qwen4_llg_dflash2_case(rt, vocab, json_prompt, kCodeB1Refs, result.cases);
+        }
     }
 
     finalize_result_telemetry(result);

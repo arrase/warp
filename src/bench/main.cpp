@@ -149,6 +149,15 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
             .iters = opts.iters,
         });
     }
+    if (opts.suite == "dflash2") {
+        return warp::run_dflash2_bench(warp::Dflash2BenchOptions{
+            .file_path = opts.file_path,
+            .case_filter = opts.case_filter,
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
     return warp::run_io_bench(warp::IoBenchOptions{
         .file_path = opts.file_path,
         .device_index = opts.device_index,

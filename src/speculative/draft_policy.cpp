@@ -18,10 +18,15 @@ inline constexpr double kHybridVerifyOverhead = 0.008;
 inline constexpr double kFullResidentVerifyOverhead = 0.04;
 inline constexpr double kHybridMinGain = 1.01;
 inline constexpr double kFullResidentMinGain = 1.04;
+inline constexpr double kFixedBlockMinGain = 1.02;
 
 [[nodiscard]] bool is_valid_mode(warp_speculative_mode_t mode) noexcept {
     return mode == WARP_SPECULATIVE_AUTO || mode == WARP_SPECULATIVE_ENABLED ||
            mode == WARP_SPECULATIVE_SUFFIX_ONLY || mode == WARP_SPECULATIVE_DISABLED;
+}
+
+[[nodiscard]] bool is_valid_cost_model(DraftCostModel model) noexcept {
+    return model == DraftCostModel::AutoregressiveLinear || model == DraftCostModel::FixedBlock;
 }
 
 [[nodiscard]] bool is_unit_prob(float value) noexcept {
@@ -64,6 +69,12 @@ warp_status_t validate_draft_policy_config(const DraftPolicyConfig& config) noex
     if (config.probe_draft_len < 1 || config.probe_draft_len > config.max_draft_tokens) {
         return WARP_ERR_INVALID_ARG;
     }
+    if (!is_valid_cost_model(config.neural_cost_model)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (config.suffix_override_min_len < 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
     return WARP_OK;
 }
 
@@ -99,9 +110,23 @@ int DraftPolicy::compute_optimal_neural_k_unlocked(float tau_neural, int max_k,
         return 0;
     }
     const int eff_batch = std::max(1, active_batch_size);
+    const double batch_scale = 1.0 + (kBatchLatencySlope * static_cast<double>(eff_batch - 1));
+
+    if (config_.neural_cost_model == DraftCostModel::FixedBlock) {
+        // Block drafters pay a constant per-step latency regardless of width, and observe_step
+        // tracks step_tau = accepted_tokens / drafted_tokens directly, so expected committed
+        // tokens per step are 1 + max_k * tau_neural.
+        const double expected_tokens =
+            1.0 + (static_cast<double>(max_k) * static_cast<double>(tau_neural));
+        const double drafter_ms =
+            static_cast<double>(neural_drafter_ms_per_step_ewma_) * batch_scale;
+        const auto verify_ms = static_cast<double>(verify_step_ms_ewma_);
+        const double net_gain = (expected_tokens * verify_ms) / (drafter_ms + verify_ms);
+        return (net_gain >= kFixedBlockMinGain) ? max_k : 0;
+    }
+
     const double alpha = static_cast<double>(neural_drafter_ms_per_step_ewma_) /
                          static_cast<double>(verify_step_ms_ewma_);
-    const double batch_scale = 1.0 + (kBatchLatencySlope * static_cast<double>(eff_batch - 1));
     const double hybrid_discount = config_.is_hybrid_elastic ? kHybridCostDiscount : 1.0;
     const double verify_overhead =
         config_.is_hybrid_elastic ? kHybridVerifyOverhead : kFullResidentVerifyOverhead;
@@ -158,11 +183,14 @@ DraftDecision DraftPolicy::select_suffix_decision_unlocked(SlotPolicyState& slot
     if (!suffix_tau_ok && !suffix_probe) {
         return {};
     }
-    if (const bool prefer_suffix =
-            !neural_allowed || neural_k == 0 || suffix_prop.draft_len >= neural_k ||
-            suffix_prop.match_len >= kStrongSuffixMatchLen ||
-            (slot.tau_suffix_ewma >= slot.tau_neural_ewma && suffix_prop.draft_len >= 2);
-        !prefer_suffix) {
+    if (const bool block_override_active =
+            config_.neural_cost_model == DraftCostModel::FixedBlock &&
+            config_.suffix_override_min_len > 0 && neural_allowed && neural_k > 0;
+        !(block_override_active
+              ? (suffix_prop.draft_len >= std::min(config_.suffix_override_min_len, neural_k))
+              : (!neural_allowed || neural_k == 0 || suffix_prop.draft_len >= neural_k ||
+                 suffix_prop.match_len >= kStrongSuffixMatchLen ||
+                 (slot.tau_suffix_ewma >= slot.tau_neural_ewma && suffix_prop.draft_len >= 2)))) {
         return {};
     }
 
@@ -189,9 +217,12 @@ DraftDecision DraftPolicy::select_neural_decision_unlocked(SlotPolicyState& slot
     ++slot.neural_backoff_steps;
     if (slot.neural_backoff_steps >= config_.probe_interval_steps) {
         slot.neural_backoff_steps = 0U;
+        const int probe_k = (config_.neural_cost_model == DraftCostModel::FixedBlock)
+                                ? max_k
+                                : std::min(config_.probe_draft_len, max_k);
         return DraftDecision{
             .source = DraftSource::Neural,
-            .target_k = std::min(config_.probe_draft_len, max_k),
+            .target_k = probe_k,
             .suffix_proposal = {},
             .is_probe = true,
         };
@@ -309,7 +340,10 @@ warp_status_t DraftPolicy::observe_step(const PolicyStepObservation& obs) noexce
     } else if (obs.source == DraftSource::Neural) {
         slot.tau_neural_ewma = (one_minus_alpha * slot.tau_neural_ewma) + (alpha * step_tau);
         if (std::isfinite(obs.drafter_ms) && obs.drafter_ms > 0.0F) {
-            const float ms_per_step = obs.drafter_ms / static_cast<float>(obs.drafted_tokens);
+            const float ms_per_step =
+                (config_.neural_cost_model == DraftCostModel::FixedBlock)
+                    ? obs.drafter_ms
+                    : (obs.drafter_ms / static_cast<float>(obs.drafted_tokens));
             neural_drafter_ms_per_step_ewma_ =
                 (one_minus_alpha * neural_drafter_ms_per_step_ewma_) + (alpha * ms_per_step);
         }

@@ -232,6 +232,8 @@ struct EngineMemorySnapshot {
     uint64_t pinned_staging_bytes = 0ULL;
     uint64_t vram_moe_bytes = 0ULL;
     uint64_t vram_drafter_bytes = 0ULL;
+    uint64_t pinned_drafter_bytes = 0ULL;
+    uint64_t vram_drafter_slot_bytes = 0ULL;
     uint64_t vram_vision_bytes = 0ULL;
     uint64_t pinned_vision_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;

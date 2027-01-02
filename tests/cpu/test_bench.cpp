@@ -2286,5 +2286,147 @@ TEST(BenchCliTest, ParsesL2Qwen4SuiteAndRejectsPrunedAbGates) {
     }
 }
 
+TEST(BenchCliTest, ParsesL1Dflash2SuiteAndCaseFilters) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("dflash2"), std::string_view::npos);
+    EXPECT_NE(usage.find("--case"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_args{
+        "--level", "l1", "--suite", "dflash2", "--file", "/tmp/qwen4_dflash2.warp",
+    };
+    const auto default_res = parse_bench_cli_args(default_args);
+    ASSERT_TRUE(default_res.ok()) << default_res.error;
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "dflash2");
+    EXPECT_EQ(default_res.options.file_path, "/tmp/qwen4_dflash2.warp");
+    EXPECT_TRUE(default_res.options.case_filter.empty());
+
+    const std::vector<std::string_view> filtered_args{
+        "--level",  "L1",
+        "--suite",  "dflash2",
+        "--file",   "/tmp/qwen4_dflash2.warp",
+        "--case",   "dflash2_commit_draft_graph_b2_ctx256,dflash2_pack_tap_b1,dflash2_head_topk_b1",
+        "--output", "/tmp/l1_dflash2.json",
+        "--warmup", "2",
+        "--iters",  "35",
+    };
+    const auto filtered_res = parse_bench_cli_args(filtered_args);
+    ASSERT_TRUE(filtered_res.ok()) << filtered_res.error;
+    EXPECT_EQ(filtered_res.options.level, "l1");
+    EXPECT_EQ(filtered_res.options.suite, "dflash2");
+    EXPECT_EQ(filtered_res.options.case_filter,
+              "dflash2_commit_draft_graph_b2_ctx256,dflash2_pack_tap_b1,dflash2_head_topk_b1");
+    EXPECT_EQ(filtered_res.options.output_path, "/tmp/l1_dflash2.json");
+    EXPECT_EQ(filtered_res.options.warmup, 2);
+    EXPECT_EQ(filtered_res.options.iters, 35);
+
+    const auto canon =
+        parse_l1_dflash2_case_filter("dflash2_commit_draft_graph_b1_ctx2048,dflash2_pack_tap_b1,"
+                                     "dflash2_commit_draft_graph_b1_ctx2048,dflash2_dyn_conv2_b1");
+    ASSERT_TRUE(canon.ok()) << canon.error;
+    const std::vector<std::string> expected{
+        "dflash2_pack_tap_b1",
+        "dflash2_dyn_conv2_b1",
+        "dflash2_commit_draft_graph_b1_ctx2048",
+    };
+    EXPECT_EQ(*canon.value, expected);
+
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "dflash2"},
+        {"--level", "l1", "--suite", "dflash2", "--file", ""},
+        {"--level", "l1", "--suite", "dflash2", "--file", "/tmp/q.warp", "--case", ""},
+        {"--level", "l1", "--suite", "dflash2", "--file", "/tmp/q.warp", "--case", "bogus_case"},
+        {"--level", "l1", "--suite", "dflash2", "--file", "/tmp/q.warp", "--reference", "/tmp/r"},
+        {"--level", "l1", "--suite", "dflash2", "--file", "/tmp/q.warp", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "dflash2", "--file", "/tmp/q.warp", "--threads", "2"},
+        {"--level", "l1", "--suite", "dflash2", "--file", "/tmp/q.warp", "--warmup", "0"},
+        {"--level", "l1", "--suite", "dflash2", "--file", "/tmp/q.warp", "--iters", "29"},
+    };
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
+TEST(GemmRefCoreTest, ExtractsDflash2BodyAndSmallMShapesExcludingCodebooks) {
+    auto make_desc = [](std::string name, std::string section, std::vector<uint64_t> shape) {
+        WarpTensorDesc d;
+        d.name = std::move(name);
+        d.section = std::move(section);
+        d.shape = std::move(shape);
+        return d;
+    };
+
+    WarpTensorIndex index;
+    index.tensors = {
+        make_desc("model.language_model.layers.0.o_proj.weight", "dense", {2048ULL, 2048ULL}),
+        make_desc("drafter.dflash2.fc.weight", "drafter/dflash2", {2048ULL, 10240ULL}),
+        make_desc("drafter.dflash2.hidden_norm.weight", "drafter/dflash2", {2048ULL}),
+        make_desc("drafter.dflash2.candidate_selector.hidden_projection.weight", "drafter/dflash2",
+                  {256ULL, 2048ULL}),
+        make_desc("drafter.dflash2.candidate_selector.predecessor_codebook", "drafter/dflash2",
+                  {248320ULL, 256ULL}),
+        make_desc("drafter.dflash2.candidate_selector.successor_codebook", "drafter/dflash2",
+                  {248320ULL, 256ULL}),
+        make_desc("drafter.dflash2.layers.0.attention_conv.base_kernel", "drafter/dflash2",
+                  {2ULL, 2ULL, 2048ULL}),
+        make_desc("drafter.dflash2.layers.0.attention_conv.kernel_projection.weight",
+                  "drafter/dflash2", {512ULL, 2048ULL}),
+        make_desc("drafter.dflash2.layers.0.mlp_conv.kernel_projection.weight", "drafter/dflash2",
+                  {512ULL, 2048ULL}),
+        make_desc("drafter.dflash2.layers.0.self_attn.qkv_proj.weight", "drafter/dflash2",
+                  {2560ULL, 2048ULL}),
+        make_desc("drafter.dflash2.layers.0.self_attn.o_proj.weight", "drafter/dflash2",
+                  {2048ULL, 2048ULL}),
+        make_desc("drafter.dflash2.layers.0.mlp.gate_up_proj.weight", "drafter/dflash2",
+                  {12288ULL, 2048ULL}),
+        make_desc("drafter.dflash2.layers.0.mlp.down_proj.weight", "drafter/dflash2",
+                  {2048ULL, 6144ULL}),
+        make_desc("drafter.dflash2.layers.1.mlp.down_proj.weight", "drafter/dflash2",
+                  {2048ULL, 6144ULL}),
+        make_desc("other.non_drafter.weight", "drafter/dflash2", {999ULL, 999ULL}),
+    };
+
+    const std::vector<GemmShape> expected{
+        GemmShape{.n = 256ULL, .k = 2048ULL},   GemmShape{.n = 512ULL, .k = 2048ULL},
+        GemmShape{.n = 2048ULL, .k = 2048ULL},  GemmShape{.n = 2048ULL, .k = 6144ULL},
+        GemmShape{.n = 2048ULL, .k = 10240ULL}, GemmShape{.n = 2560ULL, .k = 2048ULL},
+        GemmShape{.n = 12288ULL, .k = 2048ULL},
+    };
+    EXPECT_EQ(extract_gemm_ref_shapes(index), expected);
+}
+
+TEST(L2BenchCoreTest, ParsesQwen4Dflash2CaseFilters) {
+    const std::vector<std::string_view> args{
+        "--level",
+        "l2",
+        "--model",
+        "qwen4:35b-a3b",
+        "--file",
+        "/tmp/qwen4_dflash2.warp",
+        "--cases",
+        "tg256_b1_llg_dflash2,tg256_b1_prose_dflash2,tg256_b2_code_dflash2,tg256_b1_code_dflash2",
+    };
+    const auto parsed = parse_bench_cli_args(args);
+    ASSERT_TRUE(parsed.ok()) << parsed.error;
+
+    const auto canon =
+        parse_l2_case_filter("tg256_b1_llg_dflash2,tg256_b1_prose_dflash2,tg256_b1_prose_dflash2,"
+                             "tg256_b2_code_dflash2,tg256_b1_code_dflash2",
+                             "qwen4:35b-a3b");
+    ASSERT_TRUE(canon.ok()) << canon.error;
+    const std::vector<std::string> expected{
+        "tg256_b1_prose_dflash2",
+        "tg256_b1_code_dflash2",
+        "tg256_b2_code_dflash2",
+        "tg256_b1_llg_dflash2",
+    };
+    EXPECT_EQ(*canon.value, expected);
+
+    EXPECT_FALSE(parse_l2_case_filter("tg256_b1_prose_dflash2", "gemma4:12b-it-qat").ok());
+    EXPECT_FALSE(parse_l2_case_filter("tg256_b1_llg_dflash2", "gemma4:26b-a4b-it-qat").ok());
+}
+
 } // namespace
 } // namespace warp

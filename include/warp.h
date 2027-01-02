@@ -362,6 +362,8 @@ typedef struct warp_feasibility_t {
     uint32_t reserved_ple;
     uint64_t host_ple_bytes;
     uint64_t vram_gdn_slot_bytes;
+    uint64_t pinned_drafter_bytes;
+    uint64_t vram_drafter_slot_bytes;
 } warp_feasibility_t;
 
 typedef struct warp_model_config_t {

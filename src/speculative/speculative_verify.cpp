@@ -1,6 +1,7 @@
 #include "warp/speculative/speculative_verify.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -185,6 +186,169 @@ validate_stochastic_verify_inputs(const StochasticVerifyParams& params) noexcept
     return true;
 }
 
+struct SparseProbEntry {
+    int32_t id = -1;
+    double prob = 0.0;
+};
+
+[[nodiscard]] bool validate_sparse_topk_row(std::span<const int32_t> ids,
+                                            std::span<const float> probs, int vocab_size) noexcept {
+    constexpr double kMaxSparseSum = 1.0 + 1.0e-3;
+    double sum = 0.0;
+    for (size_t m = 0U; m < ids.size(); ++m) {
+        const int32_t id = ids[m];
+        const float prob = probs[m];
+        if ((id != -1 && (id < 0 || id >= vocab_size)) || !std::isfinite(prob) || prob < 0.0F) {
+            return false;
+        }
+        if (id >= 0) {
+            sum += static_cast<double>(prob);
+        }
+    }
+    return sum <= kMaxSparseSum;
+}
+
+[[nodiscard]] bool
+validate_sparse_topk_verify_inputs(const SparseTopKVerifyParams& params) noexcept {
+    const size_t draft_len = params.draft_tokens.size();
+    if (!is_valid_forced_mode(params.forced_mode) || params.vocab_size <= 0 ||
+        params.max_top_k <= 0 || params.max_top_k > kMaxSpecSparseTopK ||
+        draft_len > static_cast<size_t>(kMaxSpecDraftTokens) ||
+        params.row_topk_counts.size() != draft_len) {
+        return false;
+    }
+
+    const auto vocab_u = static_cast<size_t>(params.vocab_size);
+    const auto max_k_u = static_cast<size_t>(params.max_top_k);
+    if (params.target_probs.size() != (draft_len + 1U) * vocab_u) {
+        return false;
+    }
+
+    bool any_sparse_row = false;
+    for (size_t j = 0U; j < draft_len; ++j) {
+        if (params.draft_tokens[j] < 0 || params.draft_tokens[j] >= params.vocab_size ||
+            std::cmp_greater(params.row_topk_counts[j], params.max_top_k)) {
+            return false;
+        }
+        if (params.row_topk_counts[j] > 0U) {
+            any_sparse_row = true;
+        }
+    }
+
+    if (const size_t expected_sparse = draft_len * max_k_u;
+        (params.draft_topk_ids.size() != expected_sparse ||
+         params.draft_topk_probs.size() != expected_sparse) &&
+        (any_sparse_row || !params.draft_topk_ids.empty() || !params.draft_topk_probs.empty())) {
+        return false;
+    }
+
+    for (size_t j = 0U; j <= draft_len; ++j) {
+        if (double row_sum = 0.0;
+            !validate_prob_row(params.target_probs.subspan(j * vocab_u, vocab_u), true, row_sum)) {
+            return false;
+        }
+    }
+    for (size_t j = 0U; j < draft_len; ++j) {
+        const size_t row_k = params.row_topk_counts[j];
+        if (row_k > 0U &&
+            !validate_sparse_topk_row(params.draft_topk_ids.subspan(j * max_k_u, row_k),
+                                      params.draft_topk_probs.subspan(j * max_k_u, row_k),
+                                      params.vocab_size)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] size_t collect_sorted_sparse_row(
+    std::span<const int32_t> ids, std::span<const float> probs,
+    std::array<SparseProbEntry, static_cast<size_t>(kMaxSpecSparseTopK)>& out) noexcept {
+    size_t count = 0U;
+    for (size_t m = 0U; m < ids.size(); ++m) {
+        if (ids[m] >= 0 && probs[m] > 0.0F) {
+            out[count++] = SparseProbEntry{.id = ids[m], .prob = static_cast<double>(probs[m])};
+        }
+    }
+    std::ranges::sort(std::span<SparseProbEntry>(out.data(), count),
+                      [](const SparseProbEntry& lhs, const SparseProbEntry& rhs) noexcept {
+                          return lhs.id < rhs.id;
+                      });
+    size_t merged = 0U;
+    for (size_t i = 0U; i < count; ++i) {
+        if (merged > 0U && out[merged - 1U].id == out[i].id) {
+            out[merged - 1U].prob += out[i].prob;
+        } else {
+            out[merged++] = out[i];
+        }
+    }
+    double sum_q = 0.0;
+    for (size_t i = 0U; i < merged; ++i) {
+        sum_q += out[i].prob;
+    }
+    if (sum_q <= 0.0) {
+        return 0U;
+    }
+    for (size_t i = 0U; i < merged; ++i) {
+        out[i].prob /= sum_q;
+    }
+    return merged;
+}
+
+[[nodiscard]] double lookup_sparse_prob(std::span<const SparseProbEntry> entries,
+                                        int32_t token_id) noexcept {
+    for (const SparseProbEntry& entry : entries) {
+        if (entry.id == token_id) {
+            return entry.prob;
+        }
+        if (entry.id > token_id) {
+            break;
+        }
+    }
+    return 0.0;
+}
+
+[[nodiscard]] int32_t sample_residual_sparse_topk(std::span<const float> target_row,
+                                                  std::span<const SparseProbEntry> sparse_entries,
+                                                  float u) noexcept {
+    double total = 0.0;
+    int32_t last_positive = -1;
+    size_t cursor = 0U;
+    for (size_t v = 0U; v < target_row.size(); ++v) {
+        double q_v = 0.0;
+        if (cursor < sparse_entries.size() && std::cmp_equal(v, sparse_entries[cursor].id)) {
+            q_v = sparse_entries[cursor].prob;
+            ++cursor;
+        }
+        const double diff = static_cast<double>(target_row[v]) - q_v;
+        if (diff > 0.0) {
+            total += diff;
+            last_positive = static_cast<int32_t>(v);
+        }
+    }
+    if (last_positive < 0 || total <= 0.0) {
+        return sample_categorical(target_row, u);
+    }
+    const double threshold = static_cast<double>(u) * total;
+    double cdf = 0.0;
+    cursor = 0U;
+    for (size_t v = 0U; v < target_row.size(); ++v) {
+        double q_v = 0.0;
+        if (cursor < sparse_entries.size() && std::cmp_equal(v, sparse_entries[cursor].id)) {
+            q_v = sparse_entries[cursor].prob;
+            ++cursor;
+        }
+        const double diff = static_cast<double>(target_row[v]) - q_v;
+        if (diff <= 0.0) {
+            continue;
+        }
+        cdf += diff;
+        if (cdf > threshold) {
+            return static_cast<int32_t>(v);
+        }
+    }
+    return last_positive;
+}
+
 [[nodiscard]] bool grant_one_round_robin_pass(std::span<const int> requested_k,
                                               std::span<int> granted_k_out,
                                               int& remaining_draft) noexcept {
@@ -252,7 +416,8 @@ warp_status_t allocate_batch_draft_budgets(std::span<const int> requested_k, int
     return WARP_OK;
 }
 
-float philox_uniform_f32(uint64_t seed, uint64_t step_idx) noexcept {
+void philox_uniform_pair_f32(uint64_t seed, uint64_t step_idx, uint32_t salt, float& u0,
+                             float& u1) noexcept {
     constexpr uint32_t kM0 = 0xD2511F53U;
     constexpr uint32_t kM1 = 0xCD9E8D57U;
     constexpr uint32_t kW0 = 0x9E3779B9U;
@@ -262,7 +427,7 @@ float philox_uniform_f32(uint64_t seed, uint64_t step_idx) noexcept {
     auto k1 = static_cast<uint32_t>(seed >> 32U);
     auto c0 = static_cast<uint32_t>(step_idx);
     auto c1 = static_cast<uint32_t>(step_idx >> 32U);
-    uint32_t c2 = 0U;
+    uint32_t c2 = salt;
     uint32_t c3 = 0U;
 
     for (int round = 0; round < 10; ++round) {
@@ -279,7 +444,15 @@ float philox_uniform_f32(uint64_t seed, uint64_t step_idx) noexcept {
         k0 += kW0;
         k1 += kW1;
     }
-    return static_cast<float>(c0 >> 8U) * (1.0F / 16777216.0F);
+    u0 = static_cast<float>(c0 >> 8U) * (1.0F / 16777216.0F);
+    u1 = static_cast<float>(c1 >> 8U) * (1.0F / 16777216.0F);
+}
+
+float philox_uniform_f32(uint64_t seed, uint64_t step_idx) noexcept {
+    float u0 = 0.0F;
+    float u1 = 0.0F;
+    philox_uniform_pair_f32(seed, step_idx, 0U, u0, u1);
+    return u0;
 }
 
 warp_status_t compute_masked_softmax_probs(std::span<const float> logits, float temperature,
@@ -448,6 +621,88 @@ warp_status_t verify_stochastic_prefix(const StochasticVerifyParams& params,
     }
     finalize_decision(params.draft_tokens, static_cast<int>(draft_len), bonus, out);
     return WARP_OK;
+}
+
+VerifyDecision verify_stochastic_sparse_topk_prefix(const SparseTopKVerifyParams& params) noexcept {
+    VerifyDecision out{};
+    if (!validate_sparse_topk_verify_inputs(params)) {
+        return out;
+    }
+
+    const size_t draft_len = params.draft_tokens.size();
+    const auto vocab_u = static_cast<size_t>(params.vocab_size);
+    const auto max_k_u = static_cast<size_t>(params.max_top_k);
+
+    if (params.forced_mode == ForcedVerifyMode::ForceZeroAccept) {
+        const float u_res = philox_uniform_f32(params.seed, params.step_idx);
+        if (const int32_t tok = sample_categorical(params.target_probs.subspan(0U, vocab_u), u_res);
+            tok >= 0) {
+            finalize_decision(params.draft_tokens, 0, tok, out);
+        }
+        return out;
+    }
+    if (params.forced_mode == ForcedVerifyMode::ForceFullAccept) {
+        const float u_bonus =
+            philox_uniform_f32(params.seed, params.step_idx + static_cast<uint64_t>(draft_len));
+        if (const int32_t bonus = sample_categorical(
+                params.target_probs.subspan(draft_len * vocab_u, vocab_u), u_bonus);
+            bonus >= 0) {
+            finalize_decision(params.draft_tokens, static_cast<int>(draft_len), bonus, out);
+        }
+        return out;
+    }
+
+    for (size_t j = 0U; j < draft_len; ++j) {
+        const std::span<const float> p_row = params.target_probs.subspan(j * vocab_u, vocab_u);
+        const int32_t draft_id = params.draft_tokens[j];
+        const auto p_d = static_cast<double>(p_row[static_cast<size_t>(draft_id)]);
+        const size_t row_k = params.row_topk_counts[j];
+
+        std::array<SparseProbEntry, static_cast<size_t>(kMaxSpecSparseTopK)> sparse_buf{};
+        size_t entry_count = 0U;
+        double q_d = 0.0;
+        if (row_k > 0U) {
+            const std::span<const int32_t> row_ids =
+                params.draft_topk_ids.subspan(j * max_k_u, row_k);
+            const std::span<const float> row_probs =
+                params.draft_topk_probs.subspan(j * max_k_u, row_k);
+            entry_count = collect_sorted_sparse_row(row_ids, row_probs, sparse_buf);
+            q_d = lookup_sparse_prob(
+                std::span<const SparseProbEntry>(sparse_buf.data(), entry_count), draft_id);
+        }
+
+        const bool use_point_mass = (row_k == 0U) || (q_d <= 0.0);
+        double accept_prob = 0.0;
+        if (p_d > 0.0) {
+            accept_prob = use_point_mass ? std::min(1.0, p_d) : std::min(1.0, p_d / q_d);
+        }
+        float u_acc = 0.0F;
+        float u_res = 0.0F;
+        philox_uniform_pair_f32(params.seed, params.step_idx + static_cast<uint64_t>(j),
+                                kSpecVerifyPhiloxSalt, u_acc, u_res);
+        if (static_cast<double>(u_acc) >= accept_prob) {
+            if (const int32_t recovery =
+                    use_point_mass
+                        ? sample_residual_point_mass(p_row, draft_id, u_res)
+                        : sample_residual_sparse_topk(
+                              p_row,
+                              std::span<const SparseProbEntry>(sparse_buf.data(), entry_count),
+                              u_res);
+                recovery >= 0) {
+                finalize_decision(params.draft_tokens, static_cast<int>(j), recovery, out);
+            }
+            return out;
+        }
+    }
+
+    const float u_bonus =
+        philox_uniform_f32(params.seed, params.step_idx + static_cast<uint64_t>(draft_len));
+    if (const int32_t bonus =
+            sample_categorical(params.target_probs.subspan(draft_len * vocab_u, vocab_u), u_bonus);
+        bonus >= 0) {
+        finalize_decision(params.draft_tokens, static_cast<int>(draft_len), bonus, out);
+    }
+    return out;
 }
 
 } // namespace warp::speculative

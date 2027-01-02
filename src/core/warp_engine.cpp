@@ -466,8 +466,19 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
     spec.vocab_size = static_cast<uint32_t>(std::max(0, info.vocab_size));
     spec.hidden_size = static_cast<uint32_t>(std::max(0, info.hidden_size));
     spec.weights.vram_bytes = info.vram_weights_bytes;
-    spec.weights.pinned_embed_bytes = outcome_pinned_ram_bytes;
-    spec.weights.vram_drafter_bytes = mem.vram_drafter_bytes;
+    spec.weights.pinned_embed_bytes =
+        sat_sub_u64(outcome_pinned_ram_bytes, mem.pinned_drafter_bytes);
+    const uint64_t cur_slot_vram =
+        (mem.vram_drafter_slot_bytes > 0ULL)
+            ? round_up_u64(static_cast<uint64_t>(std::max(1U, spec.default_max_batch)) *
+                               mem.vram_drafter_slot_bytes,
+                           kVmmPageBytes)
+            : 0ULL;
+    spec.weights.vram_drafter_bytes = (mem.vram_drafter_bytes >= cur_slot_vram)
+                                          ? (mem.vram_drafter_bytes - cur_slot_vram)
+                                          : mem.vram_drafter_bytes;
+    spec.weights.pinned_drafter_bytes = mem.pinned_drafter_bytes;
+    spec.weights.vram_drafter_slot_bytes = mem.vram_drafter_slot_bytes;
     const scheduler::MediaCapabilities media_caps = facade.media_capabilities();
     if (media_caps.audio.has_weights || media_caps.audio.supported) {
         spec.vision.has_audio = true;
@@ -482,7 +493,8 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
     }
 
     if (const warp_speculative_mode_t active_spec = facade.active_speculative_mode();
-        spec.weights.vram_drafter_bytes > 0ULL || active_spec == WARP_SPECULATIVE_ENABLED) {
+        spec.weights.vram_drafter_bytes > 0ULL || spec.weights.pinned_drafter_bytes > 0ULL ||
+        active_spec == WARP_SPECULATIVE_ENABLED) {
         spec.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
     } else if (active_spec == WARP_SPECULATIVE_SUFFIX_ONLY) {
         spec.supported_speculative_mask = WARP_SPEC_MASK_SUFFIX_ONLY;
@@ -2037,6 +2049,7 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     entry.mem.vram_gdn_bytes =
         (live_gdn_vram > 0ULL || gdn != nullptr) ? live_gdn_vram : plan.feasibility.vram_gdn_bytes;
     entry.mem.host.pinned_gdn_snapshot_bytes = mem.pinned_gdn_snapshot_bytes;
+    entry.mem.host.pinned_drafter_bytes = mem.pinned_drafter_bytes;
     if (mem.host_ple_bytes > 0ULL) {
         entry.mem.host.ple_bytes = mem.host_ple_bytes;
     }
@@ -2070,6 +2083,7 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     snap.mem.vram_kv_bytes = init_metrics.vram_kv_bytes;
     snap.mem.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
     snap.mem.host.pinned_gdn_snapshot_bytes = entry.mem.host.pinned_gdn_snapshot_bytes;
+    snap.mem.host.pinned_drafter_bytes = entry.mem.host.pinned_drafter_bytes;
     snap.mem.host.ple_bytes = entry.mem.host.ple_bytes;
     snap.mem.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
     snap.mem.vision.vram_bytes = entry.mem.vision.vram_bytes;
@@ -2146,6 +2160,7 @@ void sync_snapshot_from_entry_locked(detail::ModelSnapshot& snap,
     snap.mem.audio.vram_bytes = active ? entry.mem.audio.vram_bytes : 0ULL;
     snap.mem.host.pinned_ram_bytes = entry.mem.host.pinned_ram_bytes;
     snap.mem.host.pinned_gdn_snapshot_bytes = entry.mem.host.pinned_gdn_snapshot_bytes;
+    snap.mem.host.pinned_drafter_bytes = entry.mem.host.pinned_drafter_bytes;
     snap.mem.vision.pinned_bytes = entry.mem.vision.pinned_bytes;
     snap.mem.audio.pinned_bytes = entry.mem.audio.pinned_bytes;
     snap.mem.vision.present = entry.mem.vision.present;
@@ -2224,6 +2239,18 @@ void sync_gdn_pinned_ram_delta(detail::HostMemoryUsage& host, uint64_t live_gdn_
     host.pinned_gdn_snapshot_bytes = live_gdn_pinned;
 }
 
+void sync_drafter_pinned_ram_delta(detail::HostMemoryUsage& host,
+                                   uint64_t new_pinned_drafter_bytes) noexcept {
+    if (const uint64_t prev_drafter_pinned = host.pinned_drafter_bytes;
+        new_pinned_drafter_bytes >= prev_drafter_pinned) {
+        host.pinned_ram_bytes += (new_pinned_drafter_bytes - prev_drafter_pinned);
+    } else {
+        host.pinned_ram_bytes =
+            sat_sub_u64(host.pinned_ram_bytes, prev_drafter_pinned - new_pinned_drafter_bytes);
+    }
+    host.pinned_drafter_bytes = new_pinned_drafter_bytes;
+}
+
 void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept {
     scheduler::PipeAEngineFacade& facade = *entry.chat_facade;
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
@@ -2245,6 +2272,7 @@ void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept
         entry.mem.vram_gdn_bytes = live_gdn_vram;
     }
     sync_gdn_pinned_ram_delta(entry.mem.host, mem.pinned_gdn_snapshot_bytes);
+    sync_drafter_pinned_ram_delta(entry.mem.host, mem.pinned_drafter_bytes);
     if (mem.host_ple_bytes > 0ULL) {
         entry.mem.host.ple_bytes = mem.host_ple_bytes;
     }
@@ -2290,6 +2318,7 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
                                         const LoadPlanOutcome& plan, bool active) noexcept {
     const scheduler::PipeAEngineFacade& facade = *entry.chat_facade;
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
+    const uint64_t prev_drafter_pin = entry.mem.host.pinned_drafter_bytes;
     if (active) {
         sync_active_generate_facade_stats(entry);
         if (entry.mem.vram_gdn_bytes == 0ULL &&
@@ -2307,6 +2336,7 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
         entry.mem.vision.vram_bytes = 0ULL;
         entry.mem.vision.pinned_bytes = mem.pinned_vision_bytes;
         sync_gdn_pinned_ram_delta(entry.mem.host, mem.pinned_gdn_snapshot_bytes);
+        sync_drafter_pinned_ram_delta(entry.mem.host, 0ULL);
         if (mem.host_ple_bytes > 0ULL) {
             entry.mem.host.ple_bytes = mem.host_ple_bytes;
         }
@@ -2318,10 +2348,20 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
                                              : plan.planned_persistent_scratch_bytes;
     const uint64_t staging_pin = mem.pinned_staging_bytes;
     const uint64_t embed_pin = entry.spec.effective_pinned_embed_bytes(entry.active_config.flags);
+    uint64_t drafter_pin = 0ULL;
+    if (active) {
+        drafter_pin =
+            (mem.pinned_drafter_bytes > 0ULL)
+                ? mem.pinned_drafter_bytes
+                : entry.spec.effective_pinned_drafter_bytes(entry.active_config.speculative);
+    }
+    sync_drafter_pinned_ram_delta(entry.mem.host, drafter_pin);
     if (const uint64_t moe_pin = compute_generate_pinned_moe_bytes(entry);
-        staging_pin > 0ULL || embed_pin > 0ULL || moe_pin > 0ULL ||
-        entry.mem.vision.pinned_bytes > 0ULL || entry.mem.host.pinned_gdn_snapshot_bytes > 0ULL) {
-        entry.mem.host.pinned_ram_bytes = embed_pin + moe_pin + entry.mem.vision.pinned_bytes +
+        staging_pin > 0ULL || embed_pin > 0ULL || moe_pin > 0ULL || drafter_pin > 0ULL ||
+        prev_drafter_pin > 0ULL || entry.mem.vision.pinned_bytes > 0ULL ||
+        entry.mem.host.pinned_gdn_snapshot_bytes > 0ULL) {
+        entry.mem.host.pinned_ram_bytes = embed_pin + moe_pin + drafter_pin +
+                                          entry.mem.vision.pinned_bytes +
                                           entry.mem.host.pinned_gdn_snapshot_bytes + staging_pin;
     }
     if (const int facade_logits = facade.max_logits_rows(); facade_logits > 0) {
@@ -3654,6 +3694,7 @@ struct ModelLifecycleOps {
             entry.mem.vision.vram_bytes = 0ULL;
             entry.mem.audio.vram_bytes = 0ULL;
             entry.mem.moe.hot_experts = 0U;
+            sync_drafter_pinned_ram_delta(entry.mem.host, 0ULL);
         }
         publish_settled_model_state(entry, final_state);
         return st;
@@ -4160,6 +4201,7 @@ struct ModelLifecycleOps {
             stored.mem.vision.vram_bytes = 0ULL;
             stored.mem.audio.vram_bytes = 0ULL;
             stored.mem.moe.hot_experts = 0U;
+            sync_drafter_pinned_ram_delta(stored.mem.host, 0ULL);
             out_state = RamParked;
             stored.admission->slot.reset(RamParked, 0U, 0U, 0U);
             return WARP_OK;

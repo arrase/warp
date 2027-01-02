@@ -42,4 +42,19 @@ qwen4_scatter_vision_embeds_bf16(const __nv_bfloat16* d_vision_embeds, __nv_bflo
                                                              int32_t* d_out_pos, int32_t total_rows,
                                                              cudaStream_t stream) noexcept;
 
+// Row-independent FP8 E4M3 activation quantization for decode/spec-verify lm_head (rows in 2..16):
+// quantizes each row r with its own scale_r = amax_r / 448.0f -> d_row_scales[r], writes 1.0f to
+// *d_unit_scale for cuBLASLt, eliminating cross-token / cross-slot FP8 scale coupling.
+[[nodiscard]] warp_status_t qwen4_act_fp8_per_row_bf16(const __nv_bfloat16* d_in,
+                                                       uint8_t* d_out_fp8, float* d_row_scales,
+                                                       float* d_unit_scale, int64_t rows,
+                                                       int64_t cols, cudaStream_t stream) noexcept;
+
+// In-place per-row scale epilogue for FP32 lm_head logits (supports full and vocab-sliced rows):
+//   d_logits[r * row_stride + c] *= d_row_scales[r] for r in [0, rows), c in [0, cols).
+[[nodiscard]] warp_status_t qwen4_scale_logits_rows_f32(float* d_logits, const float* d_row_scales,
+                                                        int64_t rows, int64_t cols,
+                                                        int64_t row_stride,
+                                                        cudaStream_t stream) noexcept;
+
 } // namespace warp::models::qwen4_35b

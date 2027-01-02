@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -57,8 +58,26 @@ constexpr uint64_t kQwenVisDpAlign = 16ULL;
 constexpr uint32_t kDefaultAudioEncoderBorrowPages = 180U;
 constexpr uint32_t kMaxAudioEncoderBorrowPages = 180U;
 constexpr uint64_t kAutoVisionVramMinKvCushionBytes = 2ULL * kGiB;
+constexpr uint64_t kDflash2TapPrefillRows = 512ULL;
+constexpr uint64_t kDflash2TapDecodeRows = 16ULL;
+// Fixed GPU working scratch inside the DFlash 2 drafter VirtualArena (device control metadata,
+// dynamic context-row map, cached mask embedding, and working head_topk/selector buffers).
+constexpr uint64_t kDflash2WorkingScratchBytes = 4ULL * kMiB;
 
 constexpr std::array<uint32_t, 6U> kDecodeGraphBuckets = {1U, 2U, 3U, 4U, 8U, 16U};
+
+[[nodiscard]] constexpr uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return (b > (kMax - a)) ? kMax : (a + b);
+}
+
+[[nodiscard]] constexpr uint64_t sat_add_u64(std::initializer_list<uint64_t> values) noexcept {
+    uint64_t acc = 0ULL;
+    for (const uint64_t v : values) {
+        acc = sat_add_u64(acc, v);
+    }
+    return acc;
+}
 
 [[nodiscard]] uint32_t select_decode_bucket_u32(uint32_t live_rows, uint32_t max_batch) noexcept {
     if (live_rows == 0U || max_batch == 0U) {
@@ -463,6 +482,8 @@ struct MetaFootprintBytes {
     uint64_t readout = 0ULL;
     uint64_t experts = 0ULL;
     uint64_t drafter_mtp = 0ULL;
+    uint64_t drafter_dflash2 = 0ULL;
+    uint64_t drafter_vocab = 0ULL;
     uint64_t vision = 0ULL;
     uint64_t audio = 0ULL;
     uint64_t unified_media = 0ULL;
@@ -524,6 +545,12 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     }
     if (out.drafter_mtp == 0ULL) {
         (void)read_json_u64(fp, kSectionDrafterMtp, out.drafter_mtp);
+    }
+    if (out.drafter_dflash2 == 0ULL) {
+        (void)read_json_u64(fp, kSectionDrafterDflash2, out.drafter_dflash2);
+    }
+    if (out.drafter_vocab == 0ULL) {
+        (void)read_json_u64(fp, kSectionDrafterVocab, out.drafter_vocab);
     }
     if (out.vision == 0ULL) {
         (void)read_json_u64(fp, kSectionVision, out.vision);
@@ -756,6 +783,91 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
         std::clamp<uint64_t>(pages, 1ULL, static_cast<uint64_t>(kMaxAudioEncoderBorrowPages)));
 }
 
+[[nodiscard]] bool is_dflash2_meta_object(const nlohmann::json& meta) {
+    const auto dr_it = meta.find("drafter");
+    if (dr_it == meta.end() || !dr_it->is_object()) {
+        return false;
+    }
+    const auto type_it = dr_it->find("type");
+    return type_it != dr_it->end() && type_it->is_string() &&
+           type_it->get_ref<const std::string&>() == "dflash2";
+}
+
+[[nodiscard]] Result<bool> populate_drafter_layout(const nlohmann::json& meta,
+                                                   const MetaFootprintBytes& fp,
+                                                   ModelFootprintSpec& spec) {
+    const bool has_mtp = fp.drafter_mtp > 0ULL;
+    const bool has_dflash2 = fp.drafter_dflash2 > 0ULL;
+    const bool has_vocab = fp.drafter_vocab > 0ULL;
+    if (has_mtp && (has_dflash2 || has_vocab)) {
+        return Result<bool>::failure("file cannot contain both MTP and DFlash 2 drafter sections");
+    }
+    if (has_dflash2 != has_vocab) {
+        return Result<bool>::failure(
+            "DFlash 2 requires both drafter/dflash2 and drafter/vocab sections");
+    }
+    if (has_mtp) {
+        spec.weights.vram_drafter_bytes = round_up_u64(fp.drafter_mtp, kVmmPageBytes);
+        spec.weights.pinned_drafter_bytes = 0ULL;
+        spec.weights.vram_drafter_slot_bytes = 0ULL;
+        return Result<bool>::success(true);
+    }
+    if (!has_dflash2) {
+        spec.weights.vram_drafter_bytes = 0ULL;
+        spec.weights.pinned_drafter_bytes = 0ULL;
+        spec.weights.vram_drafter_slot_bytes = 0ULL;
+        return Result<bool>::success(true);
+    }
+    if (!is_dflash2_meta_object(meta)) {
+        return Result<bool>::failure(
+            "drafter/dflash2 section requires meta.drafter with type 'dflash2'");
+    }
+
+    const nlohmann::json& dr = meta.at("drafter");
+    uint64_t vram_body_bytes = 0ULL;
+    uint64_t vram_base_codebook_bytes = 0ULL;
+    uint64_t pinned_codebook_bytes = 0ULL;
+    uint64_t vram_slot_ring_bytes = 0ULL;
+    uint64_t vocab_size = 0ULL;
+    uint64_t hidden_size = 0ULL;
+    const auto tl_it = dr.find("target_layer_ids");
+    if (!read_json_u64(dr, "vram_body_bytes", vram_body_bytes) || vram_body_bytes == 0ULL ||
+        !read_json_u64(dr, "vram_base_codebook_bytes", vram_base_codebook_bytes) ||
+        !read_json_u64(dr, "pinned_codebook_bytes", pinned_codebook_bytes) ||
+        !read_json_u64(dr, "vram_slot_ring_bytes", vram_slot_ring_bytes) ||
+        vram_slot_ring_bytes == 0ULL || !read_json_u64(dr, "vocab_size", vocab_size) ||
+        vocab_size == 0ULL || !read_json_u64(dr, "hidden_size", hidden_size) ||
+        hidden_size == 0ULL || tl_it == dr.end() || !tl_it->is_array() || tl_it->empty()) {
+        return Result<bool>::failure("incomplete or invalid meta.drafter fields for DFlash 2");
+    }
+
+    const auto num_target_layers = static_cast<uint64_t>(tl_it->size());
+    uint64_t col_of_bytes = 0ULL;
+    uint64_t tap_rows_total = 0ULL;
+    uint64_t tap_elems = 0ULL;
+    uint64_t tap_raw_bytes = 0ULL;
+    uint64_t tap_staging_bytes = 0ULL;
+    uint64_t raw_vram = 0ULL;
+    if (!checked_mul_u64(vocab_size, sizeof(int32_t), col_of_bytes) ||
+        !checked_mul_u64(num_target_layers, kDflash2TapPrefillRows + kDflash2TapDecodeRows,
+                         tap_rows_total) ||
+        !checked_mul_u64(tap_rows_total, hidden_size, tap_elems) ||
+        !checked_mul_u64(tap_elems, sizeof(uint16_t), tap_raw_bytes) ||
+        !checked_align_up_pow2(tap_raw_bytes, kWarpPlaneAlign, tap_staging_bytes) ||
+        !checked_add_u64(vram_body_bytes, vram_base_codebook_bytes, raw_vram) ||
+        !checked_add_u64(raw_vram, col_of_bytes, raw_vram) ||
+        !checked_add_u64(raw_vram, tap_staging_bytes, raw_vram) ||
+        !checked_add_u64(raw_vram, kDflash2WorkingScratchBytes, raw_vram) ||
+        raw_vram > std::numeric_limits<uint64_t>::max() - (kVmmPageBytes - 1ULL)) {
+        return Result<bool>::failure("overflow computing DFlash 2 VRAM drafter footprint");
+    }
+
+    spec.weights.vram_drafter_bytes = round_up_u64(raw_vram, kVmmPageBytes);
+    spec.weights.vram_drafter_slot_bytes = vram_slot_ring_bytes;
+    spec.weights.pinned_drafter_bytes = pinned_codebook_bytes;
+    return Result<bool>::success(true);
+}
+
 [[nodiscard]] bool populate_footprint_vram_layout(const MetaFootprintBytes& fp,
                                                   std::string_view embed_placement,
                                                   bool tie_word_embeddings,
@@ -780,8 +892,6 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     const uint64_t embed_vram = (fp.embed > 0ULL) ? round_up_u64(fp.embed, kVmmPageBytes) : 0ULL;
     spec.moe.vram_experts_bytes =
         (fp.experts > 0ULL) ? round_up_u64(fp.experts, kVmmPageBytes) : 0ULL;
-    spec.weights.vram_drafter_bytes =
-        (fp.drafter_mtp > 0ULL) ? round_up_u64(fp.drafter_mtp, kVmmPageBytes) : 0ULL;
     if (fp.unified_media > 0ULL) {
         spec.vision.bytes = round_up_u64(fp.unified_media, kVmmPageBytes);
         spec.vision.always_resident = true;
@@ -832,10 +942,19 @@ void apply_readout_and_batch_defaults(const nlohmann::json& meta, const MetaFoot
 }
 
 [[nodiscard]] Result<ModelFootprintSpec>
-parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprintBytes fp) {
+parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprintBytes fp,
+                     uint64_t drafter_override_bytes = 0ULL) {
     const nlohmann::json meta = nlohmann::json::parse(meta_json, nullptr, false);
     if (meta.is_discarded() || !meta.is_object()) {
         return Result<ModelFootprintSpec>::failure("invalid .warp meta JSON object");
+    }
+
+    if (drafter_override_bytes > 0ULL) {
+        if (is_dflash2_meta_object(meta)) {
+            fp.drafter_dflash2 = drafter_override_bytes;
+        } else {
+            fp.drafter_mtp = drafter_override_bytes;
+        }
     }
 
     ModelFootprintSpec spec{};
@@ -866,6 +985,9 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprint
     }
     if (!populate_footprint_vram_layout(fp, embed_placement, tie_word_embeddings, spec)) {
         return Result<ModelFootprintSpec>::failure("overflow computing dense + readout bytes");
+    }
+    if (const Result<bool> dr_res = populate_drafter_layout(meta, fp, spec); !dr_res.ok()) {
+        return Result<ModelFootprintSpec>::failure(dr_res.error);
     }
 
     spec.vision.encoder_borrow_pages =
@@ -1385,6 +1507,7 @@ struct ActivePinnedBytes {
     uint64_t moe = 0ULL;
     uint64_t vision = 0ULL;
     uint64_t audio = 0ULL;
+    uint64_t drafter = 0ULL;
 };
 
 struct ActiveEvalParams {
@@ -1397,11 +1520,27 @@ struct ActiveEvalParams {
     bool prefix_cache = true;
     ActiveVramBytes vram{};
     ActivePinnedBytes pinned{};
+    uint64_t extra_runtime_overhead_bytes = 0ULL;
     uint64_t host_ple_bytes = 0ULL;
     uint64_t arena_avail_no_park = 0ULL;
     uint64_t arena_avail_with_park = 0ULL;
     uint64_t vram_available = 0ULL;
 };
+
+[[nodiscard]] uint64_t
+compute_drafter_graph_overflow_bytes(const ModelFootprintSpec& spec, const BudgetSnapshot& budget,
+                                     uint32_t model_flags,
+                                     warp_speculative_mode_t resolved_spec) noexcept {
+    // DFlash 2's 1-CUDA-Graph commit+draft reserves kEstimatedBytesPerGraph (22 MiB) from the
+    // engine-wide CudaGraphsPoolBudget already counted in base_runtime_overhead_bytes. Charge only
+    // any shortfall below kEstimatedBytesPerGraph so the global pool is never double-counted.
+    if (resolved_spec != WARP_SPECULATIVE_ENABLED || spec.weights.vram_drafter_slot_bytes == 0ULL ||
+        (model_flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) != 0U ||
+        budget.cuda_graphs_pool_bytes == 0ULL) {
+        return 0ULL;
+    }
+    return sat_sub_u64(kEstimatedBytesPerGraph, budget.cuda_graphs_pool_bytes);
+}
 
 [[nodiscard]] EvalContextCheck evaluate_active_at_ctx(const ActiveEvalParams& p,
                                                       uint32_t ctx) noexcept {
@@ -1415,33 +1554,52 @@ struct ActiveEvalParams {
     const PersistentAndStagingSizes ps = compute_persistent_and_staging(
         p.spec, p.kv_geom, p.max_batch, ctx, p.max_chunk_tokens, p.eval_lm_head_micro_batch);
     res.persistent_scratch_bytes = ps.persistent_scratch_bytes;
-    res.pinned_total_bytes = p.pinned.embed + p.pinned.gdn_snap + p.pinned.moe + p.pinned.vision +
-                             p.pinned.audio + ps.pinned_staging_bytes;
+    res.pinned_total_bytes = sat_add_u64({
+        p.pinned.embed,
+        p.pinned.gdn_snap,
+        p.pinned.moe,
+        p.pinned.vision,
+        p.pinned.audio,
+        p.pinned.drafter,
+        ps.pinned_staging_bytes,
+    });
     res.vram_mmu_bytes = pinned_mmu_vram_overhead_bytes(res.pinned_total_bytes);
     res.driver_ram_bytes = pinned_driver_ram_overhead_bytes(res.pinned_total_bytes);
 
-    res.vram_total_required = p.vram.weights + p.vram.moe + p.vram.vision + p.vram.audio +
-                              res.vram_kv_bytes + p.vram.gdn +
-                              p.budget.vram_reserved_runtime_overhead_bytes + res.vram_mmu_bytes;
+    res.vram_total_required = sat_add_u64({
+        p.vram.weights,
+        p.vram.moe,
+        p.vram.vision,
+        p.vram.audio,
+        res.vram_kv_bytes,
+        p.vram.gdn,
+        p.budget.vram_reserved_runtime_overhead_bytes,
+        p.extra_runtime_overhead_bytes,
+        res.vram_mmu_bytes,
+    });
     res.vram_deficit = sat_sub_u64(res.vram_total_required, p.vram_available);
     res.vram_ok = (res.vram_deficit == 0ULL);
 
     const uint64_t pers_cap = p.budget.persistent_scratch_capacity_bytes;
     res.persistent_ok =
-        (pers_cap == 0ULL) ||
-        ((p.budget.persistent_scratch_used_bytes + res.persistent_scratch_bytes) <= pers_cap);
+        (pers_cap == 0ULL) || (sat_add_u64(p.budget.persistent_scratch_used_bytes,
+                                           res.persistent_scratch_bytes) <= pers_cap);
 
     if (p.budget.host.pinned_budget_bytes > 0ULL) {
-        const uint64_t total_pinned =
-            p.budget.host.pinned_used_bytes + res.pinned_total_bytes + res.driver_ram_bytes;
+        const uint64_t total_pinned = sat_add_u64(
+            {p.budget.host.pinned_used_bytes, res.pinned_total_bytes, res.driver_ram_bytes});
         res.pinned_deficit = sat_sub_u64(total_pinned, p.budget.host.pinned_budget_bytes);
     }
     res.pinned_ok = (res.pinned_deficit == 0ULL);
 
     if (p.budget.host.ram_available_bytes > 0ULL) {
-        const uint64_t total_host = p.budget.host.ram_used_by_models_bytes +
-                                    res.pinned_total_bytes + res.driver_ram_bytes +
-                                    p.spec.weights.host_ram_bytes + p.host_ple_bytes;
+        const uint64_t total_host = sat_add_u64({
+            p.budget.host.ram_used_by_models_bytes,
+            res.pinned_total_bytes,
+            res.driver_ram_bytes,
+            p.spec.weights.host_ram_bytes,
+            p.host_ple_bytes,
+        });
         res.ram_deficit = sat_sub_u64(total_host, p.budget.host.ram_available_bytes);
     }
     res.host_ram_ok = (res.ram_deficit == 0ULL);
@@ -1509,8 +1667,8 @@ struct ActiveEvalParams {
     if (pers_cap == 0ULL) {
         return native_ctx;
     }
-    const uint64_t avail_pers =
-        sat_sub_u64(pers_cap, p.budget.persistent_scratch_used_bytes + ps1.persistent_fixed_bytes);
+    const uint64_t avail_pers = sat_sub_u64(
+        pers_cap, sat_add_u64(p.budget.persistent_scratch_used_bytes, ps1.persistent_fixed_bytes));
     const uint64_t rope_bytes_per_hi_row =
         static_cast<uint64_t>(ps1.swa_rotary_pairs + ps1.global_rotary_pairs) * 2ULL *
         sizeof(float);
@@ -1540,8 +1698,15 @@ struct ActiveEvalParams {
         return native_ctx;
     }
     uint64_t max_stage_bytes = std::numeric_limits<uint64_t>::max();
-    const uint64_t base_pinned = p.pinned.embed + p.pinned.gdn_snap + p.pinned.moe +
-                                 p.pinned.vision + p.pinned.audio + ps1.pinned_fixed_bytes;
+    const uint64_t base_pinned = sat_add_u64({
+        p.pinned.embed,
+        p.pinned.gdn_snap,
+        p.pinned.moe,
+        p.pinned.vision,
+        p.pinned.audio,
+        p.pinned.drafter,
+        ps1.pinned_fixed_bytes,
+    });
     if (p.budget.host.pinned_budget_bytes > 0ULL) {
         const uint64_t pinned_rem =
             sat_sub_u64(p.budget.host.pinned_budget_bytes, p.budget.host.pinned_used_bytes);
@@ -1550,8 +1715,11 @@ struct ActiveEvalParams {
     }
     if (p.budget.host.ram_available_bytes > 0ULL) {
         const uint64_t ram_rem = sat_sub_u64(p.budget.host.ram_available_bytes,
-                                             p.budget.host.ram_used_by_models_bytes +
-                                                 p.spec.weights.host_ram_bytes + p.host_ple_bytes);
+                                             sat_add_u64({
+                                                 p.budget.host.ram_used_by_models_bytes,
+                                                 p.spec.weights.host_ram_bytes,
+                                                 p.host_ple_bytes,
+                                             }));
         max_stage_bytes = std::min(max_stage_bytes,
                                    sat_sub_u64(invert_pinned_overhead_limit(ram_rem), base_pinned));
     }
@@ -1631,8 +1799,15 @@ struct ActiveEvalParams {
     }
     const EvalContextCheck check1 = evaluate_active_at_ctx(p, 1U);
     const uint64_t kv_vram_avail =
-        sat_sub_u64(p.arena_avail_with_park, p.vram.weights + p.vram.moe + p.vram.vision +
-                                                 p.vram.audio + p.vram.gdn + check1.vram_mmu_bytes);
+        sat_sub_u64(p.arena_avail_with_park, sat_add_u64({
+                                                 p.vram.weights,
+                                                 p.vram.moe,
+                                                 p.vram.vision,
+                                                 p.vram.audio,
+                                                 p.vram.gdn,
+                                                 p.extra_runtime_overhead_bytes,
+                                                 check1.vram_mmu_bytes,
+                                             }));
     const uint64_t total_kv_pages = kv_vram_avail / kVmmPageBytes;
 
     const bool has_swa_ring = p.kv_geom.swa.active && p.kv_geom.swa.ring_capacity_tokens > 0U &&
@@ -1752,8 +1927,10 @@ struct VramAvailability {
     return VramAvailability{
         .arena_avail_no_park = arena_avail_no_park,
         .arena_avail_with_park = arena_avail_with_park,
-        .vram_avail_with_park = arena_avail_with_park + budget.vram_reserved_runtime_overhead_bytes,
-        .vram_avail_no_park = arena_avail_no_park + budget.vram_reserved_runtime_overhead_bytes,
+        .vram_avail_with_park =
+            sat_add_u64(arena_avail_with_park, budget.vram_reserved_runtime_overhead_bytes),
+        .vram_avail_no_park =
+            sat_add_u64(arena_avail_no_park, budget.vram_reserved_runtime_overhead_bytes),
     };
 }
 
@@ -1882,10 +2059,14 @@ void compute_gdn_vram_and_pinned(const ModelFootprintSpec& spec, uint32_t max_ba
     compute_gdn_vram_and_pinned(spec, req.max_batch, req.resolved_spec, prefix_cache, gdn_vram,
                                 gdn_snap_pinned);
 
-    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags, req.resolved_spec);
+    const uint64_t fixed_weights =
+        spec.effective_vram_weights_bytes(req.flags, req.resolved_spec, req.max_batch);
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
-    const uint64_t mmu =
-        pinned_mmu_vram_overhead_bytes(pinned_embed + gdn_snap_pinned + pinned_media_bytes);
+    const uint64_t pinned_drafter = spec.effective_pinned_drafter_bytes(req.resolved_spec);
+    const uint64_t extra_runtime_overhead =
+        compute_drafter_graph_overflow_bytes(spec, budget, req.flags, req.resolved_spec);
+    const uint64_t mmu = pinned_mmu_vram_overhead_bytes(
+        sat_add_u64({pinned_embed, gdn_snap_pinned, pinned_media_bytes, pinned_drafter}));
     const uint64_t kv_cushion = spec.has_kv_cache() ? kAutoVisionVramMinKvCushionBytes : 0ULL;
 
     uint64_t required = 0ULL;
@@ -1893,6 +2074,7 @@ void compute_gdn_vram_and_pinned(const ModelFootprintSpec& spec, uint32_t max_ba
         !checked_add_u64(required, vram_media_bytes, required) ||
         !checked_add_u64(required, extra_vram_media_bytes, required) ||
         !checked_add_u64(required, gdn_vram, required) ||
+        !checked_add_u64(required, extra_runtime_overhead, required) ||
         !checked_add_u64(required, mmu, required) ||
         !checked_add_u64(required, kv_cushion, required)) {
         return false;
@@ -2016,8 +2198,9 @@ resolve_ple_placement(const ModelFootprintSpec& spec, const BudgetSnapshot& budg
     const uint64_t iouring_ram = effective_ple_iouring_ram_bytes(spec);
     const uint64_t live_ram_headroom =
         (budget.host.ram_available_bytes > 0ULL)
-            ? sat_sub_u64(budget.host.ram_available_bytes,
-                          budget.host.ram_used_by_models_bytes + spec.weights.host_ram_bytes)
+            ? sat_sub_u64(
+                  budget.host.ram_available_bytes,
+                  sat_add_u64(budget.host.ram_used_by_models_bytes, spec.weights.host_ram_bytes))
             : std::numeric_limits<uint64_t>::max();
     ple::PlePlacement ple_resolved = ple::PlePlacement::NvmeIoUring;
     uint64_t host_ple_bytes = 0ULL;
@@ -2057,11 +2240,21 @@ void classify_ram_parked_feasibility(bool ctx_exceeds_native, bool persistent_ok
     out.recommended_residency = static_cast<uint32_t>(WARP_RESIDENCY_UNLOADED);
 }
 
+// DFlash 2 tears down its dedicated VirtualArena to 0 B on park rather than parking to
+// HostMlocked, whereas MTP drafter weights remain part of the parked weight block.
+[[nodiscard]] warp_speculative_mode_t
+park_spec_for_weights(const ModelFootprintSpec& spec,
+                      warp_speculative_mode_t resolved_spec) noexcept {
+    return (spec.weights.vram_drafter_slot_bytes > 0ULL) ? WARP_SPECULATIVE_DISABLED
+                                                         : resolved_spec;
+}
+
 void evaluate_ram_parked_feasibility(const ModelFootprintSpec& spec, const BudgetSnapshot& budget,
                                      const FeasibilityRequest& req, const VramAvailability& avail,
                                      warp_feasibility_t& out) noexcept {
     const uint32_t eval_ctx = std::min(req.req_ctx, req.native_ctx);
-    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags, req.resolved_spec);
+    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(
+        req.flags, park_spec_for_weights(spec, req.resolved_spec));
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
     const ModelKvGeometry kv_geom =
         build_model_kv_geometry(spec, req.max_chunk, req.resolved_codec, budget.vram_usable_bytes);
@@ -2087,11 +2280,10 @@ void evaluate_ram_parked_feasibility(const ModelFootprintSpec& spec, const Budge
         (req.resolved_audio_mode == WARP_AUDIO_MODE_VRAM) ? spec.audio.bytes : 0ULL;
     const uint64_t pinned_audio =
         (req.resolved_audio_mode == WARP_AUDIO_MODE_ENCODER_REGION) ? spec.audio.bytes : 0ULL;
-    const uint64_t weights_to_park =
-        (hybrid_moe ? fixed_weights : (fixed_weights + spec.moe.vram_experts_bytes)) + vram_vision +
-        vram_audio;
-    const uint64_t pinned_total =
-        pinned_embed + pinned_moe + pinned_vision + pinned_audio + ps.pinned_staging_bytes;
+    const uint64_t weights_to_park = sat_add_u64(
+        {fixed_weights, hybrid_moe ? 0ULL : spec.moe.vram_experts_bytes, vram_vision, vram_audio});
+    const uint64_t pinned_total = sat_add_u64(
+        {pinned_embed, pinned_moe, pinned_vision, pinned_audio, ps.pinned_staging_bytes});
 
     // Unregistered HostMlocked parking incurs 0 B VRAM MMU and 0 B pinned/36 kernel RAM.
     // Match HostPinnedBudgetTracker::reserve_mlocked() all-or-nothing mlock soft degradation:
@@ -2104,32 +2296,44 @@ void evaluate_ram_parked_feasibility(const ModelFootprintSpec& spec, const Budge
     out.pinned_vision_bytes = pinned_vision;
     out.vram_audio_bytes = 0ULL;
     out.pinned_audio_bytes = pinned_audio;
+    out.pinned_drafter_bytes = 0ULL;
+    out.vram_drafter_slot_bytes = 0ULL;
     out.pinned_ram_bytes = pinned_total;
     out.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(pinned_total);
     out.pinned_driver_ram_overhead_bytes = pinned_driver_ram_overhead_bytes(pinned_total);
     out.host_mlocked_bytes = can_mlock ? weights_to_park : 0ULL;
     out.host_ple_bytes = req.resolved_host_ple_bytes;
-    out.host_ram_bytes = spec.weights.host_ram_bytes + req.resolved_host_ple_bytes +
-                         (can_mlock ? 0ULL : weights_to_park);
+    out.host_ram_bytes = sat_add_u64({
+        spec.weights.host_ram_bytes,
+        req.resolved_host_ple_bytes,
+        can_mlock ? 0ULL : weights_to_park,
+    });
     out.vram_total_required_bytes =
-        budget.vram_reserved_runtime_overhead_bytes + out.vram_mmu_overhead_bytes;
+        sat_add_u64(budget.vram_reserved_runtime_overhead_bytes, out.vram_mmu_overhead_bytes);
     out.vram_deficit_bytes = sat_sub_u64(out.vram_total_required_bytes, avail.vram_avail_with_park);
 
     const uint64_t pers_cap = budget.persistent_scratch_capacity_bytes;
     const bool persistent_ok =
-        (pers_cap == 0ULL) ||
-        ((budget.persistent_scratch_used_bytes + ps.persistent_scratch_bytes) <= pers_cap);
+        (pers_cap == 0ULL) || (sat_add_u64(budget.persistent_scratch_used_bytes,
+                                           ps.persistent_scratch_bytes) <= pers_cap);
     uint64_t pinned_deficit = 0ULL;
     if (budget.host.pinned_budget_bytes > 0ULL) {
-        const uint64_t need_pinned = budget.host.pinned_used_bytes + out.pinned_ram_bytes +
-                                     out.pinned_driver_ram_overhead_bytes;
+        const uint64_t need_pinned = sat_add_u64({
+            budget.host.pinned_used_bytes,
+            out.pinned_ram_bytes,
+            out.pinned_driver_ram_overhead_bytes,
+        });
         pinned_deficit = sat_sub_u64(need_pinned, budget.host.pinned_budget_bytes);
     }
     uint64_t ram_deficit = 0ULL;
     if (budget.host.ram_available_bytes > 0ULL) {
-        const uint64_t need_ram = budget.host.ram_used_by_models_bytes + out.pinned_ram_bytes +
-                                  out.pinned_driver_ram_overhead_bytes + out.host_mlocked_bytes +
-                                  out.host_ram_bytes;
+        const uint64_t need_ram = sat_add_u64({
+            budget.host.ram_used_by_models_bytes,
+            out.pinned_ram_bytes,
+            out.pinned_driver_ram_overhead_bytes,
+            out.host_mlocked_bytes,
+            out.host_ram_bytes,
+        });
         ram_deficit = sat_sub_u64(need_ram, budget.host.ram_available_bytes);
     }
     out.ram_deficit_bytes = std::max(pinned_deficit, ram_deficit);
@@ -2178,6 +2382,8 @@ void apply_active_infeasible_recommendation(
         auto solve_b1 = [&req](const ActiveEvalParams& base) noexcept {
             ActiveEvalParams b1 = base;
             b1.max_batch = 1U;
+            b1.vram.weights =
+                base.spec.effective_vram_weights_bytes(req.flags, req.resolved_spec, 1U);
             compute_gdn_vram_and_pinned(base.spec, 1U, req.resolved_spec, base.prefix_cache,
                                         b1.vram.gdn, b1.pinned.gdn_snap);
             return solve_max_ctx_analytical(b1, req.native_ctx);
@@ -2198,15 +2404,24 @@ void apply_active_infeasible_recommendation(
     }
 
     // Recommend RAM_PARKED if weights fit in host RAM, otherwise UNLOADED.
-    const uint64_t park_weights =
-        ((params.pinned.moe > 0ULL) ? params.vram.weights
-                                    : (params.vram.weights + params.vram.moe)) +
-        params.vram.vision + params.vram.audio;
-    const uint64_t park_pinned =
-        params.pinned.embed + params.pinned.moe + params.pinned.vision + params.pinned.audio;
-    const uint64_t park_ram_need = params.budget.host.ram_used_by_models_bytes + park_weights +
-                                   park_pinned + pinned_driver_ram_overhead_bytes(park_pinned) +
-                                   params.spec.weights.host_ram_bytes + params.host_ple_bytes;
+    const uint64_t park_fixed_weights = params.spec.effective_vram_weights_bytes(
+        req.flags, park_spec_for_weights(params.spec, req.resolved_spec));
+    const uint64_t park_weights = sat_add_u64({
+        park_fixed_weights,
+        (params.pinned.moe > 0ULL) ? 0ULL : params.vram.moe,
+        params.vram.vision,
+        params.vram.audio,
+    });
+    const uint64_t park_pinned = sat_add_u64(
+        {params.pinned.embed, params.pinned.moe, params.pinned.vision, params.pinned.audio});
+    const uint64_t park_ram_need = sat_add_u64({
+        params.budget.host.ram_used_by_models_bytes,
+        park_weights,
+        park_pinned,
+        pinned_driver_ram_overhead_bytes(park_pinned),
+        params.spec.weights.host_ram_bytes,
+        params.host_ple_bytes,
+    });
     const bool fits_parked = (params.budget.host.ram_available_bytes == 0ULL) ||
                              (park_ram_need <= params.budget.host.ram_available_bytes);
     out.recommended_context_tokens = 0U;
@@ -2244,9 +2459,15 @@ struct ActiveMoePlan {
     const EvalContextCheck probe_eval = evaluate_active_at_ctx(probe_params, eval_ctx);
     const uint64_t kv_floor = base_params.spec.has_kv_cache() ? kGiB : 0ULL;
     const uint64_t kv_reserve = std::max(probe_eval.vram_kv_bytes, kv_floor);
-    const uint64_t non_moe_vram = base_params.vram.weights + base_params.vram.vision +
-                                  base_params.vram.audio + base_params.vram.gdn +
-                                  probe_eval.vram_mmu_bytes + kv_reserve;
+    const uint64_t non_moe_vram = sat_add_u64({
+        base_params.vram.weights,
+        base_params.vram.vision,
+        base_params.vram.audio,
+        base_params.vram.gdn,
+        base_params.extra_runtime_overhead_bytes,
+        probe_eval.vram_mmu_bytes,
+        kv_reserve,
+    });
     const uint64_t raw_moe_headroom = sat_sub_u64(arena_budget_bytes, non_moe_vram);
     return align_down_u64(std::min(base_params.spec.moe.vram_experts_bytes,
                                    std::max(moe_min_bytes, raw_moe_headroom)),
@@ -2287,7 +2508,7 @@ struct ActiveMoePlan {
 
     plan.auto_moe_mode = true;
     const uint64_t vram_avail_no_park =
-        params.arena_avail_no_park + params.budget.vram_reserved_runtime_overhead_bytes;
+        sat_add_u64(params.arena_avail_no_park, params.budget.vram_reserved_runtime_overhead_bytes);
     const EvalContextCheck full_eval = evaluate_active_at_ctx(plan.full_params, eval_ctx);
     if (full_eval.vram_total_required <= vram_avail_no_park) {
         params.vram.moe = experts_bytes;
@@ -2332,8 +2553,15 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     compute_gdn_vram_and_pinned(spec, req.max_batch, req.resolved_spec, prefix_cache, gdn_vram,
                                 gdn_snap_pinned);
 
-    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags, req.resolved_spec);
+    const uint64_t fixed_weights =
+        spec.effective_vram_weights_bytes(req.flags, req.resolved_spec, req.max_batch);
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
+    const uint64_t pinned_drafter = spec.effective_pinned_drafter_bytes(req.resolved_spec);
+    const uint64_t vram_drafter_slot = (req.resolved_spec == WARP_SPECULATIVE_ENABLED)
+                                           ? spec.weights.vram_drafter_slot_bytes
+                                           : 0ULL;
+    const uint64_t extra_runtime_overhead =
+        compute_drafter_graph_overflow_bytes(spec, budget, req.flags, req.resolved_spec);
     const uint64_t vram_vision =
         (req.resolved_vision_mode == WARP_VISION_MODE_VRAM) ? spec.vision.bytes : 0ULL;
     const uint64_t pinned_vision =
@@ -2367,7 +2595,9 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
                 .moe = 0ULL,
                 .vision = pinned_vision,
                 .audio = pinned_audio,
+                .drafter = pinned_drafter,
             },
+        .extra_runtime_overhead_bytes = extra_runtime_overhead,
         .host_ple_bytes = req.resolved_host_ple_bytes,
         .arena_avail_no_park = avail.arena_avail_no_park,
         .arena_avail_with_park = avail.arena_avail_with_park,
@@ -2410,14 +2640,18 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     out.pinned_audio_bytes = params.pinned.audio;
     out.vram_kv_budget_bytes = req_eval.vram_kv_bytes;
     out.vram_gdn_bytes = gdn_vram;
+    out.vram_runtime_overhead_bytes = sat_add_u64(budget.vram_reserved_runtime_overhead_bytes,
+                                                  params.extra_runtime_overhead_bytes);
     out.vram_mmu_overhead_bytes = req_eval.vram_mmu_bytes;
     out.vram_total_required_bytes = req_eval.vram_total_required;
     out.vram_deficit_bytes = req_eval.vram_deficit;
     out.pinned_ram_bytes = req_eval.pinned_total_bytes;
     out.pinned_driver_ram_overhead_bytes = req_eval.driver_ram_bytes;
     out.host_ple_bytes = req.resolved_host_ple_bytes;
-    out.host_ram_bytes = spec.weights.host_ram_bytes + req.resolved_host_ple_bytes;
+    out.host_ram_bytes = sat_add_u64(spec.weights.host_ram_bytes, req.resolved_host_ple_bytes);
     out.ram_deficit_bytes = std::max(req_eval.pinned_deficit, req_eval.ram_deficit);
+    out.pinned_drafter_bytes = pinned_drafter;
+    out.vram_drafter_slot_bytes = vram_drafter_slot;
     if (out_pages != nullptr) {
         out_pages->swa = req_eval.swa_pages;
         out_pages->global = req_eval.global_pages;
@@ -2617,7 +2851,9 @@ evaluate_feasibility_with_auto_ple(const ModelFootprintSpec& spec, const BudgetS
     const SectionEntry* lm_sec = wf.find_section("lm_head");
     const SectionEntry* ro_sec = wf.find_section("readout");
     const SectionEntry* exp_sec = wf.find_section(kSectionExperts);
-    const SectionEntry* drafter_sec = wf.find_section(kSectionDrafterMtp);
+    const SectionEntry* drafter_mtp_sec = wf.find_section(kSectionDrafterMtp);
+    const SectionEntry* drafter_dflash2_sec = wf.find_section(kSectionDrafterDflash2);
+    const SectionEntry* drafter_vocab_sec = wf.find_section(kSectionDrafterVocab);
     const SectionEntry* vision_sec = wf.find_section(kSectionVision);
     const SectionEntry* audio_sec = wf.find_section(kSectionAudio);
     const SectionEntry* unified_sec = wf.find_section(kSectionGemma4Unified);
@@ -2630,7 +2866,9 @@ evaluate_feasibility_with_auto_ple(const ModelFootprintSpec& spec, const BudgetS
             .lm_head = (lm_sec != nullptr) ? lm_sec->size : 0ULL,
             .readout = (ro_sec != nullptr) ? ro_sec->size : 0ULL,
             .experts = (exp_sec != nullptr) ? exp_sec->size : 0ULL,
-            .drafter_mtp = (drafter_sec != nullptr) ? drafter_sec->size : 0ULL,
+            .drafter_mtp = (drafter_mtp_sec != nullptr) ? drafter_mtp_sec->size : 0ULL,
+            .drafter_dflash2 = (drafter_dflash2_sec != nullptr) ? drafter_dflash2_sec->size : 0ULL,
+            .drafter_vocab = (drafter_vocab_sec != nullptr) ? drafter_vocab_sec->size : 0ULL,
             .vision = (vision_sec != nullptr) ? vision_sec->size : 0ULL,
             .audio = (audio_sec != nullptr) ? audio_sec->size : 0ULL,
             .unified_media = (unified_sec != nullptr) ? unified_sec->size : 0ULL,
@@ -2971,6 +3209,8 @@ ModelFootprintSpec ModelFootprintSpec::from_c(const warp_feasibility_model_spec_
     out.ple.iouring_ram_bytes = spec.ple_iouring_ram_bytes;
     out.kv.qsa_indexer_head_dim = spec.qsa_indexer_head_dim;
     out.kv.qsa_indexer_compress_ratio = spec.qsa_indexer_compress_ratio;
+    out.weights.pinned_drafter_bytes = spec.pinned_drafter_bytes;
+    out.weights.vram_drafter_slot_bytes = spec.vram_drafter_slot_bytes;
     return out;
 }
 
@@ -3029,6 +3269,8 @@ warp_feasibility_model_spec_t ModelFootprintSpec::to_c() const noexcept {
     out.ple_iouring_ram_bytes = ple.iouring_ram_bytes;
     out.qsa_indexer_head_dim = kv.qsa_indexer_head_dim;
     out.qsa_indexer_compress_ratio = kv.qsa_indexer_compress_ratio;
+    out.pinned_drafter_bytes = weights.pinned_drafter_bytes;
+    out.vram_drafter_slot_bytes = weights.vram_drafter_slot_bytes;
     return out;
 }
 
@@ -3038,23 +3280,46 @@ uint64_t ModelFootprintSpec::effective_vram_weights_bytes(uint32_t model_flags) 
             return weights.vram_tied_bf16_bytes;
         }
         if (!stateless_readout && weights.pinned_embed_bytes > 0ULL && weights.vram_bytes > 0ULL) {
-            return align_up_u64(weights.vram_bytes, kVmmPageBytes) +
-                   align_up_u64(weights.pinned_embed_bytes, kVmmPageBytes);
+            return sat_add_u64(align_up_u64(weights.vram_bytes, kVmmPageBytes),
+                               align_up_u64(weights.pinned_embed_bytes, kVmmPageBytes));
         }
     }
     return weights.vram_bytes;
 }
 
-uint64_t ModelFootprintSpec::effective_vram_weights_bytes(
-    uint32_t model_flags, warp_speculative_mode_t resolved_spec) const noexcept {
-    const uint64_t base = effective_vram_weights_bytes(model_flags);
+uint64_t ModelFootprintSpec::effective_vram_drafter_bytes(warp_speculative_mode_t resolved_spec,
+                                                          uint32_t max_batch) const noexcept {
     if (resolved_spec != WARP_SPECULATIVE_ENABLED) {
-        return base;
+        return 0ULL;
+    }
+    uint64_t slot_vram = 0ULL;
+    if (weights.vram_drafter_slot_bytes > 0ULL && max_batch > 0U) {
+        uint64_t raw_slots = 0ULL;
+        if (!checked_mul_u64(static_cast<uint64_t>(max_batch), weights.vram_drafter_slot_bytes,
+                             raw_slots) ||
+            raw_slots > std::numeric_limits<uint64_t>::max() - (kVmmPageBytes - 1ULL)) {
+            return std::numeric_limits<uint64_t>::max();
+        }
+        slot_vram = round_up_u64(raw_slots, kVmmPageBytes);
     }
     uint64_t total = 0ULL;
-    return checked_add_u64(base, weights.vram_drafter_bytes, total)
+    return checked_add_u64(weights.vram_drafter_bytes, slot_vram, total)
                ? total
                : std::numeric_limits<uint64_t>::max();
+}
+
+uint64_t ModelFootprintSpec::effective_pinned_drafter_bytes(
+    warp_speculative_mode_t resolved_spec) const noexcept {
+    return (resolved_spec == WARP_SPECULATIVE_ENABLED) ? weights.pinned_drafter_bytes : 0ULL;
+}
+
+uint64_t ModelFootprintSpec::effective_vram_weights_bytes(uint32_t model_flags,
+                                                          warp_speculative_mode_t resolved_spec,
+                                                          uint32_t max_batch) const noexcept {
+    const uint64_t base = effective_vram_weights_bytes(model_flags);
+    const uint64_t drafter = effective_vram_drafter_bytes(resolved_spec, max_batch);
+    uint64_t total = 0ULL;
+    return checked_add_u64(base, drafter, total) ? total : std::numeric_limits<uint64_t>::max();
 }
 
 uint64_t ModelFootprintSpec::effective_pinned_embed_bytes(uint32_t model_flags) const noexcept {
@@ -3073,8 +3338,8 @@ Result<ModelFootprintSpec> ModelFootprintSpec::from_warp_meta_json(
                                     .dense = weights_section_bytes,
                                     .embed = embed_section_bytes,
                                     .lm_head = lm_head_section_bytes,
-                                    .drafter_mtp = drafter_section_bytes,
-                                });
+                                },
+                                drafter_section_bytes);
 }
 
 Result<ModelFootprintSpec> ModelFootprintSpec::from_path(const std::filesystem::path& path) {
@@ -3336,7 +3601,9 @@ warp_profile_t MemoryGovernorCore::resolve_profile(const ModelFootprintSpec& spe
                                                    const BudgetSnapshot& budget,
                                                    uint32_t model_flags,
                                                    warp_speculative_mode_t resolved_spec) noexcept {
-    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(model_flags, resolved_spec);
+    const uint32_t profile_batch = std::max(1U, spec.default_max_batch);
+    const uint64_t fixed_weights =
+        spec.effective_vram_weights_bytes(model_flags, resolved_spec, profile_batch);
     uint64_t weights = 0ULL;
     if (!checked_add_u64(fixed_weights, spec.moe.vram_experts_bytes, weights)) {
         return WARP_PROFILE_HYBRID_ELASTIC;
@@ -3345,18 +3612,21 @@ warp_profile_t MemoryGovernorCore::resolve_profile(const ModelFootprintSpec& spe
         return WARP_PROFILE_HYBRID_ELASTIC;
     }
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(model_flags);
-    const uint64_t mmu = pinned_mmu_vram_overhead_bytes(pinned_embed);
+    const uint64_t pinned_drafter = spec.effective_pinned_drafter_bytes(resolved_spec);
+    const uint64_t mmu = pinned_mmu_vram_overhead_bytes(sat_add_u64(pinned_embed, pinned_drafter));
+    const uint64_t extra_runtime_overhead =
+        compute_drafter_graph_overflow_bytes(spec, budget, model_flags, resolved_spec);
     uint64_t gdn_bytes = 0ULL;
     if (spec.has_gdn_state()) {
         const gdn::GdnConfig gdn_cfg = make_gdn_config(spec);
-        gdn_bytes =
-            gdn::gdn_vram_bytes(static_cast<int>(spec.gdn.layers),
-                                static_cast<int>(std::max(1U, spec.default_max_batch)), 0, gdn_cfg);
+        gdn_bytes = gdn::gdn_vram_bytes(static_cast<int>(spec.gdn.layers),
+                                        static_cast<int>(profile_batch), 0, gdn_cfg);
     }
     const uint64_t min_kv_cushion = spec.has_kv_cache() ? kGiB : 0ULL;
 
     uint64_t required = 0ULL;
     if (!checked_add_u64(weights, gdn_bytes, required) ||
+        !checked_add_u64(required, extra_runtime_overhead, required) ||
         !checked_add_u64(required, mmu, required) ||
         !checked_add_u64(required, min_kv_cushion, required)) {
         return WARP_PROFILE_HYBRID_ELASTIC;

@@ -7200,5 +7200,232 @@ TEST(C99EngineHostTest, GdnTelemetryPinnedRamDeltaPropagationAndParkZeroesVramGd
     EXPECT_EQ(info.vram_gdn_bytes, 64ULL * kMiB);
 }
 
+TEST(C99EngineHostTest, Dflash2PinnedRamNoDoubleCountAndParkUnparkReconfig) {
+    constexpr size_t kArenaPages = 2U;
+    constexpr uint64_t kArenaBytes = kArenaPages * kVmmPageBytes;
+    constexpr uint64_t kDrafterVramBytes = 12ULL * kMiB;
+    constexpr uint64_t kDrafterSlotBytes = 2ULL * kMiB;
+    constexpr uint64_t kDrafterPinnedBytes = 32ULL * kMiB;
+    constexpr uint64_t kBaseEmbedPinned = 16ULL * kMiB;
+
+    class DflashPinnedFacade final : public scheduler::PipeAEngineFacade {
+      public:
+        DflashPinnedFacade(std::string model_id, HostMockResidencyEnv* env,
+                           std::shared_ptr<FakeFacadeCounters> counters,
+                           warp_speculative_mode_t init_spec)
+            : inner_(std::move(model_id), std::move(counters)),
+              spec_mode_(init_spec == WARP_SPECULATIVE_AUTO ? WARP_SPECULATIVE_ENABLED : init_spec),
+              drafter_enabled_(spec_mode_ == WARP_SPECULATIVE_ENABLED),
+              drafter_was_enabled_(drafter_enabled_) {
+            auto out = VirtualArena::create(*env->reservoir, env->quiescer,
+                                            VirtualArenaConfig{.virtual_bytes = kArenaBytes,
+                                                               .trailing_guard_pages = 1U,
+                                                               .internal_guard_pages = {}});
+            EXPECT_TRUE(out.ok());
+            arena_ = std::move(*out.value);
+            EXPECT_EQ(arena_.map_range(0U, kArenaPages), WARP_OK);
+            env->write_weight_tag(arena_, 0xDF1A5402U);
+        }
+
+        warp_status_t submit(const scheduler::GenerationRequest& req) override {
+            return inner_.submit(req);
+        }
+        warp_status_t step(const scheduler::StepCallback& on_event) override {
+            return inner_.step(on_event);
+        }
+        warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+            return inner_.run_until_idle(on_event);
+        }
+        warp_status_t cancel(uint64_t id) override { return inner_.cancel(id); }
+        warp_status_t answer_now(uint64_t id) override { return inner_.answer_now(id); }
+        warp_status_t clear_cache() override { return inner_.clear_cache(); }
+        warp_status_t score_forced(const scheduler::ForcedScoreRequest& r,
+                                   scheduler::ForcedScoreResult& o) override {
+            return inner_.score_forced(r, o);
+        }
+        scheduler::EngineMetrics metrics() const override { return inner_.metrics(); }
+        const scheduler::EngineModelInfo& model_info() const override {
+            return inner_.model_info();
+        }
+        const sampling::ReasoningDialect& dialect() const override { return inner_.dialect(); }
+        std::vector<VirtualArena*> weight_arenas() override { return {&arena_}; }
+        warp_speculative_mode_t active_speculative_mode() const noexcept override {
+            return spec_mode_;
+        }
+        warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg, size_t,
+                                  size_t) override {
+            spec_mode_ = (new_cfg.speculative == WARP_SPECULATIVE_AUTO) ? WARP_SPECULATIVE_ENABLED
+                                                                        : new_cfg.speculative;
+            drafter_was_enabled_ = (spec_mode_ == WARP_SPECULATIVE_ENABLED);
+            drafter_enabled_ = drafter_was_enabled_ && !parked_;
+            return WARP_OK;
+        }
+        void on_weights_parked() noexcept override {
+            if (!parked_) {
+                drafter_was_enabled_ = drafter_enabled_;
+            }
+            drafter_enabled_ = false;
+            parked_ = true;
+        }
+        warp_status_t on_weights_reactivated() noexcept override {
+            parked_ = false;
+            drafter_enabled_ = drafter_was_enabled_;
+            return WARP_OK;
+        }
+        scheduler::EngineMemorySnapshot memory_snapshot() const noexcept override {
+            return scheduler::EngineMemorySnapshot{
+                .vram_drafter_bytes = drafter_enabled_ ? kDrafterVramBytes : 0ULL,
+                .pinned_drafter_bytes = drafter_enabled_ ? kDrafterPinnedBytes : 0ULL,
+                .vram_drafter_slot_bytes = kDrafterSlotBytes,
+            };
+        }
+
+      private:
+        FakePipeAFacade inner_;
+        VirtualArena arena_;
+        warp_speculative_mode_t spec_mode_ = WARP_SPECULATIVE_DISABLED;
+        bool drafter_enabled_ = false;
+        bool drafter_was_enabled_ = false;
+        bool parked_ = false;
+    };
+
+    HostMockResidencyEnv res_env;
+    auto counters = std::make_shared<FakeFacadeCounters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.reservoir = res_env.reservoir.get();
+    hooks.quiescer = &res_env.quiescer;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 256ULL * kMiB;
+    hooks.model_loader = [&res_env, counters](const warp_model_config_t& cfg,
+                                              const scheduler::SchedulerConfig& sched_cfg,
+                                              const warp_prober_result_t&) -> ModelLoadOutcome {
+        const uint64_t embed_pin =
+            (std::string_view(cfg.model_id) == "dflash-direct-parked") ? kBaseEmbedPinned : 0ULL;
+        const bool want_drafter = (sched_cfg.speculative == WARP_SPECULATIVE_AUTO ||
+                                   sched_cfg.speculative == WARP_SPECULATIVE_ENABLED);
+        return ModelLoadOutcome{
+            .facade = std::make_unique<DflashPinnedFacade>(cfg.model_id, &res_env, counters,
+                                                           sched_cfg.speculative),
+            .classify_facade = nullptr,
+            .embed_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = embed_pin + (want_drafter ? kDrafterPinnedBytes : 0ULL),
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    auto query_by_id = [&](std::string_view id) {
+        std::array<warp_model_info_t, 4U> infos{};
+        for (warp_model_info_t& it : infos) {
+            it.struct_size = sizeof(it);
+        }
+        uint32_t cnt = 0U;
+        EXPECT_EQ(warp_models_query(eng.get(), infos.data(), 4U, &cnt), WARP_OK);
+        for (uint32_t i = 0U; i < cnt; ++i) {
+            if (std::string_view(infos[i].model_id) == id) {
+                return infos[i];
+            }
+        }
+        ADD_FAILURE() << "model not found: " << id;
+        return warp_model_info_t{};
+    };
+
+    // 1. Load via spec_from_loaded_outcome (no footprint_inspector): pinned_embed must NOT
+    //    double-count pinned_drafter_bytes.
+    warp_model_config_t cfg = make_model_cfg("dflash-pinned-only");
+    cfg.max_batch = 1U;
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    warp_model_load_result_t lres{};
+    lres.struct_size = sizeof(lres);
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, &lres), WARP_OK);
+    EXPECT_EQ(lres.pinned_ram_bytes, kDrafterPinnedBytes);
+    EXPECT_EQ(query_by_id("dflash-pinned-only").pinned_ram_bytes, kDrafterPinnedBytes);
+
+    // Dry-run with ENABLED vs DISABLED: pinned_embed_bytes must be 0 (NOT kDrafterPinnedBytes),
+    // so ENABLED reports staging + kDrafterPinnedBytes (never 2x) and DISABLED reports staging.
+    warp_model_config_t dry = cfg;
+    dry.model_path = nullptr;
+    dry.flags = WARP_MODEL_FLAG_DRY_RUN;
+    warp_model_load_result_t dres_on{};
+    dres_on.struct_size = sizeof(dres_on);
+    ASSERT_EQ(warp_model_load(eng.get(), &dry, &dres_on), WARP_OK);
+    EXPECT_EQ(dres_on.feasibility.pinned_drafter_bytes, kDrafterPinnedBytes);
+
+    dry.speculative = WARP_SPECULATIVE_DISABLED;
+    warp_model_load_result_t dres_off{};
+    dres_off.struct_size = sizeof(dres_off);
+    ASSERT_EQ(warp_model_load(eng.get(), &dry, &dres_off), WARP_OK);
+    EXPECT_EQ(dres_off.feasibility.pinned_drafter_bytes, 0ULL);
+    EXPECT_LT(dres_off.pinned_ram_bytes, kDrafterPinnedBytes);
+    EXPECT_EQ(dres_on.pinned_ram_bytes, dres_off.pinned_ram_bytes + kDrafterPinnedBytes);
+
+    // 2. Park drops pinned_drafter_bytes -> 0; unpark restores kDrafterPinnedBytes.
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "dflash-pinned-only", WARP_RESIDENCY_RAM_PARKED),
+              WARP_OK);
+    EXPECT_EQ(query_by_id("dflash-pinned-only").pinned_ram_bytes, 0ULL);
+
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "dflash-pinned-only", WARP_RESIDENCY_VRAM_ACTIVE),
+              WARP_OK);
+    EXPECT_EQ(query_by_id("dflash-pinned-only").pinned_ram_bytes, kDrafterPinnedBytes);
+
+    // 3. Reconfigure ENABLED -> DISABLED drops pure-drafter pinned_ram_bytes cleanly to 0;
+    //    DISABLED -> ENABLED restores kDrafterPinnedBytes.
+    warp_model_config_t reconf = cfg;
+    reconf.model_path = nullptr;
+    reconf.speculative = WARP_SPECULATIVE_DISABLED;
+    warp_model_load_result_t rres{};
+    rres.struct_size = sizeof(rres);
+    ASSERT_EQ(warp_model_load(eng.get(), &reconf, &rres), WARP_OK);
+    EXPECT_EQ(rres.pinned_ram_bytes, 0ULL);
+    EXPECT_EQ(query_by_id("dflash-pinned-only").pinned_ram_bytes, 0ULL);
+
+    reconf.speculative = WARP_SPECULATIVE_ENABLED;
+    rres = {};
+    rres.struct_size = sizeof(rres);
+    ASSERT_EQ(warp_model_load(eng.get(), &reconf, &rres), WARP_OK);
+    EXPECT_EQ(rres.pinned_ram_bytes, kDrafterPinnedBytes);
+    EXPECT_EQ(query_by_id("dflash-pinned-only").pinned_ram_bytes, kDrafterPinnedBytes);
+
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "dflash-pinned-only", WARP_RESIDENCY_UNLOADED),
+              WARP_OK);
+
+    // 4. Load directly into RAM_PARKED: finalize_installed_residency subtracts drafter pinned RAM.
+    warp_model_config_t parked_cfg = make_model_cfg("dflash-direct-parked");
+    parked_cfg.max_batch = 1U;
+    parked_cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    parked_cfg.target_residency = WARP_RESIDENCY_RAM_PARKED;
+    warp_model_load_result_t pres{};
+    pres.struct_size = sizeof(pres);
+    ASSERT_EQ(warp_model_load(eng.get(), &parked_cfg, &pres), WARP_OK);
+    EXPECT_EQ(pres.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(pres.pinned_ram_bytes, kBaseEmbedPinned);
+    EXPECT_EQ(query_by_id("dflash-direct-parked").pinned_ram_bytes, kBaseEmbedPinned);
+
+    ASSERT_EQ(
+        warp_model_set_residency(eng.get(), "dflash-direct-parked", WARP_RESIDENCY_VRAM_ACTIVE),
+        WARP_OK);
+    EXPECT_EQ(query_by_id("dflash-direct-parked").pinned_ram_bytes,
+              kBaseEmbedPinned + kDrafterPinnedBytes);
+
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "dflash-direct-parked", WARP_RESIDENCY_UNLOADED),
+              WARP_OK);
+
+    eng.reset();
+    res_env.reservoir.reset();
+    res_env.driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::core

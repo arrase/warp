@@ -215,6 +215,7 @@ struct MediaMemoryUsage {
 struct HostMemoryUsage {
     uint64_t pinned_ram_bytes = 0ULL;
     uint64_t pinned_gdn_snapshot_bytes = 0ULL;
+    uint64_t pinned_drafter_bytes = 0ULL;
     uint64_t mlocked_bytes = 0ULL;
     uint64_t parked_bytes = 0ULL;
     uint64_t ple_bytes = 0ULL;
