@@ -26,6 +26,10 @@
 #include <span>
 #include <vector>
 
+namespace warp::speculative_dflash2 {
+class DFlash2Drafter;
+} // namespace warp::speculative_dflash2
+
 namespace warp::models::qwen4_35b {
 
 // Phase 23 DFlash target-view accessor exposed directly by Qwen4_35bBackend.
@@ -73,6 +77,7 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
                                             size_t new_global_max_pages) override;
     [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                     cudaStream_t stream) override;
+    void invalidate_graphs() noexcept override;
     void on_weights_parked() noexcept override;
     [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override;
 
@@ -125,6 +130,10 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] scheduler::BackendAttnGeometry attn_geometry() const noexcept override;
     [[nodiscard]] scheduler::BackendRuntimeRefs runtime_refs() noexcept override;
     [[nodiscard]] scheduler::BackendOutputBuffers output_buffers() noexcept override;
+    [[nodiscard]] speculative::NeuralDrafter* neural_drafter() noexcept override;
+    [[nodiscard]] speculative_dflash2::DFlash2Drafter* dflash2_drafter() noexcept {
+        return drafter_.get();
+    }
     [[nodiscard]] const scheduler::EngineModelInfo& model_info() const noexcept override {
         return weights_->meta().model_info;
     }
@@ -345,6 +354,7 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
     std::unique_ptr<Qwen4_35bWeights> weights_;
     std::unique_ptr<kernels::ExpertPool> expert_pool_;
     std::unique_ptr<Qwen4SnapshotCache> snapshot_cache_;
+    std::unique_ptr<speculative_dflash2::DFlash2Drafter> drafter_;
     const Qwen4_35bTraceHooks* qwen_trace_hooks_ = nullptr;
     std::byte* external_layer_tap_va_ = nullptr;
     Limits limits_{};
@@ -359,6 +369,7 @@ class Qwen4_35bBackend final : public scheduler::PipeAModelBackend {
     mutable int pending_moe_timing_layers_ = 0;
     uint32_t ple_sync_seq_ = 0U;
     bool weights_parked_ = false;
+    bool drafter_was_enabled_before_park_ = false;
     bool lm_head_act_quantized_ = false;
 
     std::vector<Qwen4SlotRecurrentState> slot_states_;

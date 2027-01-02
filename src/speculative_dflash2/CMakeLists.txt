@@ -18,6 +18,8 @@ add_library(warp_speculative_dflash2 STATIC
   dflash2_attn.cu
   dflash2_selector.cu
   dflash2_head_topk.cu
+  dflash2_weights.cu
+  dflash2_drafter.cu
 )
 set_target_properties(warp_speculative_dflash2 PROPERTIES
   CUDA_ARCHITECTURES 120
@@ -47,10 +49,17 @@ target_compile_options(warp_speculative_dflash2
 target_link_libraries(warp_speculative_dflash2
   PUBLIC
     warp_speculative_dflash2_host
+    warp_speculative_core
+    warp_format
+    warp_vmm
+    warp_4hc_host
+    warp_cublaslt_executor
     warp_kernels_host
+    warp_kernels_dense_int4
+    warp_kernels_sm120a
+    warp_loader
   PRIVATE
     warp_prober
-    warp_cublaslt_executor
     CUDA::cudart_static
 )
 

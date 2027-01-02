@@ -353,6 +353,14 @@ warp_add_gpu_test(
 set_tests_properties(test_dflash2_kernels_gpu PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
+  NAME test_dflash2_e2e_gpu
+  SOURCES test_dflash2_e2e_gpu.cu
+  LIBS warp_model_qwen4_35b warp_speculative_dflash2 warp_core warp_golden warp_llguidance_headers nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_dflash2_e2e_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_pplx_decider_runner_gpu
   SOURCES test_pplx_decider_runner_gpu.cu
   LIBS warp_model_pplx_decider warp_golden nlohmann_json::nlohmann_json

@@ -3,6 +3,7 @@
 #include "warp/kernels/pdl.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -24,6 +25,14 @@ __device__ __forceinline__ float warp_reduce_sum(float val) noexcept {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         val += __shfl_down_sync(0xFFFFFFFFU, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ float warp_reduce_max(float val) noexcept {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFFU, val, offset));
     }
     return val;
 }
@@ -246,6 +255,98 @@ __global__ void __launch_bounds__(kBlockThreads)
     warp::kernels::pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(kBlockThreads)
+    qwen4_act_fp8_per_row_bf16_kernel(const __nv_bfloat16* d_in, uint8_t* d_out_fp8,
+                                      float* d_row_scales, float* d_unit_scale, int64_t cols) {
+    warp::kernels::pdl_wait();
+
+    const int64_t r = static_cast<int64_t>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const __nv_bfloat16* const x_row = d_in + (r * cols);
+    uint8_t* const q_row = d_out_fp8 + (r * cols);
+
+    float local_max = 0.0F;
+    for (int64_t c = tid; c < cols; c += kBlockThreads) {
+        const float v = fabsf(__bfloat162float(x_row[c]));
+        if (isfinite(v)) {
+            local_max = fmaxf(local_max, v);
+        }
+    }
+    local_max = warp_reduce_max(local_max);
+    __shared__ float s_warp_max[kWarpsPerBlock];
+    if (lane == 0) {
+        s_warp_max[warp] = local_max;
+    }
+    __syncthreads();
+
+    float row_amax = 0.0F;
+    if (warp == 0) {
+        const float wv = (lane < kWarpsPerBlock) ? s_warp_max[lane] : 0.0F;
+        row_amax = warp_reduce_max(wv);
+        if (lane == 0) {
+            constexpr float kFp8E4m3Max = 448.0F;
+            const float scale = (row_amax > 0.0F) ? __fdiv_rn(row_amax, kFp8E4m3Max) : 1.0F;
+            s_warp_max[0] = scale;
+            d_row_scales[r] = scale;
+            if (r == 0LL && d_unit_scale != nullptr) {
+                *d_unit_scale = 1.0F;
+            }
+        }
+    }
+    __syncthreads();
+
+    const float scale = s_warp_max[0];
+    for (int64_t c = tid; c < cols; c += kBlockThreads) {
+        const float v = __fdiv_rn(__bfloat162float(x_row[c]), scale);
+        q_row[c] =
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+    }
+
+    warp::kernels::pdl_launch_dependents();
+}
+
+template <bool kVec4>
+__global__ void __launch_bounds__(kBlockThreads)
+    qwen4_scale_logits_rows_f32_kernel(float* d_logits, const float* d_row_scales, int64_t cols,
+                                       int64_t row_stride) {
+    warp::kernels::pdl_wait();
+
+    const int64_t r = static_cast<int64_t>(blockIdx.y);
+    const float scale = d_row_scales[r];
+    float* const row_ptr = d_logits + (r * row_stride);
+
+    if constexpr (kVec4) {
+        const int64_t n_vec = cols >> 2;
+        auto* const vec_ptr = reinterpret_cast<float4*>(row_ptr);
+        const int64_t start =
+            (static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kBlockThreads)) +
+            static_cast<int64_t>(threadIdx.x);
+        const int64_t stride =
+            static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(kBlockThreads);
+        for (int64_t i = start; i < n_vec; i += stride) {
+            float4 v = vec_ptr[i];
+            v.x *= scale;
+            v.y *= scale;
+            v.z *= scale;
+            v.w *= scale;
+            vec_ptr[i] = v;
+        }
+    } else {
+        const int64_t start =
+            (static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kBlockThreads)) +
+            static_cast<int64_t>(threadIdx.x);
+        const int64_t stride =
+            static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(kBlockThreads);
+        for (int64_t c = start; c < cols; c += stride) {
+            row_ptr[c] *= scale;
+        }
+    }
+
+    warp::kernels::pdl_launch_dependents();
+}
+
 } // namespace
 
 warp_status_t qwen4_embed_gather_bf16(const __nv_bfloat16* table, const int32_t* token_ids,
@@ -347,6 +448,41 @@ warp_status_t qwen4_compute_decode_logical_pos(const int32_t* d_kv_lens, int32_t
     return warp::kernels::launch_pdl(qwen4_compute_decode_logical_pos_kernel, dim3(blocks),
                                      dim3(kBlockThreads), 0U, stream, d_kv_lens, d_out_pos,
                                      total_rows);
+}
+
+warp_status_t qwen4_act_fp8_per_row_bf16(const __nv_bfloat16* d_in, uint8_t* d_out_fp8,
+                                         float* d_row_scales, float* d_unit_scale, int64_t rows,
+                                         int64_t cols, cudaStream_t stream) noexcept {
+    if (d_in == nullptr || d_out_fp8 == nullptr || d_row_scales == nullptr || rows <= 0LL ||
+        cols <= 0LL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return warp::kernels::launch_pdl(qwen4_act_fp8_per_row_bf16_kernel,
+                                     dim3(static_cast<uint32_t>(rows)), dim3(kBlockThreads), 0U,
+                                     stream, d_in, d_out_fp8, d_row_scales, d_unit_scale, cols);
+}
+
+warp_status_t qwen4_scale_logits_rows_f32(float* d_logits, const float* d_row_scales, int64_t rows,
+                                          int64_t cols, int64_t row_stride,
+                                          cudaStream_t stream) noexcept {
+    if (d_logits == nullptr || d_row_scales == nullptr || rows <= 0LL || cols <= 0LL ||
+        row_stride < cols) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const bool vec_ok = ((cols & 3LL) == 0LL) && ((row_stride & 3LL) == 0LL) &&
+                        is_aligned_ptr(d_logits, 16U);
+    const int64_t work = vec_ok ? (cols >> 2) : cols;
+    const auto x_blocks = static_cast<uint32_t>(
+        std::min<int64_t>(256LL, (work + kBlockThreads - 1LL) / kBlockThreads));
+    const dim3 grid(x_blocks, static_cast<uint32_t>(rows));
+    if (vec_ok) {
+        return warp::kernels::launch_pdl(qwen4_scale_logits_rows_f32_kernel<true>, grid,
+                                         dim3(kBlockThreads), 0U, stream, d_logits, d_row_scales,
+                                         cols, row_stride);
+    }
+    return warp::kernels::launch_pdl(qwen4_scale_logits_rows_f32_kernel<false>, grid,
+                                     dim3(kBlockThreads), 0U, stream, d_logits, d_row_scales, cols,
+                                     row_stride);
 }
 
 } // namespace warp::models::qwen4_35b

@@ -1,5 +1,6 @@
 #include "qwen4_35b_runner.hpp"
 
+#include "dflash2_drafter.hpp"
 #include "qwen4_35b_kernels.cuh"
 #include "warp/checked_math.hpp"
 #include "warp/gdn/gdn.hpp"
@@ -14,6 +15,7 @@
 #include "warp/ple/ple.hpp"
 #include "warp/qsa/qsa.hpp"
 #include "warp/scheduler/scheduler_pipe_a.hpp"
+#include "warp/warp_convert.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -189,6 +191,18 @@ run_fp8_linear_bf16(core::PipelineARuntime& rt, const kernels::Fp8GemmCalibratio
     const size_t off = cursor;
     cursor += aligned;
     return off;
+}
+
+[[nodiscard]] speculative_dflash2::Dflash2TargetViews
+make_dflash2_target_views(const Qwen4TargetViews& tv) noexcept {
+    speculative_dflash2::Dflash2TargetViews out{};
+    out.d_lm_head_fp8 = tv.d_lm_head_fp8;
+    out.d_lm_head_scale_inv = tv.d_lm_head_scale_inv;
+    out.d_embed_tokens_bf16 = tv.d_embed_tokens_bf16;
+    out.embed_is_uva = tv.embed_is_uva;
+    out.vocab_size = tv.vocab_size;
+    out.hidden_size = tv.hidden_size;
+    return out;
 }
 
 } // namespace
@@ -2152,25 +2166,33 @@ struct Qwen4_35bBackendOps {
             __nv_bfloat16* tap_lane_base = nullptr;
             uint32_t tap_lane_cap = 0U;
             uint32_t tap_write_pos = 0U;
-            if (self.external_layer_tap_va_ != nullptr) {
-                const int32_t tap_slot =
-                    hc::find_tap_slot(meta.layer_tap_cfg, static_cast<uint32_t>(l));
-                if (tap_slot >= 0) {
+            const bool using_external_tap = (self.external_layer_tap_va_ != nullptr);
+            const bool using_drafter_tap =
+                !using_external_tap && (self.drafter_ != nullptr) && self.drafter_->is_ready();
+            if (using_external_tap || using_drafter_tap) {
+                std::byte* const tap_va = using_external_tap ? self.external_layer_tap_va_
+                                                             : self.drafter_->layer_tap_va();
+                const hc::LayerTapConfig tap_cfg =
+                    using_external_tap ? meta.layer_tap_cfg : self.drafter_->layer_tap_config();
+                const int32_t tap_slot = hc::find_tap_slot(tap_cfg, static_cast<uint32_t>(l));
+                if (tap_va != nullptr && tap_slot >= 0) {
                     const hc::LayerTapLane lane = self.step_plan_.is_prefill
                                                       ? hc::LayerTapLane::Prefill
                                                       : hc::LayerTapLane::Decode;
-                    const int64_t off = hc::layer_tap_slice_offset_bytes(
-                        meta.layer_tap_cfg, lane, static_cast<uint32_t>(tap_slot), 0LL);
-                    if (off >= 0LL) {
-                        tap_lane_base =
-                            reinterpret_cast<__nv_bfloat16*>(self.external_layer_tap_va_ + off);
-                        tap_lane_cap = self.step_plan_.is_prefill
-                                           ? meta.layer_tap_cfg.prefill_lane_capacity
-                                           : meta.layer_tap_cfg.decode_lane_capacity;
-                        tap_write_pos =
-                            self.step_plan_.is_prefill
-                                ? static_cast<uint32_t>(self.step_plan_.prefill_q_offset)
-                                : 0U;
+                    const uint32_t lane_cap = self.step_plan_.is_prefill
+                                                  ? tap_cfg.prefill_lane_capacity
+                                                  : tap_cfg.decode_lane_capacity;
+                    if (!using_drafter_tap || static_cast<uint32_t>(rows) <= lane_cap) {
+                        const int64_t off = hc::layer_tap_slice_offset_bytes(
+                            tap_cfg, lane, static_cast<uint32_t>(tap_slot), 0LL);
+                        if (off >= 0LL) {
+                            tap_lane_base = reinterpret_cast<__nv_bfloat16*>(tap_va + off);
+                            tap_lane_cap = lane_cap;
+                            tap_write_pos =
+                                (self.step_plan_.is_prefill && using_external_tap)
+                                    ? static_cast<uint32_t>(self.step_plan_.prefill_q_offset)
+                                    : 0U;
+                        }
                     }
                 }
             }
@@ -2322,12 +2344,14 @@ struct Qwen4_35bBackendOps {
 Qwen4_35bBackend::Qwen4_35bBackend(PrivateTag) noexcept {}
 
 Qwen4_35bBackend::~Qwen4_35bBackend() noexcept {
+    invalidate_graphs();
     if (weights_ != nullptr) {
         (void)cudaStreamSynchronize(weights_->runtime().compute_stream());
         if (weights_->moe().copy_stream != nullptr) {
             (void)cudaStreamSynchronize(weights_->moe().copy_stream);
         }
     }
+    drafter_.reset();
     if (expert_pool_ != nullptr) {
         expert_pool_->quiesce();
     }
@@ -2401,6 +2425,35 @@ Qwen4_35bBackend::create(const Qwen4_35bOptions& options) {
         backend->expert_pool_ = std::make_unique<kernels::ExpertPool>(std::move(cpu_cfg));
     }
 
+    // Construct Phase 23 DFlash 2 block drafter when 'drafter/dflash2' + 'drafter/vocab' exist.
+    const WarpFile& wf = backend->weights_->warp_file();
+    if (wf.find_section(kSectionDrafterDflash2) != nullptr &&
+        wf.find_section(kSectionDrafterVocab) != nullptr) {
+        const bool start_enabled = (options.scheduler.speculative == WARP_SPECULATIVE_AUTO ||
+                                    options.scheduler.speculative == WARP_SPECULATIVE_ENABLED);
+        core::PipelineARuntime& rt = backend->weights_->runtime();
+        speculative_dflash2::Dflash2Options dflash_opts{};
+        dflash_opts.warp_file = &wf;
+        dflash_opts.reservoir = &rt.reservoir();
+        dflash_opts.quiescer = &rt.quiescer();
+        dflash_opts.graphs_budget = &rt.graphs_budget();
+        dflash_opts.cublaslt = &rt.cublaslt_executor();
+        dflash_opts.cublaslt_pipeline = &rt.cublaslt_pipeline();
+        dflash_opts.compute_stream = rt.compute_stream();
+        dflash_opts.target_views = make_dflash2_target_views(backend->target_views());
+        dflash_opts.sm_count = rt.prober_result().sm_count;
+        dflash_opts.max_batch = static_cast<size_t>(std::max(1, options.scheduler.max_batch));
+        dflash_opts.start_enabled = start_enabled;
+
+        auto drafter_res = speculative_dflash2::DFlash2Drafter::create(dflash_opts);
+        if (!drafter_res.ok()) {
+            return Result<std::unique_ptr<Qwen4_35bBackend>>::failure(
+                std::format("failed to create DFlash 2 drafter: {}", drafter_res.error));
+        }
+        backend->drafter_ = std::move(*drafter_res.value);
+        backend->drafter_was_enabled_before_park_ = start_enabled;
+    }
+
     return Result<std::unique_ptr<Qwen4_35bBackend>>::success(std::move(backend));
 }
 
@@ -2449,8 +2502,21 @@ scheduler::BackendOutputBuffers Qwen4_35bBackend::output_buffers() noexcept {
     };
 }
 
-warp_status_t Qwen4_35bBackend::prepare_for_capture(int /*max_decode_rows*/, int /*max_kv_len*/,
-                                                    cudaStream_t /*stream*/) {
+speculative::NeuralDrafter* Qwen4_35bBackend::neural_drafter() noexcept {
+    return drafter_.get();
+}
+
+void Qwen4_35bBackend::invalidate_graphs() noexcept {
+    if (drafter_ != nullptr) {
+        drafter_->invalidate_graphs();
+    }
+}
+
+warp_status_t Qwen4_35bBackend::prepare_for_capture(int /*max_decode_rows*/, int max_kv_len,
+                                                    cudaStream_t stream) {
+    if (drafter_ != nullptr && drafter_->is_ready()) {
+        return drafter_->prepare_for_capture(max_kv_len, stream);
+    }
     return WARP_OK;
 }
 
@@ -2549,6 +2615,10 @@ warp_status_t Qwen4_35bBackend::forward_decode_batch(const scheduler::DecodeRunA
     }
 
     if (layer_begin < layer_end) {
+        if (external_layer_tap_va_ == nullptr && drafter_ != nullptr && drafter_->is_ready()) {
+            drafter_->note_decode_tap_valid(static_cast<uint32_t>(active_rows) <=
+                                            drafter_->layer_tap_config().decode_lane_capacity);
+        }
         if (const warp_status_t st = Qwen4_35bBackendOps::run_transformer_layers(
                 *this, layer_begin, layer_end, active_rows, args.max_kv_len, args.d_positions,
                 nullptr, args.d_row_to_seq, args.d_kv_lens, args.d_global_block_tables,
@@ -2605,12 +2675,23 @@ warp_status_t Qwen4_35bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf16
     const Qwen4_35bWeights::ModelMeta& meta = weights_->meta();
     const Fp8WeightView& lm = weights_->tensors().lm_head;
     auto& rt = weights_->runtime();
+    const bool use_per_row_fp8 = (rows > 1LL && rows <= 16LL);
 
-    if (const warp_status_t q_st = kernels::act_fp8_bf16(
-            d_in, scratch_.core.d_lm_act_fp8, scratch_.core.d_lm_act_scale, rows, lm.k,
-            scratch_.core.d_lm_act_amax, kernels::kActAmaxScratchBytes, stream);
-        q_st != WARP_OK) {
-        return q_st;
+    if (use_per_row_fp8) {
+        auto* const d_row_scales = static_cast<float*>(scratch_.core.d_lm_act_amax);
+        if (const warp_status_t q_st = qwen4_act_fp8_per_row_bf16(
+                d_in, scratch_.core.d_lm_act_fp8, d_row_scales, scratch_.core.d_lm_act_scale, rows,
+                lm.k, stream);
+            q_st != WARP_OK) {
+            return q_st;
+        }
+    } else {
+        if (const warp_status_t q_st = kernels::act_fp8_bf16(
+                d_in, scratch_.core.d_lm_act_fp8, scratch_.core.d_lm_act_scale, rows, lm.k,
+                scratch_.core.d_lm_act_amax, kernels::kActAmaxScratchBytes, stream);
+            q_st != WARP_OK) {
+            return q_st;
+        }
     }
 
     const CublasLtAlgoKey& key =
@@ -2627,7 +2708,17 @@ warp_status_t Qwen4_35bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf16
         .beta = 0.0F,
         .output_ld = static_cast<uint64_t>(lm.n),
     };
-    return rt.cublaslt_executor().execute(rt.cublaslt_pipeline(), key, ops, stream);
+    if (const warp_status_t st =
+            rt.cublaslt_executor().execute(rt.cublaslt_pipeline(), key, ops, stream);
+        st != WARP_OK) {
+        return st;
+    }
+    if (use_per_row_fp8) {
+        const auto* const d_row_scales = static_cast<const float*>(scratch_.core.d_lm_act_amax);
+        return qwen4_scale_logits_rows_f32(d_logits_f32_out, d_row_scales, rows, lm.n, lm.n,
+                                           stream);
+    }
+    return WARP_OK;
 }
 
 warp_status_t Qwen4_35bBackend::forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
@@ -2652,16 +2743,27 @@ warp_status_t Qwen4_35bBackend::forward_lm_head_rows_slice(const uint16_t* d_nor
         (rows <= 16LL) ? meta.lm_head_slice_decode_key : meta.lm_head_slice_prefill_key;
     const uint64_t slice_rows = key.n;
     const uint64_t col_offset = static_cast<uint64_t>(slice_idx) * slice_rows;
+    const bool use_per_row_fp8 = (rows > 1LL && rows <= 16LL);
 
     if (slice_idx == 0 || !lm_head_act_quantized_) {
         const __nv_bfloat16* const d_in = (d_norm_bf16 != nullptr)
                                               ? reinterpret_cast<const __nv_bfloat16*>(d_norm_bf16)
                                               : scratch_.core.d_final_hidden;
-        if (const warp_status_t q_st = kernels::act_fp8_bf16(
-                d_in, scratch_.core.d_lm_act_fp8, scratch_.core.d_lm_act_scale, rows, lm.k,
-                scratch_.core.d_lm_act_amax, kernels::kActAmaxScratchBytes, stream);
-            q_st != WARP_OK) {
-            return q_st;
+        if (use_per_row_fp8) {
+            auto* const d_row_scales = static_cast<float*>(scratch_.core.d_lm_act_amax);
+            if (const warp_status_t q_st = qwen4_act_fp8_per_row_bf16(
+                    d_in, scratch_.core.d_lm_act_fp8, d_row_scales, scratch_.core.d_lm_act_scale,
+                    rows, lm.k, stream);
+                q_st != WARP_OK) {
+                return q_st;
+            }
+        } else {
+            if (const warp_status_t q_st = kernels::act_fp8_bf16(
+                    d_in, scratch_.core.d_lm_act_fp8, scratch_.core.d_lm_act_scale, rows, lm.k,
+                    scratch_.core.d_lm_act_amax, kernels::kActAmaxScratchBytes, stream);
+                q_st != WARP_OK) {
+                return q_st;
+            }
         }
         lm_head_act_quantized_ = true;
     }
@@ -2683,7 +2785,17 @@ warp_status_t Qwen4_35bBackend::forward_lm_head_rows_slice(const uint16_t* d_nor
         .beta = 0.0F,
         .output_ld = static_cast<uint64_t>(lm.n),
     };
-    return rt.cublaslt_executor().execute(rt.cublaslt_pipeline(), key, ops, stream);
+    if (const warp_status_t st =
+            rt.cublaslt_executor().execute(rt.cublaslt_pipeline(), key, ops, stream);
+        st != WARP_OK) {
+        return st;
+    }
+    if (use_per_row_fp8) {
+        const auto* const d_row_scales = static_cast<const float*>(scratch_.core.d_lm_act_amax);
+        return qwen4_scale_logits_rows_f32(d_logits_f32_out + col_offset, d_row_scales, rows,
+                                           static_cast<int64_t>(slice_rows), lm.n, stream);
+    }
+    return WARP_OK;
 }
 
 warp_status_t Qwen4_35bBackend::RecurrentHooks::on_slot_allocated(size_t slot_idx,
@@ -2707,7 +2819,13 @@ warp_status_t Qwen4_35bBackend::RecurrentHooks::on_slot_allocated(size_t slot_id
         .qsa_tail_layer_stride_bytes = owner_.weights_->recurrent().qsa_tail_layer_stride_bytes,
         .stream = (stream != nullptr) ? stream : owner_.weights_->runtime().compute_stream(),
     };
-    return reset_qwen4_slot_device_state(rp);
+    if (const warp_status_t st = reset_qwen4_slot_device_state(rp); st != WARP_OK) {
+        return st;
+    }
+    if (owner_.drafter_ != nullptr && owner_.drafter_->is_ready()) {
+        return owner_.drafter_->on_slot_reset(static_cast<int>(slot_idx), rp.stream);
+    }
+    return WARP_OK;
 }
 
 void Qwen4_35bBackend::RecurrentHooks::on_slot_released(size_t slot_idx,
@@ -2718,10 +2836,13 @@ void Qwen4_35bBackend::RecurrentHooks::on_slot_released(size_t slot_idx,
         owner_.slot_states_[slot_idx].reset(ple_eos);
         owner_.ple_trackers_[slot_idx].reset(ple_eos);
     }
+    if (owner_.drafter_ != nullptr && owner_.drafter_->is_ready()) {
+        (void)owner_.drafter_->on_slot_reset(static_cast<int>(slot_idx), nullptr);
+    }
 }
 
 warp_status_t Qwen4_35bBackend::RecurrentHooks::on_prefix_hit_restore(
-    size_t slot_idx, scheduler::PrefixHash key, int /*hit_tokens*/, int32_t& out_mrope_delta,
+    size_t slot_idx, scheduler::PrefixHash key, int hit_tokens, int32_t& out_mrope_delta,
     cudaStream_t stream) noexcept {
     out_mrope_delta = 0;
     if (slot_idx >= owner_.slot_states_.size() || owner_.snapshot_cache_ == nullptr) {
@@ -2758,6 +2879,13 @@ warp_status_t Qwen4_35bBackend::RecurrentHooks::on_prefix_hit_restore(
     owner_.slot_states_[slot_idx].restore_from(meta);
     owner_.ple_trackers_[slot_idx].restore(meta.ple_ngram_state);
     out_mrope_delta = meta.mrope_position_delta;
+    if (owner_.drafter_ != nullptr && owner_.drafter_->is_ready()) {
+        if (const warp_status_t dst =
+                owner_.drafter_->on_prefix_hit_restore(static_cast<int>(slot_idx), hit_tokens, s);
+            dst != WARP_OK) {
+            return dst;
+        }
+    }
     return WARP_OK;
 }
 
@@ -2991,6 +3119,10 @@ warp_status_t Qwen4_35bBackend::reconfigure(const scheduler::SchedulerConfig& ne
     if (weights_ == nullptr) {
         return WARP_ERR_INTERNAL;
     }
+    if (new_cfg.speculative == WARP_SPECULATIVE_ENABLED && drafter_ == nullptr) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    invalidate_graphs();
     if (expert_pool_ != nullptr) {
         expert_pool_->quiesce();
     }
@@ -3001,6 +3133,12 @@ warp_status_t Qwen4_35bBackend::reconfigure(const scheduler::SchedulerConfig& ne
 
     const qsa::QsaKvCodec old_codec = weights_->meta().qsa_cfg.kv_codec;
     const Limits old_limits = limits_;
+    const bool prev_drafter_before_park = drafter_was_enabled_before_park_;
+    const bool had_drafter = (drafter_ != nullptr) && drafter_->is_ready();
+    const bool want_drafter =
+        (drafter_ != nullptr) && (new_cfg.speculative == WARP_SPECULATIVE_AUTO ||
+                                  new_cfg.speculative == WARP_SPECULATIVE_ENABLED);
+
     scheduler::SchedulerConfig old_cfg = last_cfg_;
     old_cfg.kv_codec =
         (old_codec == qsa::QsaKvCodec::Int8) ? WARP_KV_CODEC_INT8 : WARP_KV_CODEC_NVFP4_FWHT256;
@@ -3009,18 +3147,39 @@ warp_status_t Qwen4_35bBackend::reconfigure(const scheduler::SchedulerConfig& ne
                                 ? WARP_PLE_PLACEMENT_HOST_RAM
                                 : WARP_PLE_PLACEMENT_NVME_IOURING;
     old_cfg.moe_max_pages = weights_->moe().active_moe_pages;
-    old_cfg.speculative = (weights_->recurrent().max_spec_steps == 0U)
-                              ? WARP_SPECULATIVE_DISABLED
-                              : WARP_SPECULATIVE_SUFFIX_ONLY;
+    if (had_drafter) {
+        old_cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    } else if (weights_->recurrent().max_spec_steps == 0U) {
+        old_cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    } else {
+        old_cfg.speculative = WARP_SPECULATIVE_SUFFIX_ONLY;
+    }
     const size_t old_global_max_pages = weights_->arenas().global_kv_arena.max_pages();
+
+    // Disable-first: release drafter VRAM/pinned pages before growing KV/GDN/MoE/vision.
+    const bool disable_drafter_first =
+        !weights_parked_ && had_drafter &&
+        (!want_drafter || new_cfg.max_batch != old_limits.max_batch);
+    if (disable_drafter_first) {
+        if (const warp_status_t dst = drafter_->set_enabled(false); dst != WARP_OK) {
+            return dst;
+        }
+    }
 
     if (const warp_status_t st =
             weights_->reconfigure(new_cfg, new_global_max_pages, weights_parked_);
         st != WARP_OK) {
+        if (disable_drafter_first) {
+            (void)drafter_->set_enabled(true);
+        }
         return st;
     }
 
     auto rollback_backend = [&]() noexcept {
+        if (drafter_ != nullptr && drafter_->is_ready()) {
+            drafter_->invalidate_graphs();
+            (void)drafter_->set_enabled(false);
+        }
         (void)weights_->reconfigure(old_cfg, old_global_max_pages, weights_parked_);
         limits_ = old_limits;
         last_cfg_ = old_cfg;
@@ -3036,6 +3195,14 @@ warp_status_t Qwen4_35bBackend::reconfigure(const scheduler::SchedulerConfig& ne
         }
         snapshot_cache_.reset();
         (void)Qwen4_35bBackendOps::init_snapshot_cache(*this);
+        if (drafter_ != nullptr) {
+            drafter_->update_target_views(make_dflash2_target_views(target_views()));
+            (void)drafter_->resize_slots(static_cast<size_t>(std::max(1, old_limits.max_batch)));
+            if (!weights_parked_ && had_drafter) {
+                (void)drafter_->set_enabled(true);
+            }
+        }
+        drafter_was_enabled_before_park_ = prev_drafter_before_park;
     };
 
     const int new_max_decode =
@@ -3089,13 +3256,37 @@ warp_status_t Qwen4_35bBackend::reconfigure(const scheduler::SchedulerConfig& ne
         snapshot_cache_->clear();
     }
 
+    // Enable-last: refresh target views, resize KV rings, and never map drafter VRAM while parked.
+    if (drafter_ != nullptr) {
+        drafter_->update_target_views(make_dflash2_target_views(target_views()));
+        if (const warp_status_t rst =
+                drafter_->resize_slots(static_cast<size_t>(std::max(1, new_cfg.max_batch)));
+            rst != WARP_OK) {
+            rollback_backend();
+            return rst;
+        }
+        if (!weights_parked_ && want_drafter && !drafter_->is_ready()) {
+            if (const warp_status_t dst = drafter_->set_enabled(true); dst != WARP_OK) {
+                rollback_backend();
+                return dst;
+            }
+        }
+    }
+    drafter_was_enabled_before_park_ = want_drafter;
     last_cfg_ = new_cfg;
     return WARP_OK;
 }
 
 void Qwen4_35bBackend::on_weights_parked() noexcept {
+    invalidate_graphs();
     if (expert_pool_ != nullptr) {
         expert_pool_->quiesce();
+    }
+    if (!weights_parked_) {
+        drafter_was_enabled_before_park_ = (drafter_ != nullptr && drafter_->is_ready());
+    }
+    if (drafter_ != nullptr && drafter_->is_ready()) {
+        (void)drafter_->set_enabled(false);
     }
     recurrent_hooks_.clear_cache();
     weights_->on_weights_parked();
@@ -3103,11 +3294,21 @@ void Qwen4_35bBackend::on_weights_parked() noexcept {
 }
 
 warp_status_t Qwen4_35bBackend::on_weights_reactivated() noexcept {
-    const warp_status_t st = weights_->on_weights_reactivated();
-    if (st == WARP_OK) {
-        weights_parked_ = false;
+    if (const warp_status_t st = weights_->on_weights_reactivated(); st != WARP_OK) {
+        return st;
     }
-    return st;
+    if (drafter_ != nullptr) {
+        drafter_->update_target_views(make_dflash2_target_views(target_views()));
+        if (drafter_was_enabled_before_park_) {
+            if (const warp_status_t dst = drafter_->set_enabled(true); dst != WARP_OK) {
+                weights_->on_weights_parked();
+                return dst;
+            }
+        }
+    }
+    drafter_was_enabled_before_park_ = false;
+    weights_parked_ = false;
+    return WARP_OK;
 }
 
 scheduler::BackendMemoryStats Qwen4_35bBackend::memory_stats() const noexcept {
@@ -3116,12 +3317,13 @@ scheduler::BackendMemoryStats Qwen4_35bBackend::memory_stats() const noexcept {
     const gdn::GdnStatePoolMetrics gdn_m = weights_->recurrent().gdn_pool.metrics();
     const uint64_t gdn_snap_pinned =
         (snapshot_cache_ != nullptr) ? snapshot_cache_->pinned_slab_reserved_bytes() : 0ULL;
+    const bool drafter_ready = (drafter_ != nullptr && drafter_->is_ready());
     return scheduler::BackendMemoryStats{
         .persistent_scratch_bytes = weights_->persistent_scratch_bytes(),
         .vram_moe_bytes = (arena != nullptr)
                               ? (static_cast<uint64_t>(arena->stats().mapped_pages) * kVmmPageBytes)
                               : 0ULL,
-        .vram_drafter_bytes = 0ULL,
+        .vram_drafter_bytes = drafter_ready ? drafter_->vram_bytes() : 0ULL,
         .vram_vision_bytes = weights_->vram_vision_bytes(),
         .pinned_vision_bytes = weights_->pinned_vision_bytes(),
         .moe_hot_experts =
@@ -3131,6 +3333,8 @@ scheduler::BackendMemoryStats Qwen4_35bBackend::memory_stats() const noexcept {
         .vram_gdn_bytes = gdn_m.vram_bytes,
         .pinned_gdn_snapshot_bytes = gdn_snap_pinned,
         .host_ple_bytes = weights_->ple_backing().host_ple_bytes,
+        .pinned_drafter_bytes = drafter_ready ? drafter_->pinned_bytes() : 0ULL,
+        .vram_drafter_slot_bytes = drafter_ready ? drafter_->vram_slot_ring_bytes() : 0ULL,
     };
 }
 
@@ -3328,6 +3532,8 @@ void Qwen4_35bBackend::release_request_media(uint64_t request_id) noexcept {
 Qwen4TargetViews Qwen4_35bBackend::target_views() const noexcept {
     const Qwen4_35bWeights::ModelMeta& meta = weights_->meta();
     const Qwen4_35bWeights::TensorViews& tv = weights_->tensors();
+    const bool use_drafter_tap =
+        (external_layer_tap_va_ == nullptr) && (drafter_ != nullptr) && drafter_->is_ready();
     return Qwen4TargetViews{
         .d_lm_head_fp8 = tv.lm_head.codes,
         .d_lm_head_scale_inv = tv.lm_head.d_scale_inv,
@@ -3335,8 +3541,8 @@ Qwen4TargetViews Qwen4_35bBackend::target_views() const noexcept {
         .embed_is_uva = tv.embed_is_uva,
         .vocab_size = meta.config.vocab.vocab_size,
         .hidden_size = meta.config.text.hidden_size,
-        .layer_tap_va = external_layer_tap_va_,
-        .layer_tap_cfg = meta.layer_tap_cfg,
+        .layer_tap_va = use_drafter_tap ? drafter_->layer_tap_va() : external_layer_tap_va_,
+        .layer_tap_cfg = use_drafter_tap ? drafter_->layer_tap_config() : meta.layer_tap_cfg,
     };
 }
 

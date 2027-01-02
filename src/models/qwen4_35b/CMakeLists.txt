@@ -34,6 +34,7 @@ target_link_libraries(warp_model_qwen4_35b
     warp_scheduler
     warp_format
     warp_pipeline_a_runtime
+    warp_speculative_dflash2
     warp_qwen_vit
     warp_qsa
     warp_qsa_host
