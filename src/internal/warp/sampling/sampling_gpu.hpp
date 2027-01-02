@@ -51,15 +51,21 @@ static_assert(sizeof(ForcedScoreRowOutput) == 16U);
 enum class SpecRejectMode : uint8_t {
     PointMass = 0U,
     FullDistribution = 1U,
+    SparseTopK = 2U,
 };
+
+inline constexpr uint8_t kMaxSpecSparseTopK = 16U;
 
 struct SpecVerifyRowParams {
     DeviceSamplingRowParams sample_params{};
     int32_t draft_token_id = -1; // >= 0 for draft rows 0..K-1, -1 for trailing bonus row K
     const float* d_draft_logits = nullptr; // optional [vocab_size] FP32 drafter logits
     float draft_temperature = 1.0F;
-    uint8_t reject_mode = 0U; // SpecRejectMode (0 = PointMass, 1 = FullDistribution)
+    uint8_t reject_mode = 0U; // SpecRejectMode (0=PointMass, 1=FullDistribution, 2=SparseTopK)
     uint8_t forced_mode = 0U; // 0 = Normal, 1 = ForceZeroAccept, 2 = ForceFullAccept
+    const int32_t* d_draft_topk_ids = nullptr; // optional [draft_topk_k] valid token IDs or -1
+    const float* d_draft_topk_probs = nullptr; // optional [draft_topk_k] non-negative probabilities
+    uint8_t draft_topk_k = 0U; // 0 => PointMass fallback; 1..kMaxSpecSparseTopK => SparseTopK
 };
 static_assert(std::is_trivially_copyable_v<SpecVerifyRowParams>);
 
@@ -108,8 +114,8 @@ forced_target_logprobs_f32(const float* logits, const int32_t* d_target_ids,
 // GPU lossless speculative verification & residual resampling kernel:
 // applies optional softcap, sparse logit_bias, and per-row bitmask BEFORE computing argmax (T = 0)
 // or renormalized target probabilities p'_r (T > 0), verifies each draft row independently in
-// PointMass or FullDistribution mode (or samples directly on bonus / ForceZeroAccept rows), and
-// emits exact post-mask target logprob & top_logprobs (zero grammar-forbidden leaks).
+// PointMass, FullDistribution, or SparseTopK mode (or samples directly on bonus / ForceZeroAccept
+// rows), and emits exact post-mask target logprob & top_logprobs (zero grammar-forbidden leaks).
 // Uses the same scratch size as sampling_scratch_bytes(rows).
 [[nodiscard]] warp_status_t speculative_verify_and_resample_f32(
     float* logits, const SpecVerifyRowParams* d_row_params, const LogitBiasEntry* d_bias_entries,
